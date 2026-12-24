@@ -26,12 +26,30 @@ service cloud.firestore {
       return resource.data;
     }
 
+    function isOwnerEmail(email) {
+      return email == 'vikriegunawan10@gmail.com';
+    }
+
+    function isOwnerAccount() {
+      return isSignedIn() &&
+        ('email' in request.auth.token) &&
+        ('email_verified' in request.auth.token) &&
+        isOwnerEmail(request.auth.token.email) &&
+        request.auth.token.email_verified == true;
+    }
+
     function isAdmin() {
-      return isSignedIn() && (
-        (request.auth.token.email == 'vikriegunawan10@gmail.com' &&
-          request.auth.token.email_verified == true) ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-      );
+      return isOwnerAccount() ||
+        (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function targetIsOwner(userId) {
+      return exists(/databases/$(database)/documents/user_private/$(userId)) &&
+        isOwnerEmail(get(/databases/$(database)/documents/user_private/$(userId)).data.email);
+    }
+
+    function targetIsAdmin(userId) {
+      return exists(/databases/$(database)/documents/admins/$(userId));
     }
 
     function isValidTimestamp(value) {
@@ -46,6 +64,11 @@ service cloud.firestore {
         data.suspended is bool &&
         (!('photoUrl' in data) || data.photoUrl == null || (data.photoUrl is string && data.photoUrl.size() <= 500)) &&
         (!('statusText' in data) || data.statusText == null || (data.statusText is string && data.statusText.size() <= 120)) &&
+        (!('online' in data) || data.online is bool) &&
+        (!('lastSeenAt' in data) || data.lastSeenAt == null || isValidTimestamp(data.lastSeenAt)) &&
+        (!('storyText' in data) || data.storyText == null || (data.storyText is string && data.storyText.size() <= 200)) &&
+        (!('storyColor' in data) || data.storyColor == null || (data.storyColor is string && data.storyColor.size() <= 24)) &&
+        (!('storyUpdatedAt' in data) || data.storyUpdatedAt == null || isValidTimestamp(data.storyUpdatedAt)) &&
         isValidTimestamp(data.createdAt) &&
         isValidTimestamp(data.updatedAt);
     }
@@ -60,6 +83,14 @@ service cloud.firestore {
         isValidTimestamp(data.updatedAt);
     }
 
+    function isValidAdminMember(data) {
+      return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
+        data.addedBy is string && data.addedBy.size() >= 1 && data.addedBy.size() <= 128 &&
+        isValidTimestamp(data.createdAt);
+    }
+
     function isValidParticipantPair(list) {
       return list is list &&
         list.size() == 2 &&
@@ -68,12 +99,22 @@ service cloud.firestore {
         list[0] != list[1];
     }
 
+    function isValidUidFlagList(list) {
+      return list is list && list.size() <= 2;
+    }
+
     function isValidConversation(data) {
       return isValidParticipantPair(data.participantIds) &&
         data.lastCiphertext is string && data.lastCiphertext.size() <= 8192 &&
         data.lastIv is string && data.lastIv.size() <= 128 &&
         data.lastSenderId is string && data.lastSenderId.size() <= 128 &&
         data.lastSenderName is string && data.lastSenderName.size() <= 60 &&
+        (!('readAtMap' in data) || (data.readAtMap is map && data.readAtMap.size() <= 2)) &&
+        (!('typingMap' in data) || (data.typingMap is map && data.typingMap.size() <= 2)) &&
+        (!('unreadCountMap' in data) || (data.unreadCountMap is map && data.unreadCountMap.size() <= 2)) &&
+        (!('pinnedBy' in data) || isValidUidFlagList(data.pinnedBy)) &&
+        (!('archivedBy' in data) || isValidUidFlagList(data.archivedBy)) &&
+        (!('mutedBy' in data) || isValidUidFlagList(data.mutedBy)) &&
         isValidTimestamp(data.lastMessageAt) &&
         isValidTimestamp(data.createdAt) &&
         isValidTimestamp(data.updatedAt);
@@ -89,6 +130,9 @@ service cloud.firestore {
         data.iv is string && data.iv.size() >= 8 && data.iv.size() <= 128 &&
         data.senderPublicKey is string && data.senderPublicKey.size() >= 32 && data.senderPublicKey.size() <= 512 &&
         data.recipientPublicKey is string && data.recipientPublicKey.size() >= 32 && data.recipientPublicKey.size() <= 512 &&
+        (!('replyToId' in data) || data.replyToId == null || (data.replyToId is string && data.replyToId.size() <= 160)) &&
+        (!('replyToSenderId' in data) || data.replyToSenderId == null || (data.replyToSenderId is string && data.replyToSenderId.size() <= 128)) &&
+        (!('reactions' in data) || (data.reactions is map && data.reactions.size() <= 2)) &&
         isValidTimestamp(data.createdAt);
     }
 
@@ -100,8 +144,21 @@ service cloud.firestore {
     }
 
     match /admins/{adminUid} {
-      allow get: if isOwner(adminUid) && isValidId(adminUid);
-      allow list, create, update, delete: if false;
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isOwnerAccount() &&
+        isValidId(adminUid) &&
+        isValidAdminMember(incoming()) &&
+        incoming().uid == adminUid &&
+        incoming().addedBy == request.auth.uid &&
+        !isOwnerEmail(incoming().email) &&
+        incoming().keys().hasAll(['uid', 'email', 'displayName', 'addedBy', 'createdAt']) &&
+        incoming().keys().hasOnly(['uid', 'email', 'displayName', 'addedBy', 'createdAt']);
+
+      allow update: if false;
+
+      allow delete: if isOwnerAccount() && isValidId(adminUid);
     }
 
     match /user_directory/{userId} {
@@ -114,21 +171,27 @@ service cloud.firestore {
         incoming().uid == request.auth.uid &&
         incoming().suspended == false &&
         incoming().keys().hasAll(['uid', 'displayName', 'handle', 'publicKey', 'suspended', 'createdAt', 'updatedAt']) &&
-        incoming().keys().hasOnly(['uid', 'displayName', 'handle', 'photoUrl', 'publicKey', 'statusText', 'suspended', 'createdAt', 'updatedAt']);
+        incoming().keys().hasOnly(['uid', 'displayName', 'handle', 'photoUrl', 'publicKey', 'statusText', 'suspended', 'online', 'lastSeenAt', 'storyText', 'storyColor', 'storyUpdatedAt', 'createdAt', 'updatedAt']);
 
       allow update: if isSignedIn() &&
         isValidId(userId) &&
         isValidUserDirectory(incoming()) &&
         incoming().uid == existing().uid &&
         incoming().createdAt == existing().createdAt && (
+          (isOwnerAccount() &&
+            !(userId == request.auth.uid && incoming().suspended == true) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['suspended', 'displayName', 'statusText', 'updatedAt'])) ||
           (isAdmin() &&
+            !isOwnerAccount() &&
+            !targetIsOwner(userId) &&
+            !targetIsAdmin(userId) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['suspended', 'displayName', 'statusText', 'updatedAt'])) ||
           (isOwner(userId) &&
             incoming().suspended == existing().suspended &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'handle', 'photoUrl', 'publicKey', 'statusText', 'updatedAt']))
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'handle', 'photoUrl', 'publicKey', 'statusText', 'online', 'lastSeenAt', 'storyText', 'storyColor', 'storyUpdatedAt', 'updatedAt']))
         );
 
-      allow delete: if isAdmin() && isValidId(userId);
+      allow delete: if isOwnerAccount() && isValidId(userId) && userId != request.auth.uid && !targetIsOwner(userId);
     }
 
     match /user_private/{userId} {
@@ -151,15 +214,21 @@ service cloud.firestore {
         incoming().uid == existing().uid &&
         incoming().email == existing().email &&
         incoming().createdAt == existing().createdAt && (
-          (isAdmin() &&
+          (isOwnerAccount() &&
+            !(isOwnerEmail(existing().email) && incoming().suspended == true) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['suspended', 'adminPanelEnabled', 'displayName', 'updatedAt'])) ||
+          (isAdmin() &&
+            !isOwnerAccount() &&
+            !isOwnerEmail(existing().email) &&
+            !targetIsAdmin(userId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['suspended', 'displayName', 'updatedAt'])) ||
           (isOwner(userId) &&
             incoming().suspended == existing().suspended &&
-            incoming().adminPanelEnabled == false &&
+            (incoming().adminPanelEnabled == false || isAdmin()) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'adminPanelEnabled', 'updatedAt']))
         );
 
-      allow delete: if isAdmin() && isValidId(userId);
+      allow delete: if isOwnerAccount() && isValidId(userId) && !isOwnerEmail(existing().email);
     }
 
     match /app_config/{configId} {
@@ -179,7 +248,7 @@ service cloud.firestore {
     match /conversations/{conversationId} {
       allow get: if isSignedIn() &&
         isValidId(conversationId) &&
-        (request.auth.uid in existing().participantIds || isAdmin());
+        (resource == null || request.auth.uid in existing().participantIds || isAdmin());
 
       allow list: if isSignedIn() &&
         (request.auth.uid in existing().participantIds || isAdmin());
@@ -189,16 +258,18 @@ service cloud.firestore {
         isValidConversation(incoming()) &&
         request.auth.uid in incoming().participantIds &&
         incoming().keys().hasAll(['participantIds', 'lastCiphertext', 'lastIv', 'lastSenderId', 'lastSenderName', 'lastMessageAt', 'createdAt', 'updatedAt']) &&
-        incoming().keys().hasOnly(['participantIds', 'lastCiphertext', 'lastIv', 'lastSenderId', 'lastSenderName', 'lastMessageAt', 'createdAt', 'updatedAt']);
+        incoming().keys().hasOnly(['participantIds', 'lastCiphertext', 'lastIv', 'lastSenderId', 'lastSenderName', 'lastMessageAt', 'readAtMap', 'typingMap', 'unreadCountMap', 'pinnedBy', 'archivedBy', 'mutedBy', 'createdAt', 'updatedAt']);
 
       allow update: if isSignedIn() &&
         isValidId(conversationId) &&
         isValidConversation(incoming()) &&
         request.auth.uid in existing().participantIds &&
         incoming().participantIds == existing().participantIds &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().lastSenderId == request.auth.uid &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['lastCiphertext', 'lastIv', 'lastSenderId', 'lastSenderName', 'lastMessageAt', 'updatedAt']);
+        incoming().createdAt == existing().createdAt && (
+          (incoming().lastSenderId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['lastCiphertext', 'lastIv', 'lastSenderId', 'lastSenderName', 'lastMessageAt', 'unreadCountMap', 'typingMap', 'readAtMap', 'updatedAt'])) ||
+          (incoming().diff(existing()).affectedKeys().hasOnly(['readAtMap', 'typingMap', 'unreadCountMap', 'pinnedBy', 'archivedBy', 'mutedBy', 'updatedAt']))
+        );
 
       allow delete: if isSignedIn() &&
         isValidId(conversationId) &&
@@ -222,11 +293,16 @@ service cloud.firestore {
           request.auth.uid in incoming().participantIds &&
           incoming().recipientId in incoming().participantIds &&
           incoming().keys().hasAll(['conversationId', 'participantIds', 'senderId', 'recipientId', 'ciphertext', 'iv', 'senderPublicKey', 'recipientPublicKey', 'createdAt']) &&
-          incoming().keys().hasOnly(['conversationId', 'participantIds', 'senderId', 'recipientId', 'ciphertext', 'iv', 'senderPublicKey', 'recipientPublicKey', 'createdAt']) &&
+          incoming().keys().hasOnly(['conversationId', 'participantIds', 'senderId', 'recipientId', 'ciphertext', 'iv', 'senderPublicKey', 'recipientPublicKey', 'replyToId', 'replyToSenderId', 'reactions', 'createdAt']) &&
           exists(/databases/$(database)/documents/conversations/$(conversationId)) &&
           request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds;
 
-        allow update: if false;
+        allow update: if isSignedIn() &&
+          isValidId(conversationId) &&
+          isValidId(messageId) &&
+          request.auth.uid in existing().participantIds &&
+          isValidMessage(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['reactions']);
 
         allow delete: if isSignedIn() &&
           isValidId(conversationId) &&

@@ -2,7 +2,7 @@
   "entities": {
     "UserDirectory": {
       "title": "UserDirectory",
-      "description": "Public chat directory profile containing display metadata and E2EE public key without PII.",
+      "description": "Public chat directory profile containing display metadata, presence, status story, and E2EE public key without PII.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "description": "Firebase Auth user ID." },
@@ -12,6 +12,11 @@
         "publicKey": { "type": "string", "description": "Base64 X.509 EC P-256 public key for E2EE." },
         "statusText": { "type": "string", "description": "Short user bio or status line." },
         "suspended": { "type": "boolean", "description": "Moderation flag managed only by admins." },
+        "online": { "type": "boolean", "description": "Presence flag controlled by user privacy preferences." },
+        "lastSeenAt": { "type": "string", "format": "date-time", "description": "Optional server timestamp when user was last active." },
+        "storyText": { "type": "string", "description": "Optional short text status story update." },
+        "storyColor": { "type": "string", "description": "Optional color key for status story background." },
+        "storyUpdatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of the latest status story." },
         "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
       },
@@ -25,16 +30,29 @@
         "uid": { "type": "string", "description": "Firebase Auth user ID." },
         "email": { "type": "string", "description": "Verified account email address." },
         "displayName": { "type": "string", "description": "Display name mirrored for admin management." },
-        "suspended": { "type": "boolean", "description": "Moderation flag managed only by admins." },
-        "adminPanelEnabled": { "type": "boolean", "description": "Admin panel visibility preference stored for admins only." },
+        "suspended": { "type": "boolean", "description": "Moderation flag managed only by owner or authorized admins." },
+        "adminPanelEnabled": { "type": "boolean", "description": "Admin panel visibility preference stored for owner and admins." },
         "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
       },
       "required": ["uid", "email", "displayName", "suspended", "adminPanelEnabled", "createdAt", "updatedAt"]
     },
+    "AdminMember": {
+      "title": "AdminMember",
+      "description": "Promoted admin membership document managed exclusively by the app owner.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Auth user ID of the promoted admin." },
+        "email": { "type": "string", "description": "Email address of the promoted admin." },
+        "displayName": { "type": "string", "description": "Display name of the promoted admin." },
+        "addedBy": { "type": "string", "description": "Owner UID who granted admin access." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on promotion." }
+      },
+      "required": ["uid", "email", "displayName", "addedBy", "createdAt"]
+    },
     "Conversation": {
       "title": "Conversation",
-      "description": "Direct 1-on-1 conversation storing encrypted last message preview metadata.",
+      "description": "Direct 1-on-1 conversation storing encrypted preview and chat metadata.",
       "type": "object",
       "properties": {
         "participantIds": { "type": "array", "description": "Exactly two participant UIDs sorted lexicographically." },
@@ -43,6 +61,12 @@
         "lastSenderId": { "type": "string", "description": "UID of the sender of the latest message." },
         "lastSenderName": { "type": "string", "description": "Display name of the sender of the latest message." },
         "lastMessageAt": { "type": "string", "format": "date-time", "description": "Server timestamp of the latest message." },
+        "readAtMap": { "type": "object", "description": "Map of participant UID to last read timestamp." },
+        "typingMap": { "type": "object", "description": "Map of participant UID to typing heartbeat timestamp." },
+        "unreadCountMap": { "type": "object", "description": "Map of participant UID to unread message count." },
+        "pinnedBy": { "type": "array", "description": "UIDs who pinned this conversation." },
+        "archivedBy": { "type": "array", "description": "UIDs who archived this conversation." },
+        "mutedBy": { "type": "array", "description": "UIDs who muted notifications for this conversation." },
         "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
       },
@@ -50,7 +74,7 @@
     },
     "Message": {
       "title": "Message",
-      "description": "Immutable end-to-end encrypted chat message.",
+      "description": "End-to-end encrypted chat message with optional reply reference and emoji reactions.",
       "type": "object",
       "properties": {
         "conversationId": { "type": "string", "description": "Parent conversation document ID." },
@@ -61,6 +85,9 @@
         "iv": { "type": "string", "description": "Base64 12-byte GCM initialization vector." },
         "senderPublicKey": { "type": "string", "description": "Base64 X.509 EC P-256 sender public key snapshot." },
         "recipientPublicKey": { "type": "string", "description": "Base64 X.509 EC P-256 recipient public key snapshot." },
+        "replyToId": { "type": "string", "description": "Optional referenced message document ID." },
+        "replyToSenderId": { "type": "string", "description": "Optional sender UID of the referenced message." },
+        "reactions": { "type": "object", "description": "Optional map of participant UID to emoji reaction." },
         "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." }
       },
       "required": ["conversationId", "participantIds", "senderId", "recipientId", "ciphertext", "iv", "senderPublicKey", "recipientPublicKey", "createdAt"]
@@ -81,15 +108,15 @@
   "firestore": {
     "/user_directory/{userId}": {
       "schema": { "$ref": "#/entities/UserDirectory" },
-      "description": "Non-PII directory profiles for finding peers and exchanging E2EE public keys."
+      "description": "Non-PII directory profiles for finding peers, presence, stories, and exchanging E2EE public keys."
     },
     "/user_private/{userId}": {
       "schema": { "$ref": "#/entities/UserPrivate" },
       "description": "Private account record restricted to owner and verified admins."
     },
     "/admins/{adminUid}": {
-      "schema": "object",
-      "description": "Read-only trusted admin membership documents."
+      "schema": { "$ref": "#/entities/AdminMember" },
+      "description": "Trusted admin membership documents managed solely by the app owner."
     },
     "/app_config/{configId}": {
       "schema": { "$ref": "#/entities/AppConfig" },
@@ -97,11 +124,11 @@
     },
     "/conversations/{conversationId}": {
       "schema": { "$ref": "#/entities/Conversation" },
-      "description": "Direct conversation records with encrypted preview metadata."
+      "description": "Direct conversation records with encrypted preview and chat metadata."
     },
     "/conversations/{conversationId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/Message" },
-      "description": "Immutable E2EE messages scoped to the two participants."
+      "description": "E2EE messages scoped to the two participants with optional reaction updates."
     }
   }
 }

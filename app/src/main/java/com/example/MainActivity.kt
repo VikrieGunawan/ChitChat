@@ -1,17 +1,52 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.notifications.ChatNotificationManager
 import com.example.ui.ChitChatRoot
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
+  private val pendingTargetFlow = MutableStateFlow<Pair<String, String>?>(null)
+
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
+    ChatNotificationManager.ensureChannel(this)
+    handleNotificationIntent(intent)
     setContent {
-      ChitChatRoot()
+      val pendingTarget by pendingTargetFlow.collectAsStateWithLifecycle()
+      ChitChatRoot(
+        pendingConversationTarget = pendingTarget,
+        onPendingTargetConsumed = { pendingTargetFlow.value = null },
+        onScreenPrivacyChanged = { enabled ->
+          if (enabled) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+          } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+          }
+        },
+      )
+    }
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    handleNotificationIntent(intent)
+  }
+
+  private fun handleNotificationIntent(intent: Intent?) {
+    val convId = intent?.getStringExtra(ChatNotificationManager.EXTRA_CONVERSATION_ID)
+    val peerUid = intent?.getStringExtra(ChatNotificationManager.EXTRA_PEER_UID)
+    if (!convId.isNullOrBlank() && !peerUid.isNullOrBlank()) {
+      pendingTargetFlow.value = convId to peerUid
     }
   }
 }

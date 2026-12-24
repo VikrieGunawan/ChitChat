@@ -18,10 +18,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Group
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -49,7 +53,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.AdminMember
 import com.example.data.AppConfig
+import com.example.data.OWNER_ADMIN_EMAIL
 import com.example.data.UiState
 import com.example.data.UserPrivate
 import com.example.ui.components.ExpressiveLoadingBox
@@ -59,6 +65,8 @@ import com.example.ui.components.UserAvatar
 @Composable
 fun AdminPanelScreen(
   currentUserId: String,
+  isOwner: Boolean,
+  adminsState: UiState<List<AdminMember>>,
   usersState: UiState<List<UserPrivate>>,
   totalConversations: Int,
   appConfig: AppConfig?,
@@ -66,9 +74,12 @@ fun AdminPanelScreen(
   onBack: () -> Unit,
   onSaveConfig: (String, Boolean) -> Unit,
   onToggleUserSuspended: (String, Boolean) -> Unit,
+  onAddAdmin: (UserPrivate) -> Unit,
+  onRemoveAdmin: (String, String) -> Unit,
 ) {
   var announcement by remember { mutableStateOf("") }
   var maintenanceMode by remember { mutableStateOf(false) }
+  var searchQuery by remember { mutableStateOf("") }
 
   LaunchedEffect(appConfig?.announcement, appConfig?.maintenanceMode) {
     if (appConfig != null) {
@@ -77,7 +88,16 @@ fun AdminPanelScreen(
     }
   }
 
-  val userCount = (usersState as? UiState.Success)?.data?.size ?: 0
+  val admins = (adminsState as? UiState.Success)?.data.orEmpty()
+  val adminUids = remember(admins) { admins.map { it.uid }.toSet() }
+  val allUsers = (usersState as? UiState.Success)?.data.orEmpty()
+  val filteredUsers = remember(allUsers, searchQuery) {
+    val needle = searchQuery.trim().lowercase()
+    if (needle.isEmpty()) allUsers
+    else allUsers.filter {
+      it.displayName.lowercase().contains(needle) || it.email.lowercase().contains(needle)
+    }
+  }
 
   Scaffold(
     contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -98,10 +118,23 @@ fun AdminPanelScreen(
           }
         },
         title = {
-          Text(
-            text = stringResource(R.string.admin_title),
-            style = MaterialTheme.typography.titleLarge,
-          )
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+              text = stringResource(R.string.admin_title),
+              style = MaterialTheme.typography.titleLarge,
+            )
+            Surface(
+              shape = RoundedCornerShape(8.dp),
+              color = if (isOwner) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer,
+            ) {
+              Text(
+                text = stringResource(if (isOwner) R.string.admin_owner_badge else R.string.admin_role_badge),
+                style = MaterialTheme.typography.labelSmall,
+                color = if (isOwner) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+              )
+            }
+          }
         },
       )
     },
@@ -117,18 +150,24 @@ fun AdminPanelScreen(
       item {
         Row(
           modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(12.dp),
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
           StatCard(
             icon = Icons.Rounded.Group,
             label = stringResource(R.string.admin_stats_users),
-            value = userCount.toString(),
+            value = allUsers.size.toString(),
             modifier = Modifier.weight(1f),
           )
           StatCard(
             icon = Icons.Rounded.Forum,
             label = stringResource(R.string.admin_stats_chats),
             value = totalConversations.toString(),
+            modifier = Modifier.weight(1f),
+          )
+          StatCard(
+            icon = Icons.Rounded.AdminPanelSettings,
+            label = stringResource(R.string.admin_stats_admins),
+            value = (admins.size + 1).toString(),
             modifier = Modifier.weight(1f),
           )
         }
@@ -183,12 +222,86 @@ fun AdminPanelScreen(
         }
       }
 
+      if (admins.isNotEmpty()) {
+        item {
+          Text(
+            text = stringResource(R.string.admin_admins_header),
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.padding(top = 4.dp, start = 4.dp),
+          )
+        }
+        items(items = admins, key = { "admin_${it.uid}" }) { member ->
+          Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.AdminPanelSettings,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(22.dp),
+              )
+              Spacer(modifier = Modifier.width(12.dp))
+              Column(modifier = Modifier.weight(1f)) {
+                Text(text = member.displayName, style = MaterialTheme.typography.titleSmall)
+                Text(
+                  text = member.email,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+              if (isOwner) {
+                TextButton(
+                  onClick = { onRemoveAdmin(member.uid, member.displayName) },
+                  enabled = !isBusy,
+                  modifier = Modifier.testTag("remove_admin_${member.uid}"),
+                ) {
+                  Text(
+                    text = stringResource(R.string.admin_demote_button),
+                    color = MaterialTheme.colorScheme.error,
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+
       item {
         Text(
           text = stringResource(R.string.admin_users_header),
           style = MaterialTheme.typography.titleMedium,
           color = MaterialTheme.colorScheme.primary,
           modifier = Modifier.padding(top = 6.dp, start = 4.dp),
+        )
+      }
+
+      item {
+        OutlinedTextField(
+          value = searchQuery,
+          onValueChange = { searchQuery = it },
+          placeholder = { Text(stringResource(R.string.admin_search_placeholder)) },
+          leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(20.dp)) },
+          trailingIcon = {
+            if (searchQuery.isNotEmpty()) {
+              IconButton(onClick = { searchQuery = "" }) {
+                Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.action_close), modifier = Modifier.size(18.dp))
+              }
+            }
+          },
+          singleLine = true,
+          shape = RoundedCornerShape(18.dp),
+          modifier = Modifier.fillMaxWidth(),
         )
       }
 
@@ -205,14 +318,24 @@ fun AdminPanelScreen(
         }
         is UiState.Success -> {
           items(
-            items = usersState.data,
+            items = filteredUsers,
             key = { it.uid },
           ) { account ->
+            val targetIsOwner = account.email.equals(OWNER_ADMIN_EMAIL, ignoreCase = true)
+            val targetIsAdmin = account.uid in adminUids
+            val canSuspend = !targetIsOwner && account.uid != currentUserId && (isOwner || !targetIsAdmin)
+            val canChangeAdmin = isOwner && !targetIsOwner
             AdminAccountRow(
               account = account,
-              isSelf = account.uid == currentUserId,
-              onToggleSuspended = {
-                onToggleUserSuspended(account.uid, !account.suspended)
+              targetIsOwner = targetIsOwner,
+              targetIsAdmin = targetIsAdmin,
+              canSuspend = canSuspend,
+              canChangeAdmin = canChangeAdmin,
+              isBusy = isBusy,
+              onToggleSuspended = { onToggleUserSuspended(account.uid, !account.suspended) },
+              onToggleAdmin = {
+                if (targetIsAdmin) onRemoveAdmin(account.uid, account.displayName)
+                else onAddAdmin(account)
               },
             )
           }
@@ -230,28 +353,30 @@ private fun StatCard(
   modifier: Modifier = Modifier,
 ) {
   Surface(
-    shape = RoundedCornerShape(24.dp),
+    shape = RoundedCornerShape(22.dp),
     color = MaterialTheme.colorScheme.primaryContainer,
     modifier = modifier,
   ) {
-    Column(modifier = Modifier.padding(18.dp)) {
+    Column(modifier = Modifier.padding(14.dp)) {
       Icon(
         imageVector = icon,
         contentDescription = null,
         tint = MaterialTheme.colorScheme.onPrimaryContainer,
-        modifier = Modifier.size(22.dp),
+        modifier = Modifier.size(20.dp),
       )
-      Spacer(modifier = Modifier.height(10.dp))
+      Spacer(modifier = Modifier.height(8.dp))
       Text(
         text = value,
-        style = MaterialTheme.typography.headlineMedium,
+        style = MaterialTheme.typography.headlineSmall,
         fontWeight = FontWeight.Bold,
         color = MaterialTheme.colorScheme.onPrimaryContainer,
       )
       Text(
         text = label,
-        style = MaterialTheme.typography.labelMedium,
-        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
       )
     }
   }
@@ -260,70 +385,141 @@ private fun StatCard(
 @Composable
 private fun AdminAccountRow(
   account: UserPrivate,
-  isSelf: Boolean,
+  targetIsOwner: Boolean,
+  targetIsAdmin: Boolean,
+  canSuspend: Boolean,
+  canChangeAdmin: Boolean,
+  isBusy: Boolean,
   onToggleSuspended: () -> Unit,
+  onToggleAdmin: () -> Unit,
 ) {
   Surface(
     shape = RoundedCornerShape(20.dp),
     color = MaterialTheme.colorScheme.surfaceContainerLow,
     modifier = Modifier.fillMaxWidth(),
   ) {
-    Row(
+    Column(
       modifier = Modifier
         .fillMaxWidth()
         .padding(horizontal = 14.dp, vertical = 12.dp),
-      verticalAlignment = Alignment.CenterVertically,
     ) {
-      UserAvatar(
-        name = account.displayName,
-        photoUrl = null,
-        size = 44.dp,
-        cornerRadius = 16.dp,
-      )
-      Spacer(modifier = Modifier.width(12.dp))
-      Column(modifier = Modifier.weight(1f)) {
-        Text(
-          text = account.displayName,
-          style = MaterialTheme.typography.titleSmall,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        UserAvatar(
+          name = account.displayName,
+          photoUrl = null,
+          size = 44.dp,
+          cornerRadius = 16.dp,
         )
-        Text(
-          text = account.email,
-          style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(modifier = Modifier.height(4.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-          Icon(
-            imageVector = if (account.suspended) Icons.Rounded.Block else Icons.Rounded.CheckCircle,
-            contentDescription = null,
-            tint = if (account.suspended) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(13.dp),
-          )
-          Spacer(modifier = Modifier.width(4.dp))
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+              text = account.displayName,
+              style = MaterialTheme.typography.titleSmall,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+            if (targetIsOwner) {
+              RoleChip(stringResource(R.string.admin_owner_badge), MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
+            } else if (targetIsAdmin) {
+              RoleChip(stringResource(R.string.admin_role_badge), MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.onSecondaryContainer)
+            }
+          }
           Text(
-            text = stringResource(
-              if (account.suspended) R.string.admin_suspended_badge else R.string.admin_active_badge
-            ),
-            style = MaterialTheme.typography.labelSmall,
-            color = if (account.suspended) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+            text = account.email,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
           )
+          Spacer(modifier = Modifier.height(4.dp))
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+              imageVector = when {
+                targetIsOwner -> Icons.Rounded.Shield
+                account.suspended -> Icons.Rounded.Block
+                else -> Icons.Rounded.CheckCircle
+              },
+              contentDescription = null,
+              tint = when {
+                targetIsOwner -> MaterialTheme.colorScheme.primary
+                account.suspended -> MaterialTheme.colorScheme.error
+                else -> MaterialTheme.colorScheme.primary
+              },
+              modifier = Modifier.size(13.dp),
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+              text = stringResource(
+                when {
+                  targetIsOwner -> R.string.admin_protected_badge
+                  account.suspended -> R.string.admin_suspended_badge
+                  else -> R.string.admin_active_badge
+                }
+              ),
+              style = MaterialTheme.typography.labelSmall,
+              color = if (account.suspended && !targetIsOwner) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+            )
+          }
         }
       }
-      if (!isSelf) {
-        TextButton(
-          onClick = onToggleSuspended,
-          modifier = Modifier.testTag("toggle_suspend_${account.uid}"),
+
+      if (canChangeAdmin || canSuspend) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp),
+          horizontalArrangement = Arrangement.End,
         ) {
-          Text(
-            text = if (account.suspended) "Restore" else "Suspend",
-            color = if (account.suspended) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
-          )
+          if (canChangeAdmin) {
+            TextButton(
+              onClick = onToggleAdmin,
+              enabled = !isBusy,
+              modifier = Modifier.testTag("toggle_admin_${account.uid}"),
+            ) {
+              Text(
+                text = stringResource(if (targetIsAdmin) R.string.admin_demote_button else R.string.admin_promote_button),
+                color = MaterialTheme.colorScheme.primary,
+              )
+            }
+          }
+          if (canSuspend) {
+            TextButton(
+              onClick = onToggleSuspended,
+              enabled = !isBusy,
+              modifier = Modifier.testTag("toggle_suspend_${account.uid}"),
+            ) {
+              Text(
+                text = if (account.suspended) "Restore" else "Suspend",
+                color = if (account.suspended) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+              )
+            }
+          }
         }
       }
     }
+  }
+}
+
+@Composable
+private fun RoleChip(
+  text: String,
+  containerColor: androidx.compose.ui.graphics.Color,
+  contentColor: androidx.compose.ui.graphics.Color,
+) {
+  Surface(
+    shape = RoundedCornerShape(6.dp),
+    color = containerColor,
+  ) {
+    Text(
+      text = text,
+      style = MaterialTheme.typography.labelSmall,
+      color = contentColor,
+      fontWeight = FontWeight.SemiBold,
+      modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+    )
   }
 }

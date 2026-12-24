@@ -8,7 +8,6 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
-import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.snapshots
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
@@ -40,6 +39,10 @@ class ChitChatRepository(
     return crypto.computeFingerprint(pubKey)
   }
 
+  fun isOwnerUser(user: FirebaseUser? = auth.currentUser): Boolean {
+    return user?.email.equals(OWNER_ADMIN_EMAIL, ignoreCase = true) && user?.isEmailVerified == true
+  }
+
   suspend fun ensureUserProvisioned(user: FirebaseUser): Result<Unit> {
     val uid = user.uid
     val dirPath = "user_directory/$uid"
@@ -64,19 +67,22 @@ class ChitChatRepository(
           "publicKey" to publicKey,
           "statusText" to "Available",
           "suspended" to false,
+          "online" to true,
+          "lastSeenAt" to FieldValue.serverTimestamp(),
           "createdAt" to FieldValue.serverTimestamp(),
           "updatedAt" to FieldValue.serverTimestamp(),
         ).filterValues { it != null }
         dirRef.set(dirPayload).await()
       } else {
         val existingPubKey = dirSnap.getString("publicKey")
+        val updates = mutableMapOf<String, Any>(
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
         if (existingPubKey != publicKey) {
-          dirRef.update(
-            mapOf(
-              "publicKey" to publicKey,
-              "updatedAt" to FieldValue.serverTimestamp(),
-            )
-          ).await()
+          updates["publicKey"] = publicKey
+        }
+        if (updates.size > 1) {
+          dirRef.update(updates).await()
         }
       }
 
@@ -156,10 +162,10 @@ class ChitChatRepository(
       db.collection("conversations").document(conversationId)
         .collection("messages")
         .whereArrayContains("participantIds", uid)
-        .orderBy("createdAt", Query.Direction.ASCENDING)
         .snapshots()
         .map { snapshot ->
           snapshot.toObjects(EncryptedMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            .sortedBy { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
         }
         .catch { error -> logFlowError(error, OperationType.LIST, path, uid); throw error }
     )
@@ -172,6 +178,19 @@ class ChitChatRepository(
         .snapshots()
         .map { it.toObject(AppConfig::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
         .catch { error -> logFlowError(error, OperationType.GET, path, uid); throw error }
+    )
+  }
+
+  fun observeAdmins(uid: String): Flow<List<AdminMember>> = flow {
+    val path = "admins"
+    emitAll(
+      db.collection(path)
+        .snapshots()
+        .map { snapshot ->
+          snapshot.toObjects(AdminMember::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            .sortedBy { it.displayName.lowercase(Locale.ROOT) }
+        }
+        .catch { error -> logFlowError(error, OperationType.LIST, path, uid); throw error }
     )
   }
 
@@ -201,14 +220,20 @@ class ChitChatRepository(
   }
 
   suspend fun checkAdminStatus(uid: String): Boolean {
-    val user = auth.currentUser ?: return false
-    if (user.email.equals(OWNER_ADMIN_EMAIL, ignoreCase = true) && user.isEmailVerified) {
-      return true
-    }
+    if (isOwnerUser()) return true
     return try {
       db.collection("admins").document(uid).get().await().exists()
     } catch (_: Exception) {
       false
+    }
+  }
+
+  suspend fun getPeerDirectory(peerUid: String): UserDirectory? {
+    return try {
+      db.collection("user_directory").document(peerUid).get().await()
+        .toObject(UserDirectory::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+    } catch (_: Exception) {
+      null
     }
   }
 
@@ -227,6 +252,9 @@ class ChitChatRepository(
       recipientId = message.recipientId,
       text = result.getOrElse { "" },
       createdAt = message.createdAt,
+      replyToId = message.replyToId,
+      replyToSenderId = message.replyToSenderId,
+      reactions = message.reactions,
       decryptionFailed = result.isFailure,
     )
   }
@@ -272,6 +300,11 @@ class ChitChatRepository(
           "lastIv" to "",
           "lastSenderId" to "",
           "lastSenderName" to "",
+          "readAtMap" to mapOf(uid to FieldValue.serverTimestamp()),
+          "unreadCountMap" to mapOf(uid to 0L, peerUid to 0L),
+          "pinnedBy" to emptyList<String>(),
+          "archivedBy" to emptyList<String>(),
+          "mutedBy" to emptyList<String>(),
           "lastMessageAt" to FieldValue.serverTimestamp(),
           "createdAt" to FieldValue.serverTimestamp(),
           "updatedAt" to FieldValue.serverTimestamp(),
@@ -292,6 +325,8 @@ class ChitChatRepository(
     peer: UserDirectory,
     senderDisplayName: String,
     plaintext: String,
+    replyToId: String? = null,
+    replyToSenderId: String? = null,
   ): Result<Unit> {
     val trimmed = plaintext.trim()
     if (trimmed.isEmpty()) return Result.success(Unit)
@@ -324,6 +359,11 @@ class ChitChatRepository(
             "lastIv" to encrypted.iv,
             "lastSenderId" to uid,
             "lastSenderName" to senderDisplayName.take(60).ifBlank { "Member" },
+            "readAtMap" to mapOf(uid to FieldValue.serverTimestamp()),
+            "unreadCountMap" to mapOf(uid to 0L, peer.uid to 1L),
+            "pinnedBy" to emptyList<String>(),
+            "archivedBy" to emptyList<String>(),
+            "mutedBy" to emptyList<String>(),
             "lastMessageAt" to FieldValue.serverTimestamp(),
             "createdAt" to FieldValue.serverTimestamp(),
             "updatedAt" to FieldValue.serverTimestamp(),
@@ -338,31 +378,130 @@ class ChitChatRepository(
             "lastSenderId" to uid,
             "lastSenderName" to senderDisplayName.take(60).ifBlank { "Member" },
             "lastMessageAt" to FieldValue.serverTimestamp(),
+            "readAtMap.$uid" to FieldValue.serverTimestamp(),
+            "typingMap.$uid" to FieldValue.delete(),
+            "unreadCountMap.${peer.uid}" to FieldValue.increment(1L),
             "updatedAt" to FieldValue.serverTimestamp(),
           ),
         )
       }
 
-      batch.set(
-        msgRef,
-        mapOf(
-          "conversationId" to conversationId,
-          "participantIds" to participants,
-          "senderId" to uid,
-          "recipientId" to peer.uid,
-          "ciphertext" to encrypted.ciphertext,
-          "iv" to encrypted.iv,
-          "senderPublicKey" to myPublicKey,
-          "recipientPublicKey" to peer.publicKey,
-          "createdAt" to FieldValue.serverTimestamp(),
-        ),
-      )
+      val messagePayload = mutableMapOf<String, Any?>(
+        "conversationId" to conversationId,
+        "participantIds" to participants,
+        "senderId" to uid,
+        "recipientId" to peer.uid,
+        "ciphertext" to encrypted.ciphertext,
+        "iv" to encrypted.iv,
+        "senderPublicKey" to myPublicKey,
+        "recipientPublicKey" to peer.publicKey,
+        "replyToId" to replyToId?.take(160),
+        "replyToSenderId" to replyToSenderId?.take(128),
+        "createdAt" to FieldValue.serverTimestamp(),
+      ).filterValues { it != null }
+
+      batch.set(msgRef, messagePayload)
       batch.commit().await()
       Result.success(Unit)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
       handleFirestoreError(e, OperationType.WRITE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun markConversationRead(
+    conversationId: String,
+    sendReadReceipt: Boolean,
+  ): Result<Unit> {
+    val path = "conversations/$conversationId"
+    return try {
+      val uid = requireUserId()
+      val updates = mutableMapOf<String, Any>(
+        "unreadCountMap.$uid" to 0L,
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+      if (sendReadReceipt) {
+        updates["readAtMap.$uid"] = FieldValue.serverTimestamp()
+      }
+      db.collection("conversations").document(conversationId)
+        .update(updates)
+        .await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun setTypingStatus(conversationId: String, isTyping: Boolean): Result<Unit> {
+    val path = "conversations/$conversationId"
+    return try {
+      val uid = requireUserId()
+      val value = if (isTyping) FieldValue.serverTimestamp() else FieldValue.delete()
+      db.collection("conversations").document(conversationId)
+        .update(
+          mapOf(
+            "typingMap.$uid" to value,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        )
+        .await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      Result.success(Unit)
+    }
+  }
+
+  suspend fun setConversationFlag(
+    conversationId: String,
+    flag: ConversationFlag,
+    enabled: Boolean,
+  ): Result<Unit> {
+    val path = "conversations/$conversationId"
+    return try {
+      val uid = requireUserId()
+      val mutation = if (enabled) FieldValue.arrayUnion(uid) else FieldValue.arrayRemove(uid)
+      db.collection("conversations").document(conversationId)
+        .update(
+          mapOf(
+            flag.fieldName to mutation,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        )
+        .await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun toggleReaction(
+    conversationId: String,
+    messageId: String,
+    emoji: String?,
+  ): Result<Unit> {
+    val path = "conversations/$conversationId/messages/$messageId"
+    return try {
+      val uid = requireUserId()
+      val value = if (emoji.isNullOrBlank()) FieldValue.delete() else emoji.take(16)
+      db.collection("conversations").document(conversationId)
+        .collection("messages").document(messageId)
+        .update("reactions.$uid", value)
+        .await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
       Result.failure(e)
     }
   }
@@ -433,6 +572,82 @@ class ChitChatRepository(
     }
   }
 
+  suspend fun setPresence(online: Boolean): Result<Unit> {
+    val uid = auth.currentUser?.uid ?: return Result.success(Unit)
+    return try {
+      db.collection("user_directory").document(uid)
+        .update(
+          mapOf(
+            "online" to online,
+            "lastSeenAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        )
+        .await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      Result.success(Unit)
+    }
+  }
+
+  suspend fun publishStory(text: String, colorKey: String): Result<Unit> {
+    val uid = try {
+      requireUserId()
+    } catch (e: Exception) {
+      return Result.failure(e)
+    }
+    val path = "user_directory/$uid"
+    return try {
+      val cleanText = text.trim().take(200)
+      require(cleanText.isNotEmpty()) { "Status update cannot be empty." }
+      db.collection("user_directory").document(uid)
+        .update(
+          mapOf(
+            "storyText" to cleanText,
+            "storyColor" to colorKey.take(24),
+            "storyUpdatedAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        )
+        .await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun clearStory(): Result<Unit> {
+    val uid = try {
+      requireUserId()
+    } catch (e: Exception) {
+      return Result.failure(e)
+    }
+    val path = "user_directory/$uid"
+    return try {
+      db.collection("user_directory").document(uid)
+        .update(
+          mapOf(
+            "storyText" to null,
+            "storyColor" to null,
+            "storyUpdatedAt" to null,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        )
+        .await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
   suspend fun setAdminPanelEnabled(enabled: Boolean): Result<Unit> {
     val uid = try {
       requireUserId()
@@ -454,6 +669,50 @@ class ChitChatRepository(
       throw e
     } catch (e: Exception) {
       handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun addAdmin(target: UserPrivate): Result<Unit> {
+    val path = "admins/${target.uid}"
+    return try {
+      val uid = requireUserId()
+      require(isOwnerUser()) { "Only the app owner can promote admins." }
+      require(target.uid.isNotBlank() && !target.email.equals(OWNER_ADMIN_EMAIL, ignoreCase = true)) {
+        "Cannot promote this account."
+      }
+      db.collection("admins").document(target.uid)
+        .set(
+          mapOf(
+            "uid" to target.uid,
+            "email" to target.email.take(254),
+            "displayName" to target.displayName.take(60).ifBlank { "Admin" },
+            "addedBy" to uid,
+            "createdAt" to FieldValue.serverTimestamp(),
+          )
+        )
+        .await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.CREATE, path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun removeAdmin(targetUid: String): Result<Unit> {
+    val path = "admins/$targetUid"
+    return try {
+      requireUserId()
+      require(isOwnerUser()) { "Only the app owner can remove admins." }
+      require(targetUid.isNotBlank()) { "Invalid admin account." }
+      db.collection("admins").document(targetUid).delete().await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.DELETE, path)
       Result.failure(e)
     }
   }
