@@ -77,7 +77,7 @@ jobs:
             echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
             echo "STORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
-            keytool -list -v -keystore "$KEYSTORE_FILE" -storepass "$STORE_PASSWORD" -alias upload | grep -E "SHA1:|SHA256:" || true
+            keytool -list -v -keystore "$KEYSTORE_FILE" -storepass "$STORE_PASSWORD" | grep -E "Alias name:|SHA1:|SHA256:|keytool error:" || true
           else
             echo "WARNING: Keystore secrets incomplete; generating a temporary keystore with a new SHA-1."
             TEMP_PASS="$(openssl rand -hex 16)"
@@ -94,7 +94,7 @@ jobs:
             echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
             echo "STORE_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
-            keytool -list -v -keystore "$KEYSTORE_FILE" -storepass "$TEMP_PASS" -alias upload | grep -E "SHA1:|SHA256:" || true
+            keytool -list -v -keystore "$KEYSTORE_FILE" -storepass "$TEMP_PASS" | grep -E "Alias name:|SHA1:|SHA256:|keytool error:" || true
           fi
 
       - name: Build release APK
