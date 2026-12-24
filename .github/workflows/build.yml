@@ -73,12 +73,13 @@ jobs:
           KEYSTORE_FILE="$GITHUB_WORKSPACE/my-upload-key.jks"
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
             printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
-            echo "Using release keystore from GitHub Secrets."
+            echo "=== KEYSTORE SOURCE: GITHUB SECRETS ==="
             echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
             echo "STORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
-            keytool -list -v -keystore "$KEYSTORE_FILE" -storepass "$STORE_PASSWORD" | grep -E "Alias name:|SHA1:|SHA256:|keytool error:" || true
+            keytool -list -v -keystore "$KEYSTORE_FILE" -storepass "$STORE_PASSWORD" 2>&1 | grep -E "Alias name:|SHA1:|SHA256:|keytool error:" || echo "KEYTOOL_MATCH_EMPTY"
           else
+            echo "=== KEYSTORE SOURCE: TEMPORARY GENERATED ==="
             echo "WARNING: Keystore secrets incomplete; generating a temporary keystore with a new SHA-1."
             TEMP_PASS="$(openssl rand -hex 16)"
             keytool -genkeypair \
@@ -94,11 +95,23 @@ jobs:
             echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
             echo "STORE_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
-            keytool -list -v -keystore "$KEYSTORE_FILE" -storepass "$TEMP_PASS" | grep -E "Alias name:|SHA1:|SHA256:|keytool error:" || true
+            keytool -list -v -keystore "$KEYSTORE_FILE" -storepass "$TEMP_PASS" 2>&1 | grep -E "Alias name:|SHA1:|SHA256:|keytool error:" || echo "KEYTOOL_MATCH_EMPTY"
           fi
 
       - name: Build release APK
         run: $GRADLE_CMD assembleRelease --no-daemon
+
+      - name: Print release APK SHA-1 and SHA-256
+        run: |
+          echo "=== RELEASE APK CERTIFICATE ==="
+          APK_FILE="$(ls app/build/outputs/apk/release/*.apk | head -n 1)"
+          echo "APK_FILE=$APK_FILE"
+          APKSIGNER="$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1)"
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$APK_FILE"
+          else
+            keytool -printcert -jarfile "$APK_FILE"
+          fi
 
       - name: Upload release APK artifact
         uses: actions/upload-artifact@v4
