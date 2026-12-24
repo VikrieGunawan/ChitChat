@@ -35,7 +35,8 @@
     <string name="settings_handle">Handle</string>
     <string name="settings_status">Status</string>
     <string name="settings_public_key">Key fingerprint</string>
-    <string name="settings_dynamic_color">Dynamic color</string>
+    <string name="settings_dynamic_color">Material You</string>
+    <string name="settings_dynamic_color_desc">Adapt app colors to your device wallpaper.</string>
     <string name="settings_admin_toggle">Enable Admin Panel</string>
     <string name="settings_admin_toggle_desc">Adds the owner console shortcut to Settings.</string>
     <string name="settings_open_admin">Open Admin Panel</string>

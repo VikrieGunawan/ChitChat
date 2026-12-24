@@ -95,6 +95,9 @@ private enum class HomeTab(
 
 @Composable
 fun ChitChatRoot() {
+  val context = LocalContext.current
+  val preferences = remember(context) { UserPreferences(context.applicationContext) }
+  val dynamicColor by preferences.dynamicColor.collectAsStateWithLifecycle(initialValue = true)
   var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
   DisposableEffect(Unit) {
     val listener = FirebaseAuth.AuthStateListener { auth ->
@@ -107,20 +110,23 @@ fun ChitChatRoot() {
   }
 
   val user = currentUser
-  if (user == null) {
-    ChitChatTheme(dynamicColor = false) {
+  ChitChatTheme(dynamicColor = dynamicColor) {
+    if (user == null) {
       AuthScreen(onAuthSuccess = { currentUser = Firebase.auth.currentUser })
-    }
-  } else {
-    key(user.uid) {
-      AuthenticatedApp(currentUserId = user.uid)
+    } else {
+      key(user.uid) {
+        AuthenticatedApp(currentUserId = user.uid, preferences = preferences)
+      }
     }
   }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun AuthenticatedApp(currentUserId: String) {
+private fun AuthenticatedApp(
+  currentUserId: String,
+  preferences: UserPreferences,
+) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
   val credentialManager = remember { CredentialManager.create(context) }
@@ -133,7 +139,6 @@ private fun AuthenticatedApp(currentUserId: String) {
         val db = FirebaseFirestore.getInstance(app.getString(R.string.firestore_database_id))
         val crypto = E2eeCryptoManager(app)
         val repository = ChitChatRepository(db, crypto)
-        val preferences = UserPreferences(app)
         ChatViewModel(repository, preferences, currentUserId)
       }
     },

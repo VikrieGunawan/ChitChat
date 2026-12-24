@@ -9,6 +9,8 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialException
+import androidx.credentials.exceptions.NoCredentialException
 import com.example.R
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
@@ -19,6 +21,7 @@ import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
@@ -67,14 +70,20 @@ fun attemptAutoSignIn(
       if (credential is CustomCredential && credential.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
         val token = GoogleIdTokenCredential.createFrom(credential.data).idToken
         Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
-        onAuthSuccess()
+        withContext(Dispatchers.Main) {
+          onAuthSuccess()
+        }
       } else {
-        onUnauthenticated()
+        withContext(Dispatchers.Main) {
+          onUnauthenticated()
+        }
       }
     } catch (e: CancellationException) {
       throw e
     } catch (_: Exception) {
-      onUnauthenticated()
+      withContext(Dispatchers.Main) {
+        onUnauthenticated()
+      }
     }
   }
 }
@@ -85,7 +94,7 @@ fun onGoogleSignInClicked(
   scope: CoroutineScope,
   onAuthSuccess: () -> Unit,
   onAuthError: (String) -> Unit,
-  onAuthCancelled: () -> Unit = {},
+  onAuthCancelled: (String?) -> Unit = {},
 ) {
   val activity = context.findActivity() ?: run {
     onAuthError("Unable to launch Google Sign-In without an Activity context")
@@ -106,19 +115,45 @@ fun onGoogleSignInClicked(
       val credential = credentialManager.getCredential(activity, request).credential
       if (credential is CustomCredential && credential.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
         val token = GoogleIdTokenCredential.createFrom(credential.data).idToken
-        Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
-        onAuthSuccess()
+        val result = Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
+        if (result.user != null) {
+          withContext(Dispatchers.Main) {
+            onAuthSuccess()
+          }
+        } else {
+          withContext(Dispatchers.Main) {
+            onAuthError("Firebase returned no authenticated user")
+          }
+        }
       } else {
-        onAuthError("Unexpected credential type")
+        withContext(Dispatchers.Main) {
+          onAuthError("Unexpected credential type")
+        }
       }
     } catch (e: GetCredentialCancellationException) {
       Log.w(AUTH_TAG, "Google Sign-In cancelled or dismissed: ${e.message}", e)
-      onAuthCancelled()
+      withContext(Dispatchers.Main) {
+        onAuthCancelled(
+          "Sign-in was cancelled. If this persists, verify the app signing SHA-1 is registered in Firebase."
+        )
+      }
+    } catch (e: NoCredentialException) {
+      Log.w(AUTH_TAG, "No Google credential available: ${e.message}", e)
+      withContext(Dispatchers.Main) {
+        onAuthError("No Google account found on this device.")
+      }
+    } catch (e: GetCredentialException) {
+      Log.e(AUTH_TAG, "Credential Manager error: ${e.type} ${e.errorMessage}", e)
+      withContext(Dispatchers.Main) {
+        onAuthError(e.errorMessage?.toString() ?: e.localizedMessage ?: "Sign in failed")
+      }
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
       Log.e(AUTH_TAG, "Google Sign-In failed", e)
-      onAuthError(e.localizedMessage ?: "Sign in failed")
+      withContext(Dispatchers.Main) {
+        onAuthError(e.localizedMessage ?: "Sign in failed")
+      }
     }
   }
 }

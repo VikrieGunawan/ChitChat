@@ -10,6 +10,7 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 
@@ -88,13 +89,35 @@ val ChitChatShapes = Shapes(
 @Composable
 fun ChitChatTheme(
   darkTheme: Boolean = isSystemInDarkTheme(),
-  dynamicColor: Boolean = false,
+  dynamicColor: Boolean = true,
   content: @Composable () -> Unit,
 ) {
   val colorScheme = when {
     dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
       val context = LocalContext.current
-      if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+      if (darkTheme) {
+        val dynamic = dynamicDarkColorScheme(context)
+        val tintedBg = lerp(DarkBackground, dynamic.primary, 0.10f)
+        dynamic.copy(
+          background = tintedBg,
+          surface = tintedBg,
+          surfaceContainerLow = lerp(DarkSurfaceContainerLow, dynamic.primary, 0.10f),
+          surfaceContainer = lerp(DarkSurfaceContainer, dynamic.primary, 0.12f),
+          surfaceContainerHigh = lerp(DarkSurfaceContainerHigh, dynamic.primary, 0.14f),
+          surfaceContainerHighest = lerp(DarkSurfaceContainerHighest, dynamic.primary, 0.16f),
+        )
+      } else {
+        val dynamic = dynamicLightColorScheme(context)
+        val tintedBg = lerp(LightBackground, dynamic.primary, 0.05f)
+        dynamic.copy(
+          background = tintedBg,
+          surface = tintedBg,
+          surfaceContainerLow = lerp(LightSurfaceContainerLow, dynamic.primary, 0.04f),
+          surfaceContainer = lerp(LightSurfaceContainer, dynamic.primary, 0.06f),
+          surfaceContainerHigh = lerp(LightSurfaceContainerHigh, dynamic.primary, 0.08f),
+          surfaceContainerHighest = lerp(LightSurfaceContainerHighest, dynamic.primary, 0.10f),
+        )
+      }
     }
     darkTheme -> DarkColorScheme
     else -> LightColorScheme

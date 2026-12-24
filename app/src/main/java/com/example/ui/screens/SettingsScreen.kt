@@ -207,10 +207,17 @@ fun SettingsScreen(
             modifier = Modifier.size(20.dp),
           )
           Spacer(modifier = Modifier.width(12.dp))
-          Text(
-            text = stringResource(R.string.settings_dynamic_color),
-            style = MaterialTheme.typography.bodyLarge,
-          )
+          Column {
+            Text(
+              text = stringResource(R.string.settings_dynamic_color),
+              style = MaterialTheme.typography.bodyLarge,
+            )
+            Text(
+              text = stringResource(R.string.settings_dynamic_color_desc),
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
         }
         Switch(
           checked = dynamicColor,

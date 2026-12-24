@@ -51,7 +51,7 @@ class ChatViewModel(
   val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
 
   val dynamicColor: StateFlow<Boolean> = preferences.dynamicColor
-    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), false)
+    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), true)
 
   val localKeyFingerprint: String = repository.localKeyFingerprint(currentUserId)
 

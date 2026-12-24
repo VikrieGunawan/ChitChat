@@ -5,6 +5,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,14 +25,14 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.VerifiedUser
-import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -60,7 +62,7 @@ import com.example.auth.onGoogleSignInClicked
 fun AuthScreen(onAuthSuccess: () -> Unit) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
-  val credentialManager = remember { CredentialManager.create(context) }
+  val credentialManager = remember(context) { CredentialManager.create(context) }
   var isLoading by remember { mutableStateOf(false) }
   var errorMessage by remember { mutableStateOf<String?>(null) }
   var contentVisible by remember { mutableStateOf(false) }
@@ -76,10 +78,18 @@ fun AuthScreen(onAuthSuccess: () -> Unit) {
     )
   }
 
+  val bg = MaterialTheme.colorScheme.background
+  val bgBrush = Brush.verticalGradient(
+    colors = listOf(
+      lerp(bg, MaterialTheme.colorScheme.primaryContainer, 0.18f),
+      bg,
+    )
+  )
+
   Box(
     modifier = Modifier
       .fillMaxSize()
-      .background(MaterialTheme.colorScheme.background)
+      .background(bgBrush)
       .windowInsetsPadding(WindowInsets.safeDrawing),
     contentAlignment = Alignment.Center,
   ) {
@@ -181,7 +191,7 @@ fun AuthScreen(onAuthSuccess: () -> Unit) {
             }
           }
 
-          Button(
+          OutlinedButton(
             onClick = {
               errorMessage = null
               isLoading = true
@@ -197,16 +207,20 @@ fun AuthScreen(onAuthSuccess: () -> Unit) {
                   isLoading = false
                   errorMessage = message
                 },
-                onAuthCancelled = {
+                onAuthCancelled = { message ->
                   isLoading = false
+                  if (!message.isNullOrBlank()) {
+                    errorMessage = message
+                  }
                 },
               )
             },
             enabled = !isLoading,
             shape = RoundedCornerShape(20.dp),
-            colors = ButtonDefaults.buttonColors(
-              containerColor = MaterialTheme.colorScheme.primary,
-              contentColor = MaterialTheme.colorScheme.onPrimary,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            colors = ButtonDefaults.outlinedButtonColors(
+              containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
+              contentColor = MaterialTheme.colorScheme.onSurface,
             ),
             modifier = Modifier
               .fillMaxWidth()
@@ -216,19 +230,20 @@ fun AuthScreen(onAuthSuccess: () -> Unit) {
             if (isLoading) {
               CircularProgressIndicator(
                 modifier = Modifier.size(22.dp),
-                color = MaterialTheme.colorScheme.onPrimary,
+                color = MaterialTheme.colorScheme.primary,
                 strokeWidth = 2.dp,
               )
             } else {
-              Icon(
-                imageVector = Icons.Rounded.VerifiedUser,
+              Image(
+                painter = painterResource(id = R.drawable.ic_google_logo),
                 contentDescription = null,
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(22.dp),
               )
-              Spacer(modifier = Modifier.width(10.dp))
+              Spacer(modifier = Modifier.width(12.dp))
               Text(
                 text = stringResource(R.string.auth_google_button),
                 style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurface,
               )
             }
           }

@@ -13,7 +13,7 @@ class UserPreferences(private val context: Context) {
   private val dynamicColorKey = booleanPreferencesKey("dynamic_color")
 
   val dynamicColor: Flow<Boolean> = context.chitchatPrefs.data.map { prefs ->
-    prefs[dynamicColorKey] ?: false
+    prefs[dynamicColorKey] ?: true
   }
 
   suspend fun setDynamicColor(enabled: Boolean) {
