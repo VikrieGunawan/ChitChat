@@ -5,8 +5,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -78,18 +76,10 @@ fun AuthScreen(onAuthSuccess: () -> Unit) {
     )
   }
 
-  val bg = MaterialTheme.colorScheme.background
-  val bgBrush = Brush.verticalGradient(
-    colors = listOf(
-      lerp(bg, MaterialTheme.colorScheme.primaryContainer, 0.18f),
-      bg,
-    )
-  )
-
   Box(
     modifier = Modifier
       .fillMaxSize()
-      .background(bgBrush)
+      .background(MaterialTheme.colorScheme.background)
       .windowInsetsPadding(WindowInsets.safeDrawing),
     contentAlignment = Alignment.Center,
   ) {

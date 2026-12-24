@@ -53,16 +53,15 @@ jobs:
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
-          if [ ! -f app/google-services.json ]; then
-            if [ -z "$GOOGLE_SERVICES_JSON" ]; then
-              echo "Missing app/google-services.json. Add GOOGLE_SERVICES_JSON to repository secrets."
-              exit 1
-            fi
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
             if printf '%s' "$GOOGLE_SERVICES_JSON" | grep -q '^{'; then
               printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
             else
               printf '%s' "$GOOGLE_SERVICES_JSON" | base64 -d > app/google-services.json
             fi
+          elif [ ! -f app/google-services.json ]; then
+            echo "Missing app/google-services.json. Add GOOGLE_SERVICES_JSON to repository secrets."
+            exit 1
           fi
 
       - name: Prepare release keystore
@@ -74,10 +73,13 @@ jobs:
           KEYSTORE_FILE="$GITHUB_WORKSPACE/my-upload-key.jks"
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
             printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+            echo "Using release keystore from GitHub Secrets."
             echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
             echo "STORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+            keytool -list -v -keystore "$KEYSTORE_FILE" -storepass "$STORE_PASSWORD" -alias upload | grep -E "SHA1:|SHA256:" || true
           else
+            echo "WARNING: Keystore secrets incomplete; generating a temporary keystore with a new SHA-1."
             TEMP_PASS="$(openssl rand -hex 16)"
             keytool -genkeypair \
               -v \
@@ -92,6 +94,7 @@ jobs:
             echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
             echo "STORE_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
+            keytool -list -v -keystore "$KEYSTORE_FILE" -storepass "$TEMP_PASS" -alias upload | grep -E "SHA1:|SHA256:" || true
           fi
 
       - name: Build release APK

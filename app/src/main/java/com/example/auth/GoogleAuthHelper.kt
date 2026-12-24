@@ -132,10 +132,14 @@ fun onGoogleSignInClicked(
       }
     } catch (e: GetCredentialCancellationException) {
       Log.w(AUTH_TAG, "Google Sign-In cancelled or dismissed: ${e.message}", e)
+      val detail = e.errorMessage?.toString()?.takeIf { it.isNotBlank() }
+      val message = if (detail != null) {
+        "Sign-in cancelled: $detail"
+      } else {
+        "Sign-in was cancelled. Verify the app signing SHA-1 is registered in Firebase."
+      }
       withContext(Dispatchers.Main) {
-        onAuthCancelled(
-          "Sign-in was cancelled. If this persists, verify the app signing SHA-1 is registered in Firebase."
-        )
+        onAuthCancelled(message)
       }
     } catch (e: NoCredentialException) {
       Log.w(AUTH_TAG, "No Google credential available: ${e.message}", e)
