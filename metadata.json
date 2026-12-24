@@ -1,0 +1,6 @@
+{
+  "name": "ChitChat",
+  "description": "End-to-end encrypted messaging app built with Material 3 Expressive and Firebase",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

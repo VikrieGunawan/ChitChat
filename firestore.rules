@@ -1,0 +1,238 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 160 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        (request.auth.token.email == 'vikriegunawan10@gmail.com' &&
+          request.auth.token.email_verified == true) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidTimestamp(value) {
+      return value is timestamp && value <= request.time;
+    }
+
+    function isValidUserDirectory(data) {
+      return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
+        data.handle is string && data.handle.size() >= 2 && data.handle.size() <= 40 &&
+        data.publicKey is string && data.publicKey.size() >= 32 && data.publicKey.size() <= 512 &&
+        data.suspended is bool &&
+        (!('photoUrl' in data) || data.photoUrl == null || (data.photoUrl is string && data.photoUrl.size() <= 500)) &&
+        (!('statusText' in data) || data.statusText == null || (data.statusText is string && data.statusText.size() <= 120)) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidUserPrivate(data) {
+      return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
+        data.suspended is bool &&
+        data.adminPanelEnabled is bool &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidParticipantPair(list) {
+      return list is list &&
+        list.size() == 2 &&
+        list[0] is string && list[0].size() >= 1 && list[0].size() <= 128 &&
+        list[1] is string && list[1].size() >= 1 && list[1].size() <= 128 &&
+        list[0] != list[1];
+    }
+
+    function isValidConversation(data) {
+      return isValidParticipantPair(data.participantIds) &&
+        data.lastCiphertext is string && data.lastCiphertext.size() <= 8192 &&
+        data.lastIv is string && data.lastIv.size() <= 128 &&
+        data.lastSenderId is string && data.lastSenderId.size() <= 128 &&
+        data.lastSenderName is string && data.lastSenderName.size() <= 60 &&
+        isValidTimestamp(data.lastMessageAt) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidMessage(data) {
+      return data.conversationId is string && isValidId(data.conversationId) &&
+        isValidParticipantPair(data.participantIds) &&
+        data.senderId is string && data.senderId.size() >= 1 && data.senderId.size() <= 128 &&
+        data.recipientId is string && data.recipientId.size() >= 1 && data.recipientId.size() <= 128 &&
+        data.senderId != data.recipientId &&
+        data.ciphertext is string && data.ciphertext.size() >= 1 && data.ciphertext.size() <= 8192 &&
+        data.iv is string && data.iv.size() >= 8 && data.iv.size() <= 128 &&
+        data.senderPublicKey is string && data.senderPublicKey.size() >= 32 && data.senderPublicKey.size() <= 512 &&
+        data.recipientPublicKey is string && data.recipientPublicKey.size() >= 32 && data.recipientPublicKey.size() <= 512 &&
+        isValidTimestamp(data.createdAt);
+    }
+
+    function isValidAppConfig(data) {
+      return data.announcement is string && data.announcement.size() <= 300 &&
+        data.maintenanceMode is bool &&
+        data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    match /admins/{adminUid} {
+      allow get: if isOwner(adminUid) && isValidId(adminUid);
+      allow list, create, update, delete: if false;
+    }
+
+    match /user_directory/{userId} {
+      allow get: if isSignedIn() && isValidId(userId);
+      allow list: if isSignedIn();
+
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserDirectory(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().suspended == false &&
+        incoming().keys().hasAll(['uid', 'displayName', 'handle', 'publicKey', 'suspended', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['uid', 'displayName', 'handle', 'photoUrl', 'publicKey', 'statusText', 'suspended', 'createdAt', 'updatedAt']);
+
+      allow update: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidUserDirectory(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt && (
+          (isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['suspended', 'displayName', 'statusText', 'updatedAt'])) ||
+          (isOwner(userId) &&
+            incoming().suspended == existing().suspended &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'handle', 'photoUrl', 'publicKey', 'statusText', 'updatedAt']))
+        );
+
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    match /user_private/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserPrivate(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().suspended == false &&
+        incoming().adminPanelEnabled == false &&
+        incoming().email == request.auth.token.email &&
+        incoming().keys().hasAll(['uid', 'email', 'displayName', 'suspended', 'adminPanelEnabled', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['uid', 'email', 'displayName', 'suspended', 'adminPanelEnabled', 'createdAt', 'updatedAt']);
+
+      allow update: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidUserPrivate(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt && (
+          (isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['suspended', 'adminPanelEnabled', 'displayName', 'updatedAt'])) ||
+          (isOwner(userId) &&
+            incoming().suspended == existing().suspended &&
+            incoming().adminPanelEnabled == false &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'adminPanelEnabled', 'updatedAt']))
+        );
+
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    match /app_config/{configId} {
+      allow get: if isSignedIn() && configId == 'global';
+      allow list: if false;
+
+      allow create, update: if isAdmin() &&
+        configId == 'global' &&
+        isValidAppConfig(incoming()) &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().keys().hasAll(['announcement', 'maintenanceMode', 'updatedBy', 'updatedAt']) &&
+        incoming().keys().hasOnly(['announcement', 'maintenanceMode', 'updatedBy', 'updatedAt']);
+
+      allow delete: if false;
+    }
+
+    match /conversations/{conversationId} {
+      allow get: if isSignedIn() &&
+        isValidId(conversationId) &&
+        (request.auth.uid in existing().participantIds || isAdmin());
+
+      allow list: if isSignedIn() &&
+        (request.auth.uid in existing().participantIds || isAdmin());
+
+      allow create: if isSignedIn() &&
+        isValidId(conversationId) &&
+        isValidConversation(incoming()) &&
+        request.auth.uid in incoming().participantIds &&
+        incoming().keys().hasAll(['participantIds', 'lastCiphertext', 'lastIv', 'lastSenderId', 'lastSenderName', 'lastMessageAt', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['participantIds', 'lastCiphertext', 'lastIv', 'lastSenderId', 'lastSenderName', 'lastMessageAt', 'createdAt', 'updatedAt']);
+
+      allow update: if isSignedIn() &&
+        isValidId(conversationId) &&
+        isValidConversation(incoming()) &&
+        request.auth.uid in existing().participantIds &&
+        incoming().participantIds == existing().participantIds &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().lastSenderId == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['lastCiphertext', 'lastIv', 'lastSenderId', 'lastSenderName', 'lastMessageAt', 'updatedAt']);
+
+      allow delete: if isSignedIn() &&
+        isValidId(conversationId) &&
+        request.auth.uid in existing().participantIds;
+
+      match /messages/{messageId} {
+        allow get: if isSignedIn() &&
+          isValidId(conversationId) &&
+          isValidId(messageId) &&
+          request.auth.uid in existing().participantIds;
+
+        allow list: if isSignedIn() &&
+          request.auth.uid in existing().participantIds;
+
+        allow create: if isSignedIn() &&
+          isValidId(conversationId) &&
+          isValidId(messageId) &&
+          isValidMessage(incoming()) &&
+          incoming().conversationId == conversationId &&
+          incoming().senderId == request.auth.uid &&
+          request.auth.uid in incoming().participantIds &&
+          incoming().recipientId in incoming().participantIds &&
+          incoming().keys().hasAll(['conversationId', 'participantIds', 'senderId', 'recipientId', 'ciphertext', 'iv', 'senderPublicKey', 'recipientPublicKey', 'createdAt']) &&
+          incoming().keys().hasOnly(['conversationId', 'participantIds', 'senderId', 'recipientId', 'ciphertext', 'iv', 'senderPublicKey', 'recipientPublicKey', 'createdAt']) &&
+          exists(/databases/$(database)/documents/conversations/$(conversationId)) &&
+          request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds;
+
+        allow update: if false;
+
+        allow delete: if isSignedIn() &&
+          isValidId(conversationId) &&
+          isValidId(messageId) &&
+          existing().senderId == request.auth.uid;
+      }
+    }
+  }
+}

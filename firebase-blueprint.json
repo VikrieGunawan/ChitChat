@@ -1,0 +1,107 @@
+{
+  "entities": {
+    "UserDirectory": {
+      "title": "UserDirectory",
+      "description": "Public chat directory profile containing display metadata and E2EE public key without PII.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Auth user ID." },
+        "displayName": { "type": "string", "description": "Display name shown in chat lists." },
+        "handle": { "type": "string", "description": "Lowercase searchable user handle." },
+        "photoUrl": { "type": "string", "description": "Optional avatar URL." },
+        "publicKey": { "type": "string", "description": "Base64 X.509 EC P-256 public key for E2EE." },
+        "statusText": { "type": "string", "description": "Short user bio or status line." },
+        "suspended": { "type": "boolean", "description": "Moderation flag managed only by admins." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["uid", "displayName", "handle", "publicKey", "suspended", "createdAt", "updatedAt"]
+    },
+    "UserPrivate": {
+      "title": "UserPrivate",
+      "description": "Owner-and-admin-only document storing private account email and admin panel preference.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Auth user ID." },
+        "email": { "type": "string", "description": "Verified account email address." },
+        "displayName": { "type": "string", "description": "Display name mirrored for admin management." },
+        "suspended": { "type": "boolean", "description": "Moderation flag managed only by admins." },
+        "adminPanelEnabled": { "type": "boolean", "description": "Admin panel visibility preference stored for admins only." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["uid", "email", "displayName", "suspended", "adminPanelEnabled", "createdAt", "updatedAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Direct 1-on-1 conversation storing encrypted last message preview metadata.",
+      "type": "object",
+      "properties": {
+        "participantIds": { "type": "array", "description": "Exactly two participant UIDs sorted lexicographically." },
+        "lastCiphertext": { "type": "string", "description": "Base64 AES-256-GCM encrypted last message preview." },
+        "lastIv": { "type": "string", "description": "Base64 12-byte GCM IV for lastCiphertext." },
+        "lastSenderId": { "type": "string", "description": "UID of the sender of the latest message." },
+        "lastSenderName": { "type": "string", "description": "Display name of the sender of the latest message." },
+        "lastMessageAt": { "type": "string", "format": "date-time", "description": "Server timestamp of the latest message." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["participantIds", "lastCiphertext", "lastIv", "lastSenderId", "lastSenderName", "lastMessageAt", "createdAt", "updatedAt"]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "Immutable end-to-end encrypted chat message.",
+      "type": "object",
+      "properties": {
+        "conversationId": { "type": "string", "description": "Parent conversation document ID." },
+        "participantIds": { "type": "array", "description": "Denormalized array of the two participant UIDs." },
+        "senderId": { "type": "string", "description": "UID of the message sender." },
+        "recipientId": { "type": "string", "description": "UID of the message recipient." },
+        "ciphertext": { "type": "string", "description": "Base64 AES-256-GCM encrypted message body." },
+        "iv": { "type": "string", "description": "Base64 12-byte GCM initialization vector." },
+        "senderPublicKey": { "type": "string", "description": "Base64 X.509 EC P-256 sender public key snapshot." },
+        "recipientPublicKey": { "type": "string", "description": "Base64 X.509 EC P-256 recipient public key snapshot." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." }
+      },
+      "required": ["conversationId", "participantIds", "senderId", "recipientId", "ciphertext", "iv", "senderPublicKey", "recipientPublicKey", "createdAt"]
+    },
+    "AppConfig": {
+      "title": "AppConfig",
+      "description": "Global application announcement and maintenance settings controlled by admins.",
+      "type": "object",
+      "properties": {
+        "announcement": { "type": "string", "description": "Optional banner announcement shown to all users." },
+        "maintenanceMode": { "type": "boolean", "description": "Maintenance mode banner toggle." },
+        "updatedBy": { "type": "string", "description": "Admin UID who last updated config." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["announcement", "maintenanceMode", "updatedBy", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/user_directory/{userId}": {
+      "schema": { "$ref": "#/entities/UserDirectory" },
+      "description": "Non-PII directory profiles for finding peers and exchanging E2EE public keys."
+    },
+    "/user_private/{userId}": {
+      "schema": { "$ref": "#/entities/UserPrivate" },
+      "description": "Private account record restricted to owner and verified admins."
+    },
+    "/admins/{adminUid}": {
+      "schema": "object",
+      "description": "Read-only trusted admin membership documents."
+    },
+    "/app_config/{configId}": {
+      "schema": { "$ref": "#/entities/AppConfig" },
+      "description": "Global app config document at id 'global'."
+    },
+    "/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "Direct conversation records with encrypted preview metadata."
+    },
+    "/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/Message" },
+      "description": "Immutable E2EE messages scoped to the two participants."
+    }
+  }
+}
