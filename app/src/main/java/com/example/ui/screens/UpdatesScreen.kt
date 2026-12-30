@@ -21,12 +21,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
-import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -47,41 +49,51 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
-import com.example.data.UiState
-import com.example.data.UserDirectory
+import com.example.bridge.BridgeConnectionState
+import com.example.bridge.WaChannel
+import com.example.bridge.WaStatus
 import com.example.ui.components.EmptyStateView
-import com.example.ui.components.ExpressiveLoadingBox
 import com.example.ui.components.UserAvatar
-import com.example.ui.components.formatRelativeTime
+import com.example.ui.components.formatMillisRelativeTime
 
-private val storyPalette = listOf(
-  "teal" to Color(0xFF006874),
-  "indigo" to Color(0xFF3949AB),
-  "coral" to Color(0xFFB34124),
-  "forest" to Color(0xFF2E6F40),
-  "slate" to Color(0xFF37474F),
+private val waStatusColors = listOf(
+  "#006874" to Color(0xFF006874),
+  "#3949AB" to Color(0xFF3949AB),
+  "#B34124" to Color(0xFFB34124),
+  "#2E6F40" to Color(0xFF2E6F40),
+  "#37474F" to Color(0xFF37474F),
 )
 
-private fun storyColorFor(key: String?): Color {
-  return storyPalette.firstOrNull { it.first == key }?.second ?: storyPalette.first().second
+private fun parseStatusColor(hex: String): Color {
+  return try {
+    Color(android.graphics.Color.parseColor(hex))
+  } catch (_: Exception) {
+    Color(0xFF006874)
+  }
 }
 
 @Composable
 fun UpdatesScreen(
-  ownDirectory: UserDirectory?,
-  directoryState: UiState<List<UserDirectory>>,
-  currentUserId: String,
-  onPublishStory: (String, String) -> Unit,
-  onClearStory: () -> Unit,
-  onMessagePeer: (UserDirectory) -> Unit,
+  statuses: List<WaStatus>,
+  channels: List<WaChannel>,
+  ownDisplayName: String,
+  bridgeState: BridgeConnectionState,
+  onPostStatus: (String, String) -> Unit,
+  onReplyToStatus: (WaStatus) -> Unit,
+  onToggleFollowChannel: (WaChannel) -> Unit,
+  onOpenLinkedDevice: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   var showComposeDialog by remember { mutableStateOf(false) }
-  var viewingUser by remember { mutableStateOf<UserDirectory?>(null) }
+  var viewingStatus by remember { mutableStateOf<WaStatus?>(null) }
+  var viewingChannel by remember { mutableStateOf<WaChannel?>(null) }
+
+  val myLatestStatus = statuses.firstOrNull { it.fromMe }
+  val recentStatuses = statuses.filterNot { it.fromMe }
 
   if (showComposeDialog) {
-    var draft by remember { mutableStateOf(ownDirectory?.storyText.orEmpty()) }
-    var selectedColor by remember { mutableStateOf(ownDirectory?.storyColor ?: "teal") }
+    var draft by remember { mutableStateOf("") }
+    var selectedHex by remember { mutableStateOf(waStatusColors.first().first) }
     AlertDialog(
       onDismissRequest = { showComposeDialog = false },
       title = { Text(stringResource(R.string.updates_dialog_title)) },
@@ -89,7 +101,7 @@ fun UpdatesScreen(
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
           OutlinedTextField(
             value = draft,
-            onValueChange = { if (it.length <= 200) draft = it },
+            onValueChange = { if (it.length <= 700) draft = it },
             placeholder = { Text(stringResource(R.string.updates_placeholder)) },
             maxLines = 4,
             shape = RoundedCornerShape(16.dp),
@@ -101,8 +113,8 @@ fun UpdatesScreen(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
           ) {
-            storyPalette.forEach { (key, color) ->
-              val selected = key == selectedColor
+            waStatusColors.forEach { (hex, color) ->
+              val selected = hex == selectedHex
               Surface(
                 shape = CircleShape,
                 color = color,
@@ -110,8 +122,8 @@ fun UpdatesScreen(
                 modifier = Modifier
                   .size(34.dp)
                   .clip(CircleShape)
-                  .clickable { selectedColor = key }
-                  .testTag("story_color_$key"),
+                  .clickable { selectedHex = hex }
+                  .testTag("story_color_${hex.removePrefix("#")}"),
               ) {}
             }
           }
@@ -121,7 +133,7 @@ fun UpdatesScreen(
         Button(
           onClick = {
             if (draft.trim().isNotEmpty()) {
-              onPublishStory(draft.trim(), selectedColor)
+              onPostStatus(draft.trim(), selectedHex)
               showComposeDialog = false
             }
           },
@@ -132,49 +144,29 @@ fun UpdatesScreen(
         }
       },
       dismissButton = {
-        Row {
-          if (!ownDirectory?.storyText.isNullOrBlank()) {
-            TextButton(
-              onClick = {
-                onClearStory()
-                showComposeDialog = false
-              },
-            ) {
-              Text(
-                text = stringResource(R.string.updates_remove_button),
-                color = MaterialTheme.colorScheme.error,
-              )
-            }
-          }
-          TextButton(onClick = { showComposeDialog = false }) {
-            Text(stringResource(R.string.action_cancel))
-          }
+        TextButton(onClick = { showComposeDialog = false }) {
+          Text(stringResource(R.string.action_cancel))
         }
       },
     )
   }
 
-  val viewing = viewingUser
+  val viewing = viewingStatus
   if (viewing != null) {
-    val bg = storyColorFor(viewing.storyColor)
+    val bg = parseStatusColor(viewing.backgroundColor)
     AlertDialog(
-      onDismissRequest = { viewingUser = null },
+      onDismissRequest = { viewingStatus = null },
       containerColor = bg,
       titleContentColor = Color.White,
       textContentColor = Color.White,
       title = {
         Row(verticalAlignment = Alignment.CenterVertically) {
-          UserAvatar(
-            name = viewing.displayName,
-            photoUrl = viewing.photoUrl,
-            size = 38.dp,
-            cornerRadius = 14.dp,
-          )
+          UserAvatar(name = viewing.senderName, photoUrl = null, size = 38.dp, cornerRadius = 14.dp)
           Spacer(modifier = Modifier.width(10.dp))
           Column {
-            Text(text = viewing.displayName, style = MaterialTheme.typography.titleMedium)
+            Text(text = viewing.senderName, style = MaterialTheme.typography.titleMedium)
             Text(
-              text = formatRelativeTime(viewing.storyUpdatedAt),
+              text = formatMillisRelativeTime(viewing.timestamp),
               style = MaterialTheme.typography.labelSmall,
               color = Color.White.copy(alpha = 0.8f),
             )
@@ -189,7 +181,7 @@ fun UpdatesScreen(
           contentAlignment = Alignment.Center,
         ) {
           Text(
-            text = viewing.storyText.orEmpty(),
+            text = viewing.text,
             style = MaterialTheme.typography.headlineSmall,
             color = Color.White,
             textAlign = TextAlign.Center,
@@ -197,211 +189,310 @@ fun UpdatesScreen(
         }
       },
       confirmButton = {
-        if (viewing.uid != currentUserId) {
+        if (!viewing.fromMe) {
           TextButton(
             onClick = {
-              viewingUser = null
-              onMessagePeer(viewing)
+              viewingStatus = null
+              onReplyToStatus(viewing)
             },
           ) {
-            Icon(
-              imageVector = Icons.Rounded.ChatBubbleOutline,
-              contentDescription = null,
-              tint = Color.White,
-              modifier = Modifier.size(18.dp),
-            )
+            Icon(Icons.Rounded.ChatBubbleOutline, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(6.dp))
             Text(text = stringResource(R.string.action_reply), color = Color.White)
-          }
-        } else {
-          TextButton(
-            onClick = {
-              onClearStory()
-              viewingUser = null
-            },
-          ) {
-            Icon(
-              imageVector = Icons.Rounded.DeleteOutline,
-              contentDescription = null,
-              tint = Color.White,
-              modifier = Modifier.size(18.dp),
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(text = stringResource(R.string.updates_remove_button), color = Color.White)
           }
         }
       },
       dismissButton = {
-        TextButton(onClick = { viewingUser = null }) {
+        TextButton(onClick = { viewingStatus = null }) {
           Text(text = stringResource(R.string.action_close), color = Color.White.copy(alpha = 0.85f))
         }
       },
     )
   }
 
-  Column(modifier = modifier.fillMaxSize()) {
-    when (directoryState) {
-      UiState.Loading -> ExpressiveLoadingBox()
-      is UiState.Error -> EmptyStateView(
-        icon = Icons.Rounded.AutoAwesome,
-        title = stringResource(R.string.error_generic),
-        body = directoryState.message,
-      )
-      is UiState.Success -> {
-        val recentStories = directoryState.data
-          .filter { it.uid != currentUserId && !it.storyText.isNullOrBlank() }
-          .sortedByDescending { it.storyUpdatedAt?.toDate()?.time ?: 0L }
-
-        LazyColumn(
-          modifier = Modifier.fillMaxSize(),
-          contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-          verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-          item {
+  val chViewing = viewingChannel
+  if (chViewing != null) {
+    AlertDialog(
+      onDismissRequest = { viewingChannel = null },
+      title = {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+          UserAvatar(name = chViewing.name, photoUrl = chViewing.avatarUrl, size = 40.dp, cornerRadius = 14.dp)
+          Spacer(modifier = Modifier.width(10.dp))
+          Column {
+            Text(text = chViewing.name, style = MaterialTheme.typography.titleMedium)
+            if (chViewing.subscribers > 0) {
+              Text(
+                text = "${chViewing.subscribers} followers",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+        }
+      },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          if (chViewing.description.isNotBlank()) {
+            Text(chViewing.description, style = MaterialTheme.typography.bodyMedium)
+          }
+          if (chViewing.lastPost.isNotBlank()) {
             Surface(
-              shape = RoundedCornerShape(22.dp),
-              color = MaterialTheme.colorScheme.surfaceContainerLow,
-              modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(22.dp))
-                .clickable {
-                  if (!ownDirectory?.storyText.isNullOrBlank()) {
-                    viewingUser = ownDirectory
-                  } else {
-                    showComposeDialog = true
-                  }
-                }
-                .testTag("my_status_card"),
+              shape = RoundedCornerShape(12.dp),
+              color = MaterialTheme.colorScheme.surfaceContainerHighest,
+              modifier = Modifier.fillMaxWidth(),
             ) {
-              Row(
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .padding(14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-              ) {
-                Box(contentAlignment = Alignment.BottomEnd) {
-                  Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    border = if (!ownDirectory?.storyText.isNullOrBlank()) {
-                      BorderStroke(2.5.dp, storyColorFor(ownDirectory?.storyColor))
-                    } else null,
-                  ) {
-                    UserAvatar(
-                      name = ownDirectory?.displayName ?: "You",
-                      photoUrl = ownDirectory?.photoUrl,
-                      size = 54.dp,
-                      cornerRadius = 18.dp,
-                    )
-                  }
-                  Surface(
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(22.dp),
-                  ) {
-                    Box(contentAlignment = Alignment.Center) {
-                      Icon(
-                        imageVector = Icons.Rounded.Add,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(14.dp),
-                      )
-                    }
-                  }
-                }
-                Spacer(modifier = Modifier.width(14.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                  Text(
-                    text = stringResource(R.string.updates_my_status),
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                  )
-                  Text(
-                    text = ownDirectory?.storyText?.takeIf { it.isNotBlank() }
-                      ?: stringResource(R.string.updates_add_hint),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                  )
-                }
-                TextButton(
-                  onClick = { showComposeDialog = true },
-                  modifier = Modifier.testTag("edit_story_button"),
-                ) {
-                  Text(if (ownDirectory?.storyText.isNullOrBlank()) "Add" else "Edit")
-                }
+              Text(
+                text = chViewing.lastPost,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(12.dp),
+              )
+            }
+          }
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            onToggleFollowChannel(chViewing)
+            viewingChannel = null
+          },
+        ) {
+          Text(stringResource(if (chViewing.following) R.string.channel_unfollow else R.string.channel_follow))
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { viewingChannel = null }) {
+          Text(stringResource(R.string.action_close))
+        }
+      },
+    )
+  }
+
+  LazyColumn(
+    modifier = modifier.fillMaxSize(),
+    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+    verticalArrangement = Arrangement.spacedBy(10.dp),
+  ) {
+    if (bridgeState != BridgeConnectionState.CONNECTED) {
+      item {
+        Surface(
+          shape = RoundedCornerShape(20.dp),
+          color = MaterialTheme.colorScheme.primaryContainer,
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Devices,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.onPrimaryContainer,
+              modifier = Modifier.size(22.dp),
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            Text(
+              text = stringResource(R.string.updates_not_linked_hint),
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onPrimaryContainer,
+              modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = onOpenLinkedDevice) {
+              Text(stringResource(R.string.action_link_device))
+            }
+          }
+        }
+      }
+    }
+
+    item {
+      Text(
+        text = stringResource(R.string.updates_status_section),
+        style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.padding(start = 4.dp),
+      )
+    }
+
+    item {
+      Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier
+          .fillMaxWidth()
+          .clip(RoundedCornerShape(22.dp))
+          .clickable {
+            if (myLatestStatus != null) viewingStatus = myLatestStatus else showComposeDialog = true
+          }
+          .testTag("my_status_card"),
+      ) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(14.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Box(contentAlignment = Alignment.BottomEnd) {
+            Surface(
+              shape = RoundedCornerShape(20.dp),
+              border = if (myLatestStatus != null) BorderStroke(2.5.dp, parseStatusColor(myLatestStatus.backgroundColor)) else null,
+            ) {
+              UserAvatar(name = ownDisplayName.ifBlank { "You" }, photoUrl = null, size = 54.dp, cornerRadius = 18.dp)
+            }
+            Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp)) {
+              Box(contentAlignment = Alignment.Center) {
+                Icon(Icons.Rounded.Add, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(14.dp))
               }
             }
           }
-
-          item {
+          Spacer(modifier = Modifier.width(14.dp))
+          Column(modifier = Modifier.weight(1f)) {
+            Text(stringResource(R.string.updates_my_status), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             Text(
-              text = stringResource(R.string.updates_recent_header),
-              style = MaterialTheme.typography.labelLarge,
-              color = MaterialTheme.colorScheme.primary,
-              modifier = Modifier.padding(top = 8.dp, start = 4.dp),
+              text = myLatestStatus?.text ?: stringResource(R.string.updates_add_hint),
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
             )
           }
+          TextButton(
+            onClick = { showComposeDialog = true },
+            enabled = bridgeState == BridgeConnectionState.CONNECTED,
+            modifier = Modifier.testTag("edit_story_button"),
+          ) {
+            Text(stringResource(R.string.updates_post_button))
+          }
+        }
+      }
+    }
 
-          if (recentStories.isEmpty()) {
-            item {
-              EmptyStateView(
-                icon = Icons.Rounded.AutoAwesome,
-                title = stringResource(R.string.empty_updates_title),
-                body = stringResource(R.string.empty_updates_body),
+    if (recentStatuses.isEmpty()) {
+      item {
+        Text(
+          text = stringResource(R.string.empty_updates_body),
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+        )
+      }
+    } else {
+      items(items = recentStatuses, key = { it.id }) { status ->
+        Surface(
+          shape = RoundedCornerShape(20.dp),
+          color = MaterialTheme.colorScheme.surfaceContainerLow,
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .clickable { viewingStatus = status }
+            .testTag("story_row_${status.id}"),
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Surface(
+              shape = RoundedCornerShape(20.dp),
+              border = BorderStroke(2.5.dp, parseStatusColor(status.backgroundColor)),
+            ) {
+              UserAvatar(name = status.senderName, photoUrl = null, size = 48.dp, cornerRadius = 18.dp)
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+              Text(status.senderName, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+              Text(
+                text = status.text.ifBlank { status.mediaType },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
               )
             }
-          } else {
-            items(items = recentStories, key = { it.uid }) { user ->
-              Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .clip(RoundedCornerShape(20.dp))
-                  .clickable { viewingUser = user }
-                  .testTag("story_row_${user.uid}"),
+            Text(
+              text = formatMillisRelativeTime(status.timestamp),
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+      }
+    }
+
+    item {
+      Spacer(modifier = Modifier.height(8.dp))
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(start = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Icon(Icons.Rounded.Campaign, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+        Text(
+          text = stringResource(R.string.updates_channels_section),
+          style = MaterialTheme.typography.labelLarge,
+          color = MaterialTheme.colorScheme.primary,
+        )
+      }
+    }
+
+    if (channels.isEmpty()) {
+      item {
+        EmptyStateView(
+          icon = Icons.Rounded.AutoAwesome,
+          title = stringResource(R.string.empty_channels_title),
+          body = stringResource(R.string.empty_channels_body),
+        )
+      }
+    } else {
+      items(items = channels, key = { it.jid }) { channel ->
+        Surface(
+          shape = RoundedCornerShape(20.dp),
+          color = MaterialTheme.colorScheme.surfaceContainerLow,
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .clickable { viewingChannel = channel }
+            .testTag("channel_row_${channel.jid}"),
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            UserAvatar(name = channel.name, photoUrl = channel.avatarUrl, size = 48.dp, cornerRadius = 18.dp)
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+              Text(channel.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+              Text(
+                text = channel.lastPost.ifBlank { channel.description.ifBlank { "${channel.subscribers} followers" } },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            if (channel.following) {
+              OutlinedButton(
+                onClick = { onToggleFollowChannel(channel) },
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
               ) {
-                Row(
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                  verticalAlignment = Alignment.CenterVertically,
-                ) {
-                  Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(2.5.dp, storyColorFor(user.storyColor)),
-                  ) {
-                    UserAvatar(
-                      name = user.displayName,
-                      photoUrl = user.photoUrl,
-                      size = 50.dp,
-                      cornerRadius = 18.dp,
-                    )
-                  }
-                  Spacer(modifier = Modifier.width(14.dp))
-                  Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                      text = user.displayName,
-                      style = MaterialTheme.typography.titleMedium,
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                      text = user.storyText.orEmpty(),
-                      style = MaterialTheme.typography.bodySmall,
-                      color = MaterialTheme.colorScheme.onSurfaceVariant,
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis,
-                    )
-                  }
-                  Spacer(modifier = Modifier.width(8.dp))
-                  Text(
-                    text = formatRelativeTime(user.storyUpdatedAt),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                  )
-                }
+                Text(stringResource(R.string.channel_following), style = MaterialTheme.typography.labelMedium)
+              }
+            } else {
+              Button(
+                onClick = { onToggleFollowChannel(channel) },
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+              ) {
+                Text(stringResource(R.string.channel_follow), style = MaterialTheme.typography.labelMedium)
               }
             }
           }

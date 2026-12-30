@@ -84,10 +84,12 @@ fun SettingsScreen(
   directory: UserDirectory?,
   privateProfile: UserPrivate?,
   keyFingerprint: String,
+  bridgeStatus: com.example.bridge.BridgeSessionStatus,
   preferences: ChatPreferences,
   isOwner: Boolean,
   isAdmin: Boolean,
   isBusy: Boolean,
+  onOpenLinkedDevice: () -> Unit,
   onSaveProfile: (String, String, String) -> Unit,
   onDynamicColorChange: (Boolean) -> Unit,
   onThemeModeChange: (String) -> Unit,
@@ -133,6 +135,60 @@ fun SettingsScreen(
       .padding(horizontal = 16.dp, vertical = 12.dp),
     verticalArrangement = Arrangement.spacedBy(14.dp),
   ) {
+    SettingsCard(title = stringResource(R.string.linked_device_title)) {
+      Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.primaryContainer,
+        modifier = Modifier
+          .fillMaxWidth()
+          .clip(RoundedCornerShape(16.dp))
+          .clickable(onClick = onOpenLinkedDevice)
+          .testTag("settings_open_linked_device"),
+      ) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 14.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+            Icon(
+              imageVector = Icons.Rounded.Key,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.onPrimaryContainer,
+              modifier = Modifier.size(20.dp),
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            Column {
+              Text(
+                text = when (bridgeStatus.state) {
+                  com.example.bridge.BridgeConnectionState.CONNECTED ->
+                    bridgeStatus.user?.name?.takeIf { it.isNotBlank() } ?: stringResource(R.string.bridge_state_connected)
+                  com.example.bridge.BridgeConnectionState.CONNECTING -> stringResource(R.string.bridge_state_connecting)
+                  com.example.bridge.BridgeConnectionState.QR -> stringResource(R.string.bridge_state_qr)
+                  com.example.bridge.BridgeConnectionState.PAIRING_CODE -> stringResource(R.string.bridge_state_code)
+                  com.example.bridge.BridgeConnectionState.DISCONNECTED -> stringResource(R.string.action_link_device)
+                },
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+              )
+              Text(
+                text = if (bridgeStatus.user != null) "+${bridgeStatus.user.phone}" else stringResource(R.string.linked_device_settings_desc),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+              )
+            }
+          }
+          Icon(
+            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+          )
+        }
+      }
+    }
+
     SettingsCard(title = stringResource(R.string.settings_profile_section)) {
       Row(verticalAlignment = Alignment.CenterVertically) {
         UserAvatar(

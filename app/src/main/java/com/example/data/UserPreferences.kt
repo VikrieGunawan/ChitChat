@@ -6,7 +6,10 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.bridge.BridgeConfig
+import com.example.bridge.BridgeSecretStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 private val Context.chitchatPrefs by preferencesDataStore(name = "chitchat_settings")
@@ -25,11 +28,20 @@ class UserPreferences(private val context: Context) {
   private val showNotificationPreviewKey = booleanPreferencesKey("show_notification_preview")
   private val vibrateOnMessageKey = booleanPreferencesKey("vibrate_on_message")
   private val starredMessageIdsKey = stringSetPreferencesKey("starred_message_ids")
+  private val bridgeUrlKey = stringPreferencesKey("bridge_server_url")
+  private val bridgeTokenEncKey = stringPreferencesKey("bridge_api_token_enc")
 
-  private fun draftKey(conversationId: String) = stringPreferencesKey("draft_$conversationId")
+  private fun draftKey(chatId: String) = stringPreferencesKey("draft_$chatId")
 
   val dynamicColor: Flow<Boolean> = context.chitchatPrefs.data.map { prefs ->
     prefs[dynamicColorKey] ?: true
+  }
+
+  val bridgeConfig: Flow<BridgeConfig> = context.chitchatPrefs.data.map { prefs ->
+    BridgeConfig(
+      serverUrl = prefs[bridgeUrlKey].orEmpty(),
+      apiToken = BridgeSecretStore.decrypt(prefs[bridgeTokenEncKey].orEmpty()),
+    )
   }
 
   val chatPreferences: Flow<ChatPreferences> = context.chitchatPrefs.data.map { prefs ->
@@ -48,6 +60,24 @@ class UserPreferences(private val context: Context) {
       vibrateOnMessage = prefs[vibrateOnMessageKey] ?: true,
       starredMessageIds = prefs[starredMessageIdsKey] ?: emptySet(),
     )
+  }
+
+  suspend fun getBridgeConfigSnapshot(): BridgeConfig = bridgeConfig.first()
+
+  suspend fun saveBridgeConfig(serverUrl: String, apiToken: String) {
+    val cleanUrl = serverUrl.trim().trimEnd('/')
+    val encryptedToken = BridgeSecretStore.encrypt(apiToken.trim())
+    context.chitchatPrefs.edit { prefs ->
+      prefs[bridgeUrlKey] = cleanUrl
+      if (encryptedToken.isEmpty()) prefs.remove(bridgeTokenEncKey) else prefs[bridgeTokenEncKey] = encryptedToken
+    }
+  }
+
+  suspend fun clearBridgeConfig() {
+    context.chitchatPrefs.edit { prefs ->
+      prefs.remove(bridgeUrlKey)
+      prefs.remove(bridgeTokenEncKey)
+    }
   }
 
   suspend fun setDynamicColor(enabled: Boolean) {
@@ -105,14 +135,14 @@ class UserPreferences(private val context: Context) {
     }
   }
 
-  fun draftFor(conversationId: String): Flow<String> = context.chitchatPrefs.data.map { prefs ->
-    prefs[draftKey(conversationId)] ?: ""
+  fun draftFor(chatId: String): Flow<String> = context.chitchatPrefs.data.map { prefs ->
+    prefs[draftKey(chatId)] ?: ""
   }
 
-  suspend fun saveDraft(conversationId: String, text: String) {
+  suspend fun saveDraft(chatId: String, text: String) {
     context.chitchatPrefs.edit { prefs ->
-      val key = draftKey(conversationId)
-      if (text.isEmpty()) prefs.remove(key) else prefs[key] = text.take(2000)
+      val key = draftKey(chatId)
+      if (text.isEmpty()) prefs.remove(key) else prefs[key] = text.take(4000)
     }
   }
 }

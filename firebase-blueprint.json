@@ -2,21 +2,21 @@
   "entities": {
     "UserDirectory": {
       "title": "UserDirectory",
-      "description": "Public chat directory profile containing display metadata, presence, status story, and E2EE public key without PII.",
+      "description": "Public account directory profile containing display metadata, presence, and device key fingerprint without PII or chat messages.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "description": "Firebase Auth user ID." },
-        "displayName": { "type": "string", "description": "Display name shown in chat lists." },
+        "displayName": { "type": "string", "description": "Display name shown in account profiles." },
         "handle": { "type": "string", "description": "Lowercase searchable user handle." },
         "photoUrl": { "type": "string", "description": "Optional avatar URL." },
-        "publicKey": { "type": "string", "description": "Base64 X.509 EC P-256 public key for E2EE." },
+        "publicKey": { "type": "string", "description": "Base64 X.509 EC P-256 device public key." },
         "statusText": { "type": "string", "description": "Short user bio or status line." },
         "suspended": { "type": "boolean", "description": "Moderation flag managed only by admins." },
         "online": { "type": "boolean", "description": "Presence flag controlled by user privacy preferences." },
         "lastSeenAt": { "type": "string", "format": "date-time", "description": "Optional server timestamp when user was last active." },
-        "storyText": { "type": "string", "description": "Optional short text status story update." },
-        "storyColor": { "type": "string", "description": "Optional color key for status story background." },
-        "storyUpdatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of the latest status story." },
+        "storyText": { "type": "string", "description": "Optional legacy profile status field." },
+        "storyColor": { "type": "string", "description": "Optional legacy color key." },
+        "storyUpdatedAt": { "type": "string", "format": "date-time", "description": "Optional legacy timestamp." },
         "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
       },
@@ -50,48 +50,6 @@
       },
       "required": ["uid", "email", "displayName", "addedBy", "createdAt"]
     },
-    "Conversation": {
-      "title": "Conversation",
-      "description": "Direct 1-on-1 conversation storing encrypted preview and chat metadata.",
-      "type": "object",
-      "properties": {
-        "participantIds": { "type": "array", "description": "Exactly two participant UIDs sorted lexicographically." },
-        "lastCiphertext": { "type": "string", "description": "Base64 AES-256-GCM encrypted last message preview." },
-        "lastIv": { "type": "string", "description": "Base64 12-byte GCM IV for lastCiphertext." },
-        "lastSenderId": { "type": "string", "description": "UID of the sender of the latest message." },
-        "lastSenderName": { "type": "string", "description": "Display name of the sender of the latest message." },
-        "lastMessageAt": { "type": "string", "format": "date-time", "description": "Server timestamp of the latest message." },
-        "readAtMap": { "type": "object", "description": "Map of participant UID to last read timestamp." },
-        "typingMap": { "type": "object", "description": "Map of participant UID to typing heartbeat timestamp." },
-        "unreadCountMap": { "type": "object", "description": "Map of participant UID to unread message count." },
-        "pinnedBy": { "type": "array", "description": "UIDs who pinned this conversation." },
-        "archivedBy": { "type": "array", "description": "UIDs who archived this conversation." },
-        "mutedBy": { "type": "array", "description": "UIDs who muted notifications for this conversation." },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
-      },
-      "required": ["participantIds", "lastCiphertext", "lastIv", "lastSenderId", "lastSenderName", "lastMessageAt", "createdAt", "updatedAt"]
-    },
-    "Message": {
-      "title": "Message",
-      "description": "End-to-end encrypted chat message with optional reply reference and emoji reactions.",
-      "type": "object",
-      "properties": {
-        "conversationId": { "type": "string", "description": "Parent conversation document ID." },
-        "participantIds": { "type": "array", "description": "Denormalized array of the two participant UIDs." },
-        "senderId": { "type": "string", "description": "UID of the message sender." },
-        "recipientId": { "type": "string", "description": "UID of the message recipient." },
-        "ciphertext": { "type": "string", "description": "Base64 AES-256-GCM encrypted message body." },
-        "iv": { "type": "string", "description": "Base64 12-byte GCM initialization vector." },
-        "senderPublicKey": { "type": "string", "description": "Base64 X.509 EC P-256 sender public key snapshot." },
-        "recipientPublicKey": { "type": "string", "description": "Base64 X.509 EC P-256 recipient public key snapshot." },
-        "replyToId": { "type": "string", "description": "Optional referenced message document ID." },
-        "replyToSenderId": { "type": "string", "description": "Optional sender UID of the referenced message." },
-        "reactions": { "type": "object", "description": "Optional map of participant UID to emoji reaction." },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." }
-      },
-      "required": ["conversationId", "participantIds", "senderId", "recipientId", "ciphertext", "iv", "senderPublicKey", "recipientPublicKey", "createdAt"]
-    },
     "AppConfig": {
       "title": "AppConfig",
       "description": "Global application announcement and maintenance settings controlled by admins.",
@@ -108,7 +66,7 @@
   "firestore": {
     "/user_directory/{userId}": {
       "schema": { "$ref": "#/entities/UserDirectory" },
-      "description": "Non-PII directory profiles for finding peers, presence, stories, and exchanging E2EE public keys."
+      "description": "Non-PII directory profiles for Google-authenticated accounts and presence."
     },
     "/user_private/{userId}": {
       "schema": { "$ref": "#/entities/UserPrivate" },
@@ -121,14 +79,6 @@
     "/app_config/{configId}": {
       "schema": { "$ref": "#/entities/AppConfig" },
       "description": "Global app config document at id 'global'."
-    },
-    "/conversations/{conversationId}": {
-      "schema": { "$ref": "#/entities/Conversation" },
-      "description": "Direct conversation records with encrypted preview and chat metadata."
-    },
-    "/conversations/{conversationId}/messages/{messageId}": {
-      "schema": { "$ref": "#/entities/Message" },
-      "description": "E2EE messages scoped to the two participants with optional reaction updates."
     }
   }
 }

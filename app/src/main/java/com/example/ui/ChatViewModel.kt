@@ -3,15 +3,23 @@ package com.example.ui
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.bridge.BridgeClient
+import com.example.bridge.BridgeConfig
+import com.example.bridge.BridgeConnectionState
+import com.example.bridge.BridgeEvent
+import com.example.bridge.BridgeSessionStatus
+import com.example.bridge.WaCallLog
+import com.example.bridge.WaChannel
+import com.example.bridge.WaChat
+import com.example.bridge.WaMessage
+import com.example.bridge.WaStatus
 import com.example.data.AdminMember
 import com.example.data.AppConfig
+import com.example.data.CallFilter
 import com.example.data.ChatFilter
 import com.example.data.ChatPreferences
 import com.example.data.ChitChatRepository
-import com.example.data.Conversation
 import com.example.data.ConversationFlag
-import com.example.data.ConversationListItem
-import com.example.data.DecryptedMessage
 import com.example.data.UiState
 import com.example.data.UserDirectory
 import com.example.data.UserPreferences
@@ -40,6 +48,7 @@ import kotlinx.coroutines.launch
 @OptIn(ExperimentalCoroutinesApi::class)
 class ChatViewModel(
   private val repository: ChitChatRepository,
+  private val bridgeClient: BridgeClient,
   private val preferences: UserPreferences,
   private val appContext: Context,
   val currentUserId: String,
@@ -57,24 +66,52 @@ class ChatViewModel(
   private val _actionNotice = MutableStateFlow<String?>(null)
   val actionNotice: StateFlow<String?> = _actionNotice.asStateFlow()
 
-  private val _searchQuery = MutableStateFlow("")
-  val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
-
   private val _chatSearchQuery = MutableStateFlow("")
   val chatSearchQuery: StateFlow<String> = _chatSearchQuery.asStateFlow()
 
   private val _chatFilter = MutableStateFlow(ChatFilter.ALL)
   val chatFilter: StateFlow<ChatFilter> = _chatFilter.asStateFlow()
 
+  private val _callFilter = MutableStateFlow(CallFilter.ALL)
+  val callFilter: StateFlow<CallFilter> = _callFilter.asStateFlow()
+
   private val _isBusy = MutableStateFlow(false)
   val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
 
-  private val lastNotifiedTimestamps = mutableMapOf<String, Long>()
-  private var initialConversationsLoaded = false
+  private val _bridgeStatus = MutableStateFlow(BridgeSessionStatus())
+  val bridgeStatus: StateFlow<BridgeSessionStatus> = _bridgeStatus.asStateFlow()
+
+  private val _waChats = MutableStateFlow<List<WaChat>>(emptyList())
+  val waChats: StateFlow<List<WaChat>> = _waChats.asStateFlow()
+
+  private val _chatsLoaded = MutableStateFlow(false)
+  val chatsLoaded: StateFlow<Boolean> = _chatsLoaded.asStateFlow()
+
+  private val _activeChatJid = MutableStateFlow<String?>(null)
+  val activeChatJid: StateFlow<String?> = _activeChatJid.asStateFlow()
+
+  private val _messagesByJid = MutableStateFlow<Map<String, List<WaMessage>>>(emptyMap())
+  private val _messagesLoading = MutableStateFlow(false)
+  val messagesLoading: StateFlow<Boolean> = _messagesLoading.asStateFlow()
+
+  private val _waStatuses = MutableStateFlow<List<WaStatus>>(emptyList())
+  val waStatuses: StateFlow<List<WaStatus>> = _waStatuses.asStateFlow()
+
+  private val _waChannels = MutableStateFlow<List<WaChannel>>(emptyList())
+  val waChannels: StateFlow<List<WaChannel>> = _waChannels.asStateFlow()
+
+  private val _waCalls = MutableStateFlow<List<WaCallLog>>(emptyList())
+  val waCalls: StateFlow<List<WaCallLog>> = _waCalls.asStateFlow()
+
+  private var wsJob: Job? = null
+  private var pollJob: Job? = null
   private var typingJob: Job? = null
 
   val chatPreferences: StateFlow<ChatPreferences> = preferences.chatPreferences
     .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), ChatPreferences())
+
+  val bridgeConfig: StateFlow<BridgeConfig> = preferences.bridgeConfig
+    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), BridgeConfig())
 
   val localKeyFingerprint: String = repository.localKeyFingerprint(currentUserId)
 
@@ -90,144 +127,44 @@ class ChatViewModel(
     .catch { error -> if (isPureCancellation(error)) throw error else emit(null) }
     .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), null)
 
-  val directoryState: StateFlow<UiState<List<UserDirectory>>> = repository.observeDirectory(currentUserId)
-    .map<List<UserDirectory>, UiState<List<UserDirectory>>> { UiState.Success(it) }
-    .catch { error ->
-      val root = unwrapFirestoreError(error) ?: throw error
-      emit(UiState.Error(root.message ?: "Failed to load directory"))
-    }
-    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
-
-  val filteredPeers: StateFlow<UiState<List<UserDirectory>>> = combine(
-    directoryState,
-    searchQuery,
-  ) { state, query ->
-    when (state) {
-      UiState.Loading -> UiState.Loading
-      is UiState.Error -> state
-      is UiState.Success -> {
-        val needle = query.trim().lowercase()
-        val others = state.data.filter { user ->
-          user.uid != currentUserId && (
-            needle.isEmpty() ||
-              user.displayName.lowercase().contains(needle) ||
-              user.handle.lowercase().contains(needle) ||
-              user.statusText.orEmpty().lowercase().contains(needle)
-            )
-        }
-        UiState.Success(others)
+  val filteredChats: StateFlow<List<WaChat>> = combine(
+    _waChats,
+    _chatFilter,
+    _chatSearchQuery,
+  ) { list, filter, query ->
+    val needle = query.trim().lowercase()
+    list.filter { chat ->
+      val matchesFilter = when (filter) {
+        ChatFilter.ALL -> !chat.archived
+        ChatFilter.UNREAD -> !chat.archived && chat.unreadCount > 0
+        ChatFilter.PINNED -> !chat.archived && chat.pinned
+        ChatFilter.ARCHIVED -> chat.archived
       }
-    }
-  }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
+      val matchesQuery = needle.isEmpty() ||
+        chat.name.lowercase().contains(needle) ||
+        chat.phone.contains(needle) ||
+        chat.lastMessage.lowercase().contains(needle)
+      matchesFilter && matchesQuery
+    }.sortedWith(
+      compareByDescending<WaChat> { it.pinned }
+        .thenByDescending { it.lastMessageAt }
+    )
+  }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
 
-  private val rawConversations: StateFlow<UiState<List<Conversation>>> =
-    repository.observeConversations(currentUserId)
-      .map<List<Conversation>, UiState<List<Conversation>>> { UiState.Success(it) }
-      .catch { error ->
-        val root = unwrapFirestoreError(error) ?: throw error
-        emit(UiState.Error(root.message ?: "Failed to load conversations"))
-      }
-      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
-
-  val conversationsState: StateFlow<UiState<List<ConversationListItem>>> = combine(
-    rawConversations,
-    directoryState,
-  ) { convState, dirState ->
-    when {
-      convState is UiState.Error -> convState
-      convState is UiState.Loading -> UiState.Loading
-      else -> {
-        val conversations = (convState as UiState.Success).data
-        val usersById = (dirState as? UiState.Success)?.data?.associateBy { it.uid }.orEmpty()
-        val nowMs = System.currentTimeMillis()
-        val items = conversations.map { conv ->
-          val peerUid = conv.participantIds.firstOrNull { it != currentUserId }
-          val peer = peerUid?.let { usersById[it] }
-          val (preview, fallback) = repository.decryptConversationPreview(
-            myUid = currentUserId,
-            conversation = conv,
-            peerPublicKey = peer?.publicKey,
-          )
-          val peerReadMs = peerUid?.let { conv.readAtMap[it]?.toDate()?.time } ?: 0L
-          val lastMsgMs = conv.lastMessageAt?.toDate()?.time ?: 0L
-          val typingMs = peerUid?.let { conv.typingMap[it]?.toDate()?.time } ?: 0L
-          val unread = (conv.unreadCountMap[currentUserId] ?: 0L).toInt().coerceAtLeast(0)
-          ConversationListItem(
-            conversation = conv,
-            peer = peer,
-            previewText = preview,
-            previewEncryptedFallback = fallback,
-            unreadCount = unread,
-            pinned = currentUserId in conv.pinnedBy,
-            archived = currentUserId in conv.archivedBy,
-            muted = currentUserId in conv.mutedBy,
-            lastMessageReadByPeer = conv.lastSenderId == currentUserId && lastMsgMs > 0L && peerReadMs >= lastMsgMs,
-            peerTyping = typingMs > 0L && (nowMs - typingMs) < 12_000L,
-          )
-        }.sortedWith(
-          compareByDescending<ConversationListItem> { it.pinned }
-            .thenByDescending { it.conversation.lastMessageAt?.toDate()?.time ?: 0L }
-        )
-        UiState.Success(items)
-      }
-    }
-  }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
-
-  val filteredConversationsState: StateFlow<UiState<List<ConversationListItem>>> = combine(
-    conversationsState,
-    chatFilter,
-    chatSearchQuery,
-  ) { state, filter, query ->
-    when (state) {
-      UiState.Loading -> UiState.Loading
-      is UiState.Error -> state
-      is UiState.Success -> {
-        val needle = query.trim().lowercase()
-        val filtered = state.data.filter { item ->
-          val matchesFilter = when (filter) {
-            ChatFilter.ALL -> !item.archived
-            ChatFilter.UNREAD -> !item.archived && item.unreadCount > 0
-            ChatFilter.PINNED -> !item.archived && item.pinned
-            ChatFilter.ARCHIVED -> item.archived
-          }
-          val matchesQuery = needle.isEmpty() ||
-            item.peer?.displayName.orEmpty().lowercase().contains(needle) ||
-            item.conversation.lastSenderName.lowercase().contains(needle) ||
-            item.previewText.lowercase().contains(needle)
-          matchesFilter && matchesQuery
-        }
-        UiState.Success(filtered)
-      }
-    }
-  }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
-
-  private val _activeConversationId = MutableStateFlow<String?>(null)
-  val activeConversationId: StateFlow<String?> = _activeConversationId.asStateFlow()
-
-  val activeConversationItem: StateFlow<ConversationListItem?> = combine(
-    conversationsState,
-    _activeConversationId,
-  ) { state, convId ->
-    if (convId.isNullOrBlank()) null
-    else (state as? UiState.Success)?.data?.firstOrNull { it.conversation.id == convId }
+  val activeChat: StateFlow<WaChat?> = combine(_waChats, _activeChatJid) { list, jid ->
+    if (jid.isNullOrBlank()) null else list.firstOrNull { it.jid == jid }
   }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), null)
 
-  val messagesState: StateFlow<UiState<List<DecryptedMessage>>> = _activeConversationId
-    .flatMapLatest { convId ->
-      if (convId.isNullOrBlank()) {
-        flowOf(UiState.Success(emptyList()))
-      } else {
-        repository.observeMessages(currentUserId, convId)
-          .map<List<com.example.data.EncryptedMessage>, UiState<List<DecryptedMessage>>> { list ->
-            UiState.Success(list.map { repository.decryptMessage(currentUserId, it) })
-          }
-          .catch { error ->
-            val root = unwrapFirestoreError(error) ?: throw error
-            emit(UiState.Error(root.message ?: "Failed to load messages"))
-          }
-      }
+  val activeMessages: StateFlow<List<WaMessage>> = combine(_messagesByJid, _activeChatJid) { map, jid ->
+    if (jid.isNullOrBlank()) emptyList() else map[jid].orEmpty()
+  }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
+
+  val filteredCalls: StateFlow<List<WaCallLog>> = combine(_waCalls, _callFilter) { list, filter ->
+    when (filter) {
+      CallFilter.ALL -> list
+      CallFilter.MISSED -> list.filter { it.status.equals("missed", ignoreCase = true) || it.status.equals("reject", ignoreCase = true) }
     }
-    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
+  }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
 
   val adminsState: StateFlow<UiState<List<AdminMember>>> = isAdmin
     .flatMapLatest { allowed ->
@@ -259,18 +196,6 @@ class ChatViewModel(
     }
     .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
 
-  val adminTotalConversations: StateFlow<Int> = isAdmin
-    .flatMapLatest { allowed ->
-      if (!allowed) {
-        flowOf(0)
-      } else {
-        repository.observeAllConversationsForAdmin(currentUserId)
-          .map { it.size }
-          .catch { error -> if (isPureCancellation(error)) throw error else emit(0) }
-      }
-    }
-    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), 0)
-
   init {
     viewModelScope.launch {
       val user = Firebase.auth.currentUser ?: return@launch
@@ -283,49 +208,401 @@ class ChatViewModel(
       }
     }
     viewModelScope.launch {
-      conversationsState.collect { state ->
-        if (state !is UiState.Success) return@collect
-        val prefs = chatPreferences.value
-        val items = state.data
-        if (!initialConversationsLoaded) {
-          items.forEach { item ->
-            val ts = item.conversation.lastMessageAt?.toDate()?.time ?: 0L
-            lastNotifiedTimestamps[item.conversation.id] = ts
-          }
-          initialConversationsLoaded = true
-          return@collect
+      preferences.bridgeConfig.collect { cfg ->
+        restartBridgeConnection(cfg)
+      }
+    }
+  }
+
+  private fun restartBridgeConnection(config: BridgeConfig) {
+    wsJob?.cancel()
+    pollJob?.cancel()
+    if (!config.isConfigured) {
+      _bridgeStatus.value = BridgeSessionStatus(state = BridgeConnectionState.DISCONNECTED)
+      _waChats.value = emptyList()
+      _waStatuses.value = emptyList()
+      _waChannels.value = emptyList()
+      _waCalls.value = emptyList()
+      _chatsLoaded.value = true
+      return
+    }
+    wsJob = viewModelScope.launch {
+      refreshBridgeAll(config, silent = true)
+      while (true) {
+        bridgeClient.observeEvents(config).collect { event ->
+          handleBridgeEvent(event)
         }
-        items.forEach { item ->
-          val conv = item.conversation
-          val ts = conv.lastMessageAt?.toDate()?.time ?: 0L
-          val prev = lastNotifiedTimestamps[conv.id] ?: 0L
-          if (ts > prev) {
-            lastNotifiedTimestamps[conv.id] = ts
-            val fromPeer = conv.lastSenderId.isNotBlank() && conv.lastSenderId != currentUserId
-            val isViewing = _activeConversationId.value == conv.id
-            if (fromPeer && !isViewing && !item.muted && prefs.notificationsEnabled) {
-              val peerUid = conv.participantIds.firstOrNull { it != currentUserId }.orEmpty()
-              val peerName = item.peer?.displayName ?: conv.lastSenderName
-              ChatNotificationManager.showMessageNotification(
-                context = appContext,
-                conversationId = conv.id,
-                peerUid = peerUid,
-                peerName = peerName,
-                messageText = item.previewText,
-                showPreview = prefs.showNotificationPreview,
-                enableDirectReply = prefs.directReplyEnabled,
-                vibrate = prefs.vibrateOnMessage,
-                timestampMillis = ts,
-              )
-            }
-          }
+        delay(4000L)
+      }
+    }
+    pollJob = viewModelScope.launch {
+      while (true) {
+        delay(12_000L)
+        if (_bridgeStatus.value.state == BridgeConnectionState.CONNECTING ||
+          _bridgeStatus.value.state == BridgeConnectionState.QR ||
+          _bridgeStatus.value.state == BridgeConnectionState.PAIRING_CODE
+        ) {
+          bridgeClient.getStatus(config).onSuccess { _bridgeStatus.value = it }
         }
       }
     }
   }
 
-  fun setSearchQuery(value: String) {
-    _searchQuery.value = value
+  private fun handleBridgeEvent(event: BridgeEvent) {
+    when (event) {
+      is BridgeEvent.StatusChanged -> {
+        val prevState = _bridgeStatus.value.state
+        _bridgeStatus.value = event.status
+        if (event.status.state == BridgeConnectionState.CONNECTED && prevState != BridgeConnectionState.CONNECTED) {
+          viewModelScope.launch { refreshBridgeAll(bridgeConfig.value, silent = true) }
+        }
+      }
+      is BridgeEvent.ChatsSynced -> {
+        _waChats.value = event.chats
+        _chatsLoaded.value = true
+      }
+      is BridgeEvent.ChatUpdated -> {
+        val current = _waChats.value.toMutableList()
+        val idx = current.indexOfFirst { it.jid == event.chat.jid }
+        if (idx >= 0) current[idx] = event.chat else current.add(event.chat)
+        _waChats.value = current
+      }
+      is BridgeEvent.MessageReceived -> {
+        val msg = event.message
+        val map = _messagesByJid.value.toMutableMap()
+        val existing = map[msg.jid].orEmpty().toMutableList()
+        if (existing.none { it.id == msg.id }) {
+          existing.add(msg)
+          existing.sortBy { it.timestamp }
+          map[msg.jid] = existing
+          _messagesByJid.value = map
+        }
+        val prefs = chatPreferences.value
+        val chat = _waChats.value.firstOrNull { it.jid == msg.jid }
+        val isMuted = chat?.muted == true
+        val isViewing = _activeChatJid.value == msg.jid
+        if (!msg.fromMe && !isViewing && !isMuted && prefs.notificationsEnabled) {
+          ChatNotificationManager.showMessageNotification(
+            context = appContext,
+            conversationId = msg.jid,
+            peerUid = msg.jid,
+            peerName = chat?.name ?: msg.senderName,
+            messageText = msg.text,
+            showPreview = prefs.showNotificationPreview,
+            enableDirectReply = prefs.directReplyEnabled,
+            vibrate = prefs.vibrateOnMessage,
+            timestampMillis = msg.timestamp,
+          )
+        }
+      }
+      is BridgeEvent.MessageUpdated -> {
+        val msg = event.message
+        val map = _messagesByJid.value.toMutableMap()
+        val list = map[msg.jid].orEmpty().toMutableList()
+        val idx = list.indexOfFirst { it.id == msg.id }
+        if (idx >= 0) {
+          list[idx] = msg
+          map[msg.jid] = list
+          _messagesByJid.value = map
+        }
+      }
+      is BridgeEvent.MessageDeleted -> {
+        val map = _messagesByJid.value.toMutableMap()
+        val filtered = map[event.jid].orEmpty().filterNot { it.id == event.messageId }
+        map[event.jid] = filtered
+        _messagesByJid.value = map
+      }
+      is BridgeEvent.StatusItem -> {
+        val current = _waStatuses.value.toMutableList()
+        val idx = current.indexOfFirst { it.id == event.item.id }
+        if (idx >= 0) current[idx] = event.item else current.add(0, event.item)
+        _waStatuses.value = current.sortedByDescending { it.timestamp }
+      }
+      is BridgeEvent.ChannelUpdated -> {
+        val current = _waChannels.value.toMutableList()
+        val idx = current.indexOfFirst { it.jid == event.channel.jid }
+        if (idx >= 0) current[idx] = event.channel else current.add(event.channel)
+        _waChannels.value = current.sortedByDescending { it.lastPostAt }
+      }
+      is BridgeEvent.CallLogged -> {
+        val current = _waCalls.value.toMutableList()
+        val idx = current.indexOfFirst { it.id == event.call.id }
+        if (idx >= 0) current[idx] = event.call else current.add(0, event.call)
+        _waCalls.value = current.sortedByDescending { it.timestamp }
+      }
+      is BridgeEvent.TypingChanged -> {
+        _waChats.value = _waChats.value.map { chat ->
+          if (chat.jid == event.jid) chat.copy(typing = event.typing) else chat
+        }
+      }
+    }
+  }
+
+  fun saveBridgeConfig(serverUrl: String, apiToken: String, onDone: () -> Unit = {}) {
+    val cleanUrl = serverUrl.trim().trimEnd('/')
+    if (!cleanUrl.startsWith("https://", ignoreCase = true) &&
+      !cleanUrl.startsWith("http://", ignoreCase = true)
+    ) {
+      _actionError.value = "Server URL must start with https:// or http://"
+      return
+    }
+    viewModelScope.launch {
+      _isBusy.value = true
+      preferences.saveBridgeConfig(cleanUrl, apiToken)
+      val cfg = BridgeConfig(cleanUrl, apiToken.trim())
+      bridgeClient.getStatus(cfg)
+        .onSuccess { status ->
+          _bridgeStatus.value = status
+          _actionNotice.value = "Bridge connected"
+          refreshBridgeAll(cfg, silent = true)
+          onDone()
+        }
+        .onFailure {
+          _actionError.value = it.localizedMessage ?: "Could not reach bridge server."
+        }
+      _isBusy.value = false
+    }
+  }
+
+  fun startQrPairing() {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) {
+      _actionError.value = "Save your bridge server URL first."
+      return
+    }
+    viewModelScope.launch {
+      _isBusy.value = true
+      bridgeClient.startQrPairing(cfg)
+        .onSuccess { _bridgeStatus.value = it }
+        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to start QR pairing." }
+      _isBusy.value = false
+    }
+  }
+
+  fun requestPairingCode(phoneNumber: String) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) {
+      _actionError.value = "Save your bridge server URL first."
+      return
+    }
+    viewModelScope.launch {
+      _isBusy.value = true
+      bridgeClient.requestPairingCode(cfg, phoneNumber)
+        .onSuccess {
+          _bridgeStatus.value = it
+          _actionNotice.value = "Enter this code in WhatsApp Linked Devices"
+        }
+        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to get pairing code." }
+      _isBusy.value = false
+    }
+  }
+
+  fun unlinkWhatsAppDevice() {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) return
+    viewModelScope.launch {
+      _isBusy.value = true
+      bridgeClient.logoutSession(cfg)
+        .onSuccess {
+          _bridgeStatus.value = BridgeSessionStatus(state = BridgeConnectionState.DISCONNECTED)
+          _waChats.value = emptyList()
+          _waStatuses.value = emptyList()
+          _waChannels.value = emptyList()
+          _waCalls.value = emptyList()
+          _messagesByJid.value = emptyMap()
+          _actionNotice.value = "Device unlinked"
+        }
+        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to unlink device." }
+      _isBusy.value = false
+    }
+  }
+
+  fun syncAllNow() {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) {
+      _actionError.value = "Link a WhatsApp bridge server first."
+      return
+    }
+    viewModelScope.launch {
+      _isBusy.value = true
+      refreshBridgeAll(cfg, silent = false)
+      _isBusy.value = false
+    }
+  }
+
+  private suspend fun refreshBridgeAll(config: BridgeConfig, silent: Boolean) {
+    bridgeClient.getStatus(config)
+      .onSuccess { _bridgeStatus.value = it }
+      .onFailure { if (!silent) _actionError.value = it.localizedMessage ?: "Bridge unreachable." }
+    bridgeClient.fetchChats(config)
+      .onSuccess {
+        _waChats.value = it
+        _chatsLoaded.value = true
+      }
+      .onFailure { _chatsLoaded.value = true }
+    bridgeClient.fetchStatuses(config).onSuccess { _waStatuses.value = it }
+    bridgeClient.fetchChannels(config).onSuccess { _waChannels.value = it }
+    bridgeClient.fetchCalls(config).onSuccess { _waCalls.value = it }
+  }
+
+  fun startChatWithPhone(phoneNumber: String, onReady: (String) -> Unit) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) {
+      _actionError.value = "Link a WhatsApp bridge server first."
+      return
+    }
+    viewModelScope.launch {
+      _isBusy.value = true
+      bridgeClient.startChatByPhone(cfg, phoneNumber)
+        .onSuccess { chat ->
+          val current = _waChats.value.toMutableList()
+          if (current.none { it.jid == chat.jid }) current.add(0, chat)
+          _waChats.value = current
+          selectChat(chat.jid)
+          onReady(chat.jid)
+        }
+        .onFailure { _actionError.value = it.localizedMessage ?: "Invalid phone number." }
+      _isBusy.value = false
+    }
+  }
+
+  fun selectChat(jid: String?) {
+    val prev = _activeChatJid.value
+    val cfg = bridgeConfig.value
+    if (prev != null && prev != jid && cfg.isConfigured) {
+      viewModelScope.launch { bridgeClient.sendTyping(cfg, prev, false) }
+    }
+    _activeChatJid.value = jid
+    if (!jid.isNullOrBlank() && cfg.isConfigured) {
+      ChatNotificationManager.cancelConversation(appContext, jid)
+      viewModelScope.launch {
+        _messagesLoading.value = true
+        bridgeClient.fetchMessages(cfg, jid).onSuccess { list ->
+          val map = _messagesByJid.value.toMutableMap()
+          map[jid] = list
+          _messagesByJid.value = map
+        }
+        _messagesLoading.value = false
+        if (chatPreferences.value.readReceipts) {
+          bridgeClient.markChatRead(cfg, jid)
+        }
+        _waChats.value = _waChats.value.map { if (it.jid == jid) it.copy(unreadCount = 0) else it }
+      }
+    }
+  }
+
+  fun onComposerTyping(jid: String, hasText: Boolean) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) return
+    typingJob?.cancel()
+    if (!hasText) {
+      viewModelScope.launch { bridgeClient.sendTyping(cfg, jid, false) }
+      return
+    }
+    typingJob = viewModelScope.launch {
+      bridgeClient.sendTyping(cfg, jid, true)
+      delay(4000L)
+      bridgeClient.sendTyping(cfg, jid, false)
+    }
+  }
+
+  fun sendMessage(jid: String, text: String, replyTo: WaMessage? = null) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) {
+      _actionError.value = "WhatsApp bridge is not configured."
+      return
+    }
+    viewModelScope.launch {
+      bridgeClient.sendMessage(cfg, jid, text, replyTo?.id)
+        .onSuccess { msg ->
+          preferences.saveDraft(jid, "")
+          if (msg != null) {
+            handleBridgeEvent(BridgeEvent.MessageReceived(msg))
+          }
+        }
+        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to send WhatsApp message." }
+    }
+  }
+
+  fun toggleReaction(jid: String, message: WaMessage, emoji: String) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) return
+    val myId = _bridgeStatus.value.user?.id ?: "me"
+    val current = message.reactions[myId]
+    val next = if (current == emoji) "" else emoji
+    viewModelScope.launch {
+      bridgeClient.reactToMessage(cfg, jid, message.id, next)
+        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to react." }
+    }
+  }
+
+  fun deleteMessage(jid: String, messageId: String) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) return
+    viewModelScope.launch {
+      bridgeClient.deleteMessage(cfg, jid, messageId)
+        .onSuccess { handleBridgeEvent(BridgeEvent.MessageDeleted(jid, messageId)) }
+        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to delete message." }
+    }
+  }
+
+  fun toggleConversationFlag(jid: String, flag: ConversationFlag, enabled: Boolean) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) return
+    viewModelScope.launch {
+      val result = when (flag) {
+        ConversationFlag.PINNED -> bridgeClient.updateChatFlag(cfg, jid, pinned = enabled)
+        ConversationFlag.ARCHIVED -> bridgeClient.updateChatFlag(cfg, jid, archived = enabled)
+        ConversationFlag.MUTED -> bridgeClient.updateChatFlag(cfg, jid, muted = enabled)
+      }
+      result
+        .onSuccess { updated ->
+          if (updated != null) handleBridgeEvent(BridgeEvent.ChatUpdated(updated))
+        }
+        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to update chat." }
+    }
+  }
+
+  fun markChatRead(jid: String) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) return
+    viewModelScope.launch {
+      bridgeClient.markChatRead(cfg, jid)
+        .onSuccess {
+          _waChats.value = _waChats.value.map { if (it.jid == jid) it.copy(unreadCount = 0) else it }
+        }
+    }
+  }
+
+  fun postWhatsAppStatus(text: String, backgroundColorHex: String) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) {
+      _actionError.value = "Link a WhatsApp bridge server first."
+      return
+    }
+    viewModelScope.launch {
+      _isBusy.value = true
+      bridgeClient.postStatus(cfg, text, backgroundColorHex)
+        .onSuccess { status ->
+          if (status != null) handleBridgeEvent(BridgeEvent.StatusItem(status))
+          _actionNotice.value = "WhatsApp status posted"
+        }
+        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to post status." }
+      _isBusy.value = false
+    }
+  }
+
+  fun toggleChannelFollow(channel: WaChannel) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) return
+    viewModelScope.launch {
+      bridgeClient.setChannelFollow(cfg, channel.jid, !channel.following)
+        .onSuccess {
+          handleBridgeEvent(BridgeEvent.ChannelUpdated(channel.copy(following = !channel.following)))
+          _actionNotice.value = if (!channel.following) "Following ${channel.name}" else "Unfollowed ${channel.name}"
+        }
+        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to update channel." }
+    }
   }
 
   fun setChatSearchQuery(value: String) {
@@ -336,39 +613,14 @@ class ChatViewModel(
     _chatFilter.value = filter
   }
 
-  fun selectConversation(conversationId: String?) {
-    val previous = _activeConversationId.value
-    if (previous != null && previous != conversationId) {
-      viewModelScope.launch { repository.setTypingStatus(previous, false) }
-    }
-    _activeConversationId.value = conversationId
-    if (!conversationId.isNullOrBlank()) {
-      ChatNotificationManager.cancelConversation(appContext, conversationId)
-      viewModelScope.launch {
-        repository.markConversationRead(conversationId, chatPreferences.value.readReceipts)
-      }
-    }
+  fun setCallFilter(filter: CallFilter) {
+    _callFilter.value = filter
   }
 
-  fun onComposerTyping(conversationId: String, hasText: Boolean) {
-    typingJob?.cancel()
-    if (!hasText) {
-      viewModelScope.launch { repository.setTypingStatus(conversationId, false) }
-      return
-    }
-    typingJob = viewModelScope.launch {
-      repository.setTypingStatus(conversationId, true)
-      delay(4000L)
-      repository.setTypingStatus(conversationId, false)
-    }
-  }
+  fun draftFor(chatId: String): Flow<String> = preferences.draftFor(chatId)
 
-  fun draftFor(conversationId: String): Flow<String> = preferences.draftFor(conversationId)
-
-  fun saveDraft(conversationId: String, text: String) {
-    viewModelScope.launch {
-      preferences.saveDraft(conversationId, text)
-    }
+  fun saveDraft(chatId: String, text: String) {
+    viewModelScope.launch { preferences.saveDraft(chatId, text) }
   }
 
   fun clearError() {
@@ -430,81 +682,8 @@ class ChatViewModel(
     viewModelScope.launch { preferences.setVibrateOnMessage(enabled) }
   }
 
-  fun toggleStarredMessage(conversationId: String, messageId: String) {
-    viewModelScope.launch {
-      preferences.toggleStarredMessage("$conversationId:$messageId")
-    }
-  }
-
-  fun startConversationWith(peer: UserDirectory, onReady: (String) -> Unit) {
-    viewModelScope.launch {
-      _isBusy.value = true
-      repository.getOrCreateConversation(peer.uid)
-        .onSuccess { id ->
-          _activeConversationId.value = id
-          ChatNotificationManager.cancelConversation(appContext, id)
-          onReady(id)
-        }
-        .onFailure { _actionError.value = it.localizedMessage ?: "Could not open conversation." }
-      _isBusy.value = false
-    }
-  }
-
-  fun sendMessage(
-    conversationId: String,
-    peer: UserDirectory,
-    text: String,
-    replyTo: DecryptedMessage? = null,
-    onSent: () -> Unit = {},
-  ) {
-    viewModelScope.launch {
-      val senderName = ownDirectory.value?.displayName
-        ?: Firebase.auth.currentUser?.displayName
-        ?: "Member"
-      repository.sendMessage(
-        conversationId = conversationId,
-        peer = peer,
-        senderDisplayName = senderName,
-        plaintext = text,
-        replyToId = replyTo?.id,
-        replyToSenderId = replyTo?.senderId,
-      )
-        .onSuccess {
-          preferences.saveDraft(conversationId, "")
-          onSent()
-        }
-        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to send message." }
-    }
-  }
-
-  fun toggleReaction(conversationId: String, message: DecryptedMessage, emoji: String) {
-    val current = message.reactions[currentUserId]
-    val next = if (current == emoji) null else emoji
-    viewModelScope.launch {
-      repository.toggleReaction(conversationId, message.id, next)
-        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to update reaction." }
-    }
-  }
-
-  fun toggleConversationFlag(conversationId: String, flag: ConversationFlag, enabled: Boolean) {
-    viewModelScope.launch {
-      repository.setConversationFlag(conversationId, flag, enabled)
-        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to update conversation." }
-    }
-  }
-
-  fun markConversationRead(conversationId: String) {
-    viewModelScope.launch {
-      repository.markConversationRead(conversationId, chatPreferences.value.readReceipts)
-        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to mark read." }
-    }
-  }
-
-  fun deleteMessage(conversationId: String, messageId: String) {
-    viewModelScope.launch {
-      repository.deleteMessage(conversationId, messageId)
-        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to delete message." }
-    }
+  fun toggleStarredMessage(chatId: String, messageId: String) {
+    viewModelScope.launch { preferences.toggleStarredMessage("$chatId:$messageId") }
   }
 
   fun saveProfile(displayName: String, handle: String, statusText: String) {
@@ -513,26 +692,6 @@ class ChatViewModel(
       repository.updateProfile(displayName, handle, statusText)
         .onSuccess { _actionNotice.value = "Profile updated" }
         .onFailure { _actionError.value = it.localizedMessage ?: "Failed to save profile." }
-      _isBusy.value = false
-    }
-  }
-
-  fun publishStory(text: String, colorKey: String) {
-    viewModelScope.launch {
-      _isBusy.value = true
-      repository.publishStory(text, colorKey)
-        .onSuccess { _actionNotice.value = "Status posted" }
-        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to post status." }
-      _isBusy.value = false
-    }
-  }
-
-  fun clearStory() {
-    viewModelScope.launch {
-      _isBusy.value = true
-      repository.clearStory()
-        .onSuccess { _actionNotice.value = "Status removed" }
-        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to remove status." }
       _isBusy.value = false
     }
   }

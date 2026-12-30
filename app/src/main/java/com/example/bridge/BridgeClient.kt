@@ -1,0 +1,447 @@
+package com.example.bridge
+
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONArray
+import org.json.JSONObject
+
+class BridgeClient {
+  private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+  private val httpClient = OkHttpClient.Builder()
+    .connectTimeout(15, TimeUnit.SECONDS)
+    .readTimeout(25, TimeUnit.SECONDS)
+    .writeTimeout(20, TimeUnit.SECONDS)
+    .pingInterval(20, TimeUnit.SECONDS)
+    .build()
+
+  suspend fun getStatus(config: BridgeConfig): Result<BridgeSessionStatus> = requestJson(
+    config = config,
+    method = "GET",
+    path = "/api/status",
+  ).mapCatching { parseStatus(it) }
+
+  suspend fun startQrPairing(config: BridgeConfig): Result<BridgeSessionStatus> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/pair/qr",
+    body = JSONObject(),
+  ).mapCatching { parseStatus(it) }
+
+  suspend fun requestPairingCode(
+    config: BridgeConfig,
+    phoneNumber: String,
+  ): Result<BridgeSessionStatus> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/pair/code",
+    body = JSONObject().put("phoneNumber", phoneNumber),
+  ).mapCatching { parseStatus(it) }
+
+  suspend fun logoutSession(config: BridgeConfig): Result<Unit> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/session/logout",
+    body = JSONObject(),
+  ).map { Unit }
+
+  suspend fun fetchChats(config: BridgeConfig): Result<List<WaChat>> = requestJson(
+    config = config,
+    method = "GET",
+    path = "/api/chats",
+  ).mapCatching { json ->
+    val arr = json.optJSONArray("chats") ?: JSONArray()
+    buildList {
+      for (i in 0 until arr.length()) {
+        add(parseChat(arr.getJSONObject(i)))
+      }
+    }
+  }
+
+  suspend fun startChatByPhone(config: BridgeConfig, phoneNumber: String): Result<WaChat> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/chats/start",
+    body = JSONObject().put("phoneNumber", phoneNumber),
+  ).mapCatching { parseChat(it.getJSONObject("chat")) }
+
+  suspend fun fetchMessages(
+    config: BridgeConfig,
+    jid: String,
+    limit: Int = 100,
+  ): Result<List<WaMessage>> = requestJson(
+    config = config,
+    method = "GET",
+    path = "/api/chats/${encodeSegment(jid)}/messages?limit=$limit",
+  ).mapCatching { json ->
+    val arr = json.optJSONArray("messages") ?: JSONArray()
+    buildList {
+      for (i in 0 until arr.length()) {
+        add(parseMessage(arr.getJSONObject(i)))
+      }
+    }
+  }
+
+  suspend fun sendMessage(
+    config: BridgeConfig,
+    jid: String,
+    text: String,
+    replyToId: String? = null,
+  ): Result<WaMessage?> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/chats/${encodeSegment(jid)}/messages",
+    body = JSONObject().apply {
+      put("text", text)
+      if (!replyToId.isNullOrBlank()) put("replyToId", replyToId)
+    },
+  ).mapCatching { json ->
+    json.optJSONObject("message")?.let { parseMessage(it) }
+  }
+
+  suspend fun markChatRead(config: BridgeConfig, jid: String): Result<Unit> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/chats/${encodeSegment(jid)}/read",
+    body = JSONObject(),
+  ).map { Unit }
+
+  suspend fun sendTyping(config: BridgeConfig, jid: String, typing: Boolean): Result<Unit> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/chats/${encodeSegment(jid)}/typing",
+    body = JSONObject().put("typing", typing),
+  ).map { Unit }
+
+  suspend fun updateChatFlag(
+    config: BridgeConfig,
+    jid: String,
+    pinned: Boolean? = null,
+    archived: Boolean? = null,
+    muted: Boolean? = null,
+  ): Result<WaChat?> = requestJson(
+    config = config,
+    method = "PATCH",
+    path = "/api/chats/${encodeSegment(jid)}",
+    body = JSONObject().apply {
+      if (pinned != null) put("pinned", pinned)
+      if (archived != null) put("archived", archived)
+      if (muted != null) put("muted", muted)
+    },
+  ).mapCatching { json -> json.optJSONObject("chat")?.let { parseChat(it) } }
+
+  suspend fun reactToMessage(
+    config: BridgeConfig,
+    jid: String,
+    messageId: String,
+    emoji: String,
+  ): Result<Unit> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/messages/${encodeSegment(messageId)}/react",
+    body = JSONObject()
+      .put("jid", jid)
+      .put("emoji", emoji),
+  ).map { Unit }
+
+  suspend fun deleteMessage(
+    config: BridgeConfig,
+    jid: String,
+    messageId: String,
+  ): Result<Unit> = requestJson(
+    config = config,
+    method = "DELETE",
+    path = "/api/messages/${encodeSegment(messageId)}?jid=${encodeSegment(jid)}",
+  ).map { Unit }
+
+  suspend fun fetchStatuses(config: BridgeConfig): Result<List<WaStatus>> = requestJson(
+    config = config,
+    method = "GET",
+    path = "/api/statuses",
+  ).mapCatching { json ->
+    val arr = json.optJSONArray("statuses") ?: JSONArray()
+    buildList {
+      for (i in 0 until arr.length()) {
+        add(parseStatusItem(arr.getJSONObject(i)))
+      }
+    }
+  }
+
+  suspend fun postStatus(
+    config: BridgeConfig,
+    text: String,
+    backgroundColor: String,
+  ): Result<WaStatus?> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/statuses",
+    body = JSONObject()
+      .put("text", text)
+      .put("backgroundColor", backgroundColor),
+  ).mapCatching { json -> json.optJSONObject("status")?.let { parseStatusItem(it) } }
+
+  suspend fun fetchChannels(config: BridgeConfig): Result<List<WaChannel>> = requestJson(
+    config = config,
+    method = "GET",
+    path = "/api/channels",
+  ).mapCatching { json ->
+    val arr = json.optJSONArray("channels") ?: JSONArray()
+    buildList {
+      for (i in 0 until arr.length()) {
+        add(parseChannel(arr.getJSONObject(i)))
+      }
+    }
+  }
+
+  suspend fun setChannelFollow(
+    config: BridgeConfig,
+    jid: String,
+    follow: Boolean,
+  ): Result<Unit> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/channels/${encodeSegment(jid)}/follow",
+    body = JSONObject().put("follow", follow),
+  ).map { Unit }
+
+  suspend fun fetchCalls(config: BridgeConfig): Result<List<WaCallLog>> = requestJson(
+    config = config,
+    method = "GET",
+    path = "/api/calls",
+  ).mapCatching { json ->
+    val arr = json.optJSONArray("calls") ?: JSONArray()
+    buildList {
+      for (i in 0 until arr.length()) {
+        add(parseCall(arr.getJSONObject(i)))
+      }
+    }
+  }
+
+  fun observeEvents(config: BridgeConfig): Flow<BridgeEvent> = callbackFlow {
+    if (!config.isConfigured) {
+      close()
+      return@callbackFlow
+    }
+    val wsBase = when {
+      config.normalizedUrl.startsWith("https://", ignoreCase = true) ->
+        "wss://" + config.normalizedUrl.removePrefix("https://").removePrefix("HTTPS://")
+      else ->
+        "ws://" + config.normalizedUrl.removePrefix("http://").removePrefix("HTTP://")
+    }
+    val tokenQuery = if (config.apiToken.isNotBlank()) "?token=${encodeSegment(config.apiToken)}" else ""
+    val requestBuilder = Request.Builder().url("$wsBase/ws$tokenQuery")
+    if (config.apiToken.isNotBlank()) {
+      requestBuilder.header("Authorization", "Bearer ${config.apiToken}")
+    }
+    val socket = httpClient.newWebSocket(
+      requestBuilder.build(),
+      object : WebSocketListener() {
+        override fun onMessage(webSocket: WebSocket, text: String) {
+          parseEvent(text)?.let { trySend(it) }
+        }
+
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+          close()
+        }
+
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+          close()
+        }
+      },
+    )
+    awaitClose {
+      socket.close(1000, "Client closed")
+    }
+  }
+
+  private suspend fun requestJson(
+    config: BridgeConfig,
+    method: String,
+    path: String,
+    body: JSONObject? = null,
+  ): Result<JSONObject> = withContext(Dispatchers.IO) {
+    if (!config.isConfigured) {
+      return@withContext Result.failure(IllegalStateException("Configure your WhatsApp bridge server URL first."))
+    }
+    runCatching {
+      val builder = Request.Builder().url("${config.normalizedUrl}$path")
+      if (config.apiToken.isNotBlank()) {
+        builder.header("Authorization", "Bearer ${config.apiToken}")
+      }
+      val requestBody = body?.toString()?.toRequestBody(jsonMediaType)
+      when (method) {
+        "GET" -> builder.get()
+        "POST" -> builder.post(requestBody ?: "{}".toRequestBody(jsonMediaType))
+        "PATCH" -> builder.patch(requestBody ?: "{}".toRequestBody(jsonMediaType))
+        "DELETE" -> builder.delete(requestBody)
+        else -> builder.method(method, requestBody)
+      }
+      httpClient.newCall(builder.build()).execute().use { response ->
+        val raw = response.body?.string().orEmpty()
+        if (!response.isSuccessful) {
+          val msg = try {
+            JSONObject(raw).optString("error").takeIf { it.isNotBlank() }
+          } catch (_: Exception) {
+            null
+          } ?: "Bridge error (${response.code})"
+          throw IllegalStateException(msg)
+        }
+        if (raw.isBlank()) JSONObject() else JSONObject(raw)
+      }
+    }
+  }
+
+  private fun parseEvent(raw: String): BridgeEvent? = try {
+    val root = JSONObject(raw)
+    when (root.optString("type")) {
+      "status" -> BridgeEvent.StatusChanged(parseStatus(root.getJSONObject("data")))
+      "chats_synced" -> {
+        val arr = root.optJSONArray("data") ?: JSONArray()
+        val list = buildList {
+          for (i in 0 until arr.length()) add(parseChat(arr.getJSONObject(i)))
+        }
+        BridgeEvent.ChatsSynced(list)
+      }
+      "chat_update" -> BridgeEvent.ChatUpdated(parseChat(root.getJSONObject("data")))
+      "message" -> BridgeEvent.MessageReceived(parseMessage(root.getJSONObject("data")))
+      "message_update" -> BridgeEvent.MessageUpdated(parseMessage(root.getJSONObject("data")))
+      "message_delete" -> {
+        val data = root.getJSONObject("data")
+        BridgeEvent.MessageDeleted(data.optString("jid"), data.optString("id"))
+      }
+      "status_item" -> BridgeEvent.StatusItem(parseStatusItem(root.getJSONObject("data")))
+      "channel_update" -> BridgeEvent.ChannelUpdated(parseChannel(root.getJSONObject("data")))
+      "call" -> BridgeEvent.CallLogged(parseCall(root.getJSONObject("data")))
+      "typing" -> {
+        val data = root.getJSONObject("data")
+        BridgeEvent.TypingChanged(data.optString("jid"), data.optBoolean("typing"))
+      }
+      else -> null
+    }
+  } catch (_: Exception) {
+    null
+  }
+
+  private fun parseStatus(json: JSONObject): BridgeSessionStatus {
+    val state = when (json.optString("state")) {
+      "connecting" -> BridgeConnectionState.CONNECTING
+      "qr" -> BridgeConnectionState.QR
+      "pairing_code" -> BridgeConnectionState.PAIRING_CODE
+      "connected" -> BridgeConnectionState.CONNECTED
+      else -> BridgeConnectionState.DISCONNECTED
+    }
+    val userJson = json.optJSONObject("user")
+    val user = userJson?.let {
+      BridgeLinkedUser(
+        id = it.optString("id"),
+        name = it.optString("name"),
+        phone = it.optString("phone"),
+      )
+    }
+    return BridgeSessionStatus(
+      state = state,
+      qrRaw = json.optString("qrRaw"),
+      qrDataUrl = json.optString("qrDataUrl"),
+      pairingCode = json.optString("pairingCode"),
+      lastError = json.optString("lastError"),
+      user = user,
+      chatsCount = json.optInt("chatsCount"),
+      statusesCount = json.optInt("statusesCount"),
+      channelsCount = json.optInt("channelsCount"),
+      callsCount = json.optInt("callsCount"),
+    )
+  }
+
+  private fun parseChat(json: JSONObject): WaChat = WaChat(
+    jid = json.optString("jid"),
+    name = json.optString("name").ifBlank { json.optString("phone", "Contact") },
+    phone = json.optString("phone"),
+    isGroup = json.optBoolean("isGroup"),
+    unreadCount = json.optInt("unreadCount"),
+    lastMessage = json.optString("lastMessage"),
+    lastSenderName = json.optString("lastSenderName"),
+    lastFromMe = json.optBoolean("lastFromMe"),
+    lastMessageAt = json.optLong("lastMessageAt"),
+    pinned = json.optBoolean("pinned"),
+    archived = json.optBoolean("archived"),
+    muted = json.optBoolean("muted"),
+    typing = json.optBoolean("typing"),
+    avatarUrl = json.optString("avatarUrl").takeIf { it.isNotBlank() && it != "null" },
+  )
+
+  private fun parseMessage(json: JSONObject): WaMessage {
+    val reactionsObj = json.optJSONObject("reactions")
+    val reactions = buildMap {
+      if (reactionsObj != null) {
+        val keys = reactionsObj.keys()
+        while (keys.hasNext()) {
+          val k = keys.next()
+          val v = reactionsObj.optString(k)
+          if (v.isNotBlank()) put(k, v)
+        }
+      }
+    }
+    return WaMessage(
+      id = json.optString("id"),
+      jid = json.optString("jid"),
+      fromMe = json.optBoolean("fromMe"),
+      senderId = json.optString("senderId"),
+      senderName = json.optString("senderName"),
+      text = json.optString("text"),
+      mediaType = json.optString("mediaType", "text"),
+      timestamp = json.optLong("timestamp"),
+      status = json.optString("status", "sent"),
+      replyToId = json.optString("replyToId").takeIf { it.isNotBlank() && it != "null" },
+      replyToText = json.optString("replyToText").takeIf { it.isNotBlank() && it != "null" },
+      replyToSender = json.optString("replyToSender").takeIf { it.isNotBlank() && it != "null" },
+      reactions = reactions,
+    )
+  }
+
+  private fun parseStatusItem(json: JSONObject): WaStatus = WaStatus(
+    id = json.optString("id"),
+    senderJid = json.optString("senderJid"),
+    senderName = json.optString("senderName").ifBlank { "Contact" },
+    text = json.optString("text"),
+    mediaType = json.optString("mediaType", "text"),
+    backgroundColor = json.optString("backgroundColor", "#006874"),
+    timestamp = json.optLong("timestamp"),
+    fromMe = json.optBoolean("fromMe"),
+  )
+
+  private fun parseChannel(json: JSONObject): WaChannel = WaChannel(
+    jid = json.optString("jid"),
+    name = json.optString("name").ifBlank { "Channel" },
+    description = json.optString("description"),
+    subscribers = json.optLong("subscribers"),
+    following = json.optBoolean("following", true),
+    lastPost = json.optString("lastPost"),
+    lastPostAt = json.optLong("lastPostAt"),
+    avatarUrl = json.optString("avatarUrl").takeIf { it.isNotBlank() && it != "null" },
+  )
+
+  private fun parseCall(json: JSONObject): WaCallLog = WaCallLog(
+    id = json.optString("id"),
+    jid = json.optString("jid"),
+    name = json.optString("name").ifBlank { json.optString("phone", "Unknown") },
+    phone = json.optString("phone"),
+    isVideo = json.optBoolean("isVideo"),
+    direction = json.optString("direction", "incoming"),
+    status = json.optString("status", "missed"),
+    timestamp = json.optLong("timestamp"),
+    isGroup = json.optBoolean("isGroup"),
+  )
+
+  private fun encodeSegment(value: String): String = URLEncoder.encode(value, "UTF-8")
+}

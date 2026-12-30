@@ -12,7 +12,6 @@ const OWNER_UID = "owner_uid_01";
 const ADMIN_UID = "admin_uid_02";
 const ALICE_UID = "alice_uid_03";
 const BOB_UID = "bob_uid_04";
-const EVE_UID = "eve_uid_05";
 const OWNER_EMAIL = "vikriegunawan10@gmail.com";
 const CONVERSATION_ID = `${ALICE_UID}_${BOB_UID}`;
 const SAMPLE_PUB_KEY = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE1234567890123456789012345678901234567890123456789012345678901234567890";
@@ -53,9 +52,25 @@ test("Unauthenticated users are denied all collections", async () => {
   await assertFails(db.collection("admins").get());
 });
 
-test("Nonexistent conversation get succeeds for signed-in user to fix contact opening", async () => {
+test("Firestore chats and messages are completely blocked for all users", async () => {
+  const now = new Date(Date.now() - 1000);
+  const ownerDb = testEnv.authenticatedContext(OWNER_UID, { email: OWNER_EMAIL, email_verified: true }).firestore();
   const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: "alice@example.com", email_verified: true }).firestore();
-  await assertSucceeds(aliceDb.collection("conversations").doc(`${ALICE_UID}_${BOB_UID}`).get());
+
+  await assertFails(aliceDb.collection("conversations").get());
+  await assertFails(aliceDb.collection("conversations").doc(CONVERSATION_ID).get());
+  await assertFails(
+    aliceDb.collection("conversations").doc(CONVERSATION_ID).set({
+      participantIds: [ALICE_UID, BOB_UID],
+      lastMessageAt: now,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("conversations").doc(CONVERSATION_ID).collection("messages").doc("msg_1").set({
+      text: "blocked",
+    })
+  );
+  await assertFails(ownerDb.collection("conversations").get());
 });
 
 test("Owner can promote/demote admins and promoted admins cannot ban owner or promote others", async () => {
@@ -163,7 +178,7 @@ test("Owner can promote/demote admins and promoted admins cannot ban owner or pr
   await assertSucceeds(ownerDb.collection("admins").doc(ADMIN_UID).delete());
 });
 
-test("User directory presence, story updates, and PII isolation work correctly", async () => {
+test("User directory presence and PII isolation work correctly", async () => {
   const now = new Date(Date.now() - 1000);
   const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: "alice@example.com", email_verified: true }).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID, { email: "bob@example.com", email_verified: true }).firestore();
@@ -179,15 +194,6 @@ test("User directory presence, story updates, and PII isolation work correctly",
       online: true,
       lastSeenAt: now,
       createdAt: now,
-      updatedAt: now,
-    })
-  );
-
-  await assertSucceeds(
-    aliceDb.collection("user_directory").doc(ALICE_UID).update({
-      storyText: "Having coffee",
-      storyColor: "teal",
-      storyUpdatedAt: now,
       updatedAt: now,
     })
   );
@@ -211,64 +217,5 @@ test("User directory presence, story updates, and PII isolation work correctly",
       adminPanelEnabled: true,
       updatedAt: now,
     })
-  );
-});
-
-test("Conversations, messages, reactions, replies, and metadata obey participant rules", async () => {
-  const now = new Date(Date.now() - 1000);
-  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: "alice@example.com", email_verified: true }).firestore();
-  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: "bob@example.com", email_verified: true }).firestore();
-  const eveDb = testEnv.authenticatedContext(EVE_UID, { email: "eve@example.com", email_verified: true }).firestore();
-
-  await assertSucceeds(
-    aliceDb.collection("conversations").doc(CONVERSATION_ID).set({
-      participantIds: [ALICE_UID, BOB_UID],
-      lastCiphertext: "",
-      lastIv: "",
-      lastSenderId: "",
-      lastSenderName: "",
-      lastMessageAt: now,
-      createdAt: now,
-      updatedAt: now,
-    })
-  );
-
-  await assertSucceeds(
-    aliceDb.collection("conversations").doc(CONVERSATION_ID).update({
-      pinnedBy: [ALICE_UID],
-      readAtMap: { [ALICE_UID]: now },
-      updatedAt: now,
-    })
-  );
-
-  await assertSucceeds(
-    aliceDb.collection("conversations").doc(CONVERSATION_ID).collection("messages").doc("msg_1").set({
-      conversationId: CONVERSATION_ID,
-      participantIds: [ALICE_UID, BOB_UID],
-      senderId: ALICE_UID,
-      recipientId: BOB_UID,
-      ciphertext: "dGVzdF9jaXBoZXJ0ZXh0",
-      iv: "MTIzNDU2Nzg5MDEy",
-      senderPublicKey: SAMPLE_PUB_KEY,
-      recipientPublicKey: SAMPLE_PUB_KEY,
-      createdAt: now,
-    })
-  );
-
-  await assertSucceeds(
-    bobDb.collection("conversations").doc(CONVERSATION_ID).collection("messages").doc("msg_1").update({
-      reactions: { [BOB_UID]: "👍" },
-    })
-  );
-
-  await assertFails(
-    bobDb.collection("conversations").doc(CONVERSATION_ID).collection("messages").doc("msg_1").update({
-      ciphertext: "dGFtcGVyZWQ=",
-    })
-  );
-
-  await assertFails(eveDb.collection("conversations").doc(CONVERSATION_ID).get());
-  await assertFails(
-    eveDb.collection("conversations").doc(CONVERSATION_ID).collection("messages").doc("msg_1").get()
   );
 });

@@ -1,11 +1,9 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -27,8 +25,9 @@ import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.DoneAll
-import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.MarkChatRead
 import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.PushPin
@@ -36,6 +35,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Unarchive
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -53,7 +53,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontStyle
@@ -61,48 +60,49 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.bridge.BridgeConnectionState
+import com.example.bridge.WaChat
 import com.example.data.AppConfig
 import com.example.data.ChatFilter
 import com.example.data.ConversationFlag
-import com.example.data.ConversationListItem
-import com.example.data.UiState
 import com.example.ui.components.AppBannerCard
 import com.example.ui.components.EmptyStateView
 import com.example.ui.components.ExpressiveLoadingBox
 import com.example.ui.components.UserAvatar
-import com.example.ui.components.formatRelativeTime
+import com.example.ui.components.formatMillisRelativeTime
 
 @Composable
 fun ChatsScreen(
-  conversationsState: UiState<List<ConversationListItem>>,
-  allConversationsCount: Int,
+  chats: List<WaChat>,
+  allChatsCount: Int,
+  chatsLoaded: Boolean,
+  bridgeState: BridgeConnectionState,
   appConfig: AppConfig?,
   isSuspended: Boolean,
-  currentUserId: String,
   chatFilter: ChatFilter,
   searchQuery: String,
   onSearchQueryChange: (String) -> Unit,
   onFilterChange: (ChatFilter) -> Unit,
-  onOpenConversation: (ConversationListItem) -> Unit,
+  onOpenChat: (WaChat) -> Unit,
+  onOpenLinkedDevice: () -> Unit,
   onToggleFlag: (String, ConversationFlag, Boolean) -> Unit,
   onMarkRead: (String) -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  var actionTarget by remember { mutableStateOf<ConversationListItem?>(null) }
+  var actionTarget by remember { mutableStateOf<WaChat?>(null) }
 
   val target = actionTarget
   if (target != null) {
-    val name = target.peer?.displayName ?: target.conversation.lastSenderName.ifBlank { "Member" }
     AlertDialog(
       onDismissRequest = { actionTarget = null },
-      title = { Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+      title = { Text(target.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
       text = {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
           SheetActionRow(
             icon = Icons.Rounded.PushPin,
             label = stringResource(if (target.pinned) R.string.action_unpin else R.string.action_pin),
             onClick = {
-              onToggleFlag(target.conversation.id, ConversationFlag.PINNED, !target.pinned)
+              onToggleFlag(target.jid, ConversationFlag.PINNED, !target.pinned)
               actionTarget = null
             },
           )
@@ -110,7 +110,7 @@ fun ChatsScreen(
             icon = Icons.Rounded.NotificationsOff,
             label = stringResource(if (target.muted) R.string.action_unmute else R.string.action_mute),
             onClick = {
-              onToggleFlag(target.conversation.id, ConversationFlag.MUTED, !target.muted)
+              onToggleFlag(target.jid, ConversationFlag.MUTED, !target.muted)
               actionTarget = null
             },
           )
@@ -118,7 +118,7 @@ fun ChatsScreen(
             icon = if (target.archived) Icons.Rounded.Unarchive else Icons.Rounded.Archive,
             label = stringResource(if (target.archived) R.string.action_unarchive else R.string.action_archive),
             onClick = {
-              onToggleFlag(target.conversation.id, ConversationFlag.ARCHIVED, !target.archived)
+              onToggleFlag(target.jid, ConversationFlag.ARCHIVED, !target.archived)
               actionTarget = null
             },
           )
@@ -127,7 +127,7 @@ fun ChatsScreen(
               icon = Icons.Rounded.MarkChatRead,
               label = stringResource(R.string.action_mark_read),
               onClick = {
-                onMarkRead(target.conversation.id)
+                onMarkRead(target.jid)
                 actionTarget = null
               },
             )
@@ -165,25 +165,52 @@ fun ChatsScreen(
       contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
     )
 
+    if (bridgeState != BridgeConnectionState.CONNECTED) {
+      Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.primaryContainer,
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 16.dp, vertical = 6.dp),
+      ) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Devices,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+            modifier = Modifier.size(20.dp),
+          )
+          Spacer(modifier = Modifier.width(10.dp))
+          Text(
+            text = stringResource(R.string.chats_bridge_banner),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onPrimaryContainer,
+            modifier = Modifier.weight(1f),
+          )
+          TextButton(
+            onClick = onOpenLinkedDevice,
+            modifier = Modifier.testTag("banner_link_device_button"),
+          ) {
+            Text(stringResource(R.string.action_link_device))
+          }
+        }
+      }
+    }
+
     OutlinedTextField(
       value = searchQuery,
       onValueChange = onSearchQueryChange,
       placeholder = { Text(stringResource(R.string.search_chats_placeholder)) },
-      leadingIcon = {
-        Icon(
-          imageVector = Icons.Rounded.Search,
-          contentDescription = null,
-          modifier = Modifier.size(20.dp),
-        )
-      },
+      leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(20.dp)) },
       trailingIcon = {
         if (searchQuery.isNotEmpty()) {
           IconButton(onClick = { onSearchQueryChange("") }) {
-            Icon(
-              imageVector = Icons.Rounded.Close,
-              contentDescription = stringResource(R.string.action_close),
-              modifier = Modifier.size(18.dp),
-            )
+            Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.action_close), modifier = Modifier.size(18.dp))
           }
         }
       },
@@ -224,41 +251,53 @@ fun ChatsScreen(
       }
     }
 
-    when (conversationsState) {
-      UiState.Loading -> ExpressiveLoadingBox()
-      is UiState.Error -> EmptyStateView(
-        icon = Icons.Rounded.WarningAmber,
-        title = stringResource(R.string.error_generic),
-        body = conversationsState.message,
-      )
-      is UiState.Success -> {
-        val items = conversationsState.data
-        if (items.isEmpty()) {
-          val noFilter = allConversationsCount == 0 && chatFilter == ChatFilter.ALL && searchQuery.isBlank()
+    when {
+      !chatsLoaded -> ExpressiveLoadingBox()
+      chats.isEmpty() && bridgeState != BridgeConnectionState.CONNECTED -> {
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .weight(1f)
+            .padding(horizontal = 24.dp),
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.Center,
+        ) {
           EmptyStateView(
-            icon = Icons.Rounded.ChatBubbleOutline,
-            title = stringResource(if (noFilter) R.string.empty_chats_title else R.string.empty_filtered_chats_title),
-            body = stringResource(if (noFilter) R.string.empty_chats_body else R.string.empty_filtered_chats_body),
-            modifier = Modifier.weight(1f),
+            icon = Icons.Rounded.Devices,
+            title = stringResource(R.string.bridge_not_linked_title),
+            body = stringResource(R.string.bridge_not_linked_body),
           )
-        } else {
-          LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+          Button(
+            onClick = onOpenLinkedDevice,
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.testTag("empty_link_device_button"),
           ) {
-            items(
-              items = items,
-              key = { it.conversation.id },
-            ) { item ->
-              ConversationRow(
-                item = item,
-                currentUserId = currentUserId,
-                onClick = { onOpenConversation(item) },
-                onLongClick = { actionTarget = item },
-                modifier = Modifier.animateItem(),
-              )
-            }
+            Text(stringResource(R.string.action_link_device))
+          }
+        }
+      }
+      chats.isEmpty() -> {
+        val noFilter = allChatsCount == 0 && chatFilter == ChatFilter.ALL && searchQuery.isBlank()
+        EmptyStateView(
+          icon = Icons.Rounded.ChatBubbleOutline,
+          title = stringResource(if (noFilter) R.string.empty_chats_title else R.string.empty_filtered_chats_title),
+          body = stringResource(if (noFilter) R.string.empty_chats_body else R.string.empty_filtered_chats_body),
+          modifier = Modifier.weight(1f),
+        )
+      }
+      else -> {
+        LazyColumn(
+          modifier = Modifier.fillMaxSize(),
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+          verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+          items(items = chats, key = { it.jid }) { chat ->
+            WaChatRow(
+              chat = chat,
+              onClick = { onOpenChat(chat) },
+              onLongClick = { actionTarget = chat },
+              modifier = Modifier.animateItem(),
+            )
           }
         }
       }
@@ -268,20 +307,16 @@ fun ChatsScreen(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ConversationRow(
-  item: ConversationListItem,
-  currentUserId: String,
+private fun WaChatRow(
+  chat: WaChat,
   onClick: () -> Unit,
   onLongClick: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  val name = item.peer?.displayName ?: item.conversation.lastSenderName.ifBlank { "Member" }
-  val isLastMine = item.conversation.lastSenderId == currentUserId && item.conversation.lastSenderId.isNotBlank()
   val preview = when {
-    item.peerTyping -> stringResource(R.string.status_typing)
-    item.previewText.isNotBlank() -> item.previewText
-    item.previewEncryptedFallback -> stringResource(R.string.encrypted_preview)
-    else -> stringResource(R.string.empty_messages_title)
+    chat.typing -> stringResource(R.string.status_typing)
+    chat.lastMessage.isNotBlank() -> chat.lastMessage
+    else -> chat.phone.ifBlank { chat.jid.substringBefore("@") }
   }
 
   Surface(
@@ -289,7 +324,7 @@ private fun ConversationRow(
       .fillMaxWidth()
       .clip(RoundedCornerShape(22.dp))
       .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-      .testTag("conversation_row_${item.conversation.id}"),
+      .testTag("conversation_row_${chat.jid}"),
     color = MaterialTheme.colorScheme.surface,
     shape = RoundedCornerShape(22.dp),
   ) {
@@ -299,25 +334,12 @@ private fun ConversationRow(
         .padding(horizontal = 12.dp, vertical = 12.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
-      Box(contentAlignment = Alignment.BottomEnd) {
-        UserAvatar(
-          name = name,
-          photoUrl = item.peer?.photoUrl,
-          size = 52.dp,
-          cornerRadius = 20.dp,
-        )
-        if (item.peer?.online == true) {
-          Box(
-            modifier = Modifier
-              .size(14.dp)
-              .clip(CircleShape)
-              .background(MaterialTheme.colorScheme.surface)
-              .padding(2.dp)
-              .clip(CircleShape)
-              .background(Color(0xFF2E7D32)),
-          )
-        }
-      }
+      UserAvatar(
+        name = chat.name,
+        photoUrl = chat.avatarUrl,
+        size = 52.dp,
+        cornerRadius = 20.dp,
+      )
       Spacer(modifier = Modifier.width(14.dp))
       Column(modifier = Modifier.weight(1f)) {
         Row(
@@ -325,20 +347,33 @@ private fun ConversationRow(
           horizontalArrangement = Arrangement.SpaceBetween,
           verticalAlignment = Alignment.CenterVertically,
         ) {
-          Text(
-            text = name,
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = if (item.unreadCount > 0) FontWeight.Bold else FontWeight.Medium,
-            color = MaterialTheme.colorScheme.onSurface,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
             modifier = Modifier.weight(1f),
-          )
+          ) {
+            if (chat.isGroup) {
+              Icon(
+                imageVector = Icons.Rounded.Group,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(16.dp),
+              )
+            }
+            Text(
+              text = chat.name,
+              style = MaterialTheme.typography.titleMedium,
+              fontWeight = if (chat.unreadCount > 0) FontWeight.Bold else FontWeight.Medium,
+              color = MaterialTheme.colorScheme.onSurface,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
           Spacer(modifier = Modifier.width(8.dp))
           Text(
-            text = formatRelativeTime(item.conversation.lastMessageAt),
+            text = formatMillisRelativeTime(chat.lastMessageAt),
             style = MaterialTheme.typography.labelSmall,
-            color = if (item.unreadCount > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            color = if (chat.unreadCount > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
           )
         }
         Spacer(modifier = Modifier.height(4.dp))
@@ -346,64 +381,37 @@ private fun ConversationRow(
           modifier = Modifier.fillMaxWidth(),
           verticalAlignment = Alignment.CenterVertically,
         ) {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.weight(1f),
-          ) {
-            if (isLastMine && !item.peerTyping) {
+          Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+            if (chat.lastFromMe && !chat.typing) {
               Icon(
                 imageVector = Icons.Rounded.DoneAll,
                 contentDescription = null,
-                tint = if (item.lastMessageReadByPeer) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.size(16.dp),
-              )
-              Spacer(modifier = Modifier.width(4.dp))
-            } else if (!item.peerTyping && (item.previewEncryptedFallback || item.previewText.isBlank())) {
-              Icon(
-                imageVector = Icons.Rounded.Lock,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(13.dp),
               )
               Spacer(modifier = Modifier.width(4.dp))
             }
             Text(
               text = preview,
               style = MaterialTheme.typography.bodyMedium,
-              fontStyle = if (item.peerTyping) FontStyle.Italic else FontStyle.Normal,
-              fontWeight = if (item.unreadCount > 0) FontWeight.SemiBold else FontWeight.Normal,
-              color = if (item.peerTyping) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+              fontStyle = if (chat.typing) FontStyle.Italic else FontStyle.Normal,
+              fontWeight = if (chat.unreadCount > 0) FontWeight.SemiBold else FontWeight.Normal,
+              color = if (chat.typing) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
             )
           }
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-          ) {
-            if (item.muted) {
-              Icon(
-                imageVector = Icons.Rounded.NotificationsOff,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(15.dp),
-              )
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (chat.muted) {
+              Icon(Icons.Rounded.NotificationsOff, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(15.dp))
             }
-            if (item.pinned) {
-              Icon(
-                imageVector = Icons.Rounded.PushPin,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(15.dp),
-              )
+            if (chat.pinned) {
+              Icon(Icons.Rounded.PushPin, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(15.dp))
             }
-            if (item.unreadCount > 0) {
-              Surface(
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.primary,
-              ) {
+            if (chat.unreadCount > 0) {
+              Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primary) {
                 Text(
-                  text = if (item.unreadCount > 99) "99+" else item.unreadCount.toString(),
+                  text = if (chat.unreadCount > 99) "99+" else chat.unreadCount.toString(),
                   style = MaterialTheme.typography.labelSmall,
                   color = MaterialTheme.colorScheme.onPrimary,
                   fontWeight = FontWeight.Bold,
@@ -436,12 +444,7 @@ private fun SheetActionRow(
         .padding(horizontal = 12.dp, vertical = 12.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
-      Icon(
-        imageVector = icon,
-        contentDescription = null,
-        tint = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.size(20.dp),
-      )
+      Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
       Spacer(modifier = Modifier.width(12.dp))
       Text(text = label, style = MaterialTheme.typography.bodyLarge)
     }

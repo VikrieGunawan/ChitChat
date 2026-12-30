@@ -57,7 +57,6 @@ import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarOutline
-import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
@@ -98,19 +97,17 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.bridge.WaChat
+import com.example.bridge.WaMessage
 import com.example.data.ChatPreferences
 import com.example.data.ConversationFlag
-import com.example.data.ConversationListItem
-import com.example.data.DecryptedMessage
-import com.example.data.UiState
-import com.example.data.UserDirectory
 import com.example.ui.components.EmptyStateView
 import com.example.ui.components.ExpressiveLoadingBox
 import com.example.ui.components.UserAvatar
-import com.example.ui.components.formatMessageTime
-import com.google.firebase.Timestamp
+import com.example.ui.components.formatMillisMessageTime
 import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.launch
 
@@ -120,26 +117,27 @@ private val quickEmojis = listOf("😀", "😂", "😍", "🥳", "👍", "🙏",
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConversationScreen(
-  conversationId: String,
-  peer: UserDirectory?,
-  conversationItem: ConversationListItem?,
-  currentUserId: String,
-  messagesState: UiState<List<DecryptedMessage>>,
+  chatJid: String,
+  chat: WaChat?,
+  myLinkedId: String,
+  messages: List<WaMessage>,
+  isLoading: Boolean,
+  isConnected: Boolean,
   preferences: ChatPreferences,
   initialDraft: String,
   onDraftChanged: (String) -> Unit,
   onBack: () -> Unit,
-  onSendMessage: (String, DecryptedMessage?) -> Unit,
+  onSendMessage: (String, WaMessage?) -> Unit,
   onDeleteMessage: (String) -> Unit,
-  onReact: (DecryptedMessage, String) -> Unit,
+  onReact: (WaMessage, String) -> Unit,
   onToggleStar: (String) -> Unit,
   onToggleFlag: (ConversationFlag, Boolean) -> Unit,
 ) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
-  var draft by remember(conversationId) { mutableStateOf(initialDraft) }
-  var replyTarget by remember { mutableStateOf<DecryptedMessage?>(null) }
-  var selectedMessage by remember { mutableStateOf<DecryptedMessage?>(null) }
+  var draft by remember(chatJid) { mutableStateOf(initialDraft) }
+  var replyTarget by remember { mutableStateOf<WaMessage?>(null) }
+  var selectedMessage by remember { mutableStateOf<WaMessage?>(null) }
   var pendingDeleteId by remember { mutableStateOf<String?>(null) }
   var showSearch by remember { mutableStateOf(false) }
   var searchQuery by remember { mutableStateOf("") }
@@ -153,12 +151,9 @@ fun ConversationScreen(
   }
 
   val listState = rememberLazyListState()
-  val allMessages = (messagesState as? UiState.Success)?.data.orEmpty()
-  val messagesById = remember(allMessages) { allMessages.associateBy { it.id } }
-  val messages = remember(allMessages, searchQuery) {
+  val visibleMessages = remember(messages, searchQuery) {
     val needle = searchQuery.trim().lowercase()
-    if (needle.isEmpty()) allMessages
-    else allMessages.filter { !it.decryptionFailed && it.text.lowercase().contains(needle) }
+    if (needle.isEmpty()) messages else messages.filter { it.text.lowercase().contains(needle) }
   }
   val showScrollDown by remember {
     derivedStateOf {
@@ -181,11 +176,11 @@ fun ConversationScreen(
     else -> 15.sp
   }
 
-  val peerReadMs = peer?.uid?.let { conversationItem?.conversation?.readAtMap?.get(it)?.toDate()?.time } ?: 0L
+  val chatTitle = chat?.name ?: chatJid.substringBefore("@").ifBlank { "WhatsApp Chat" }
 
-  LaunchedEffect(allMessages.size) {
-    if (allMessages.isNotEmpty() && searchQuery.isBlank()) {
-      listState.animateScrollToItem(allMessages.lastIndex)
+  LaunchedEffect(messages.size) {
+    if (messages.isNotEmpty() && searchQuery.isBlank()) {
+      listState.animateScrollToItem(messages.lastIndex)
     }
   }
 
@@ -194,7 +189,7 @@ fun ConversationScreen(
     AlertDialog(
       onDismissRequest = { pendingDeleteId = null },
       title = { Text(stringResource(R.string.action_delete)) },
-      text = { Text("Delete this encrypted message from the conversation?") },
+      text = { Text("Delete this WhatsApp message for everyone?") },
       confirmButton = {
         TextButton(
           onClick = {
@@ -216,18 +211,14 @@ fun ConversationScreen(
 
   val activeMessage = selectedMessage
   if (activeMessage != null) {
-    val isMine = activeMessage.senderId == currentUserId
-    val starKey = "$conversationId:${activeMessage.id}"
+    val starKey = "$chatJid:${activeMessage.id}"
     val isStarred = starKey in preferences.starredMessageIds
     AlertDialog(
       onDismissRequest = { selectedMessage = null },
       title = {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceEvenly,
-        ) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
           reactionOptions.forEach { emoji ->
-            val picked = activeMessage.reactions[currentUserId] == emoji
+            val picked = activeMessage.reactions[myLinkedId] == emoji
             Surface(
               shape = CircleShape,
               color = if (picked) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
@@ -248,7 +239,7 @@ fun ConversationScreen(
       },
       text = {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-          MessageActionItem(
+          WaMessageActionItem(
             icon = Icons.AutoMirrored.Rounded.Reply,
             label = stringResource(R.string.action_reply),
             onClick = {
@@ -256,18 +247,16 @@ fun ConversationScreen(
               selectedMessage = null
             },
           )
-          if (!activeMessage.decryptionFailed) {
-            MessageActionItem(
-              icon = Icons.Rounded.ContentCopy,
-              label = stringResource(R.string.action_copy),
-              onClick = {
-                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("ChitChat", activeMessage.text))
-                selectedMessage = null
-              },
-            )
-          }
-          MessageActionItem(
+          WaMessageActionItem(
+            icon = Icons.Rounded.ContentCopy,
+            label = stringResource(R.string.action_copy),
+            onClick = {
+              val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+              cm.setPrimaryClip(ClipData.newPlainText("ChitChat", activeMessage.text))
+              selectedMessage = null
+            },
+          )
+          WaMessageActionItem(
             icon = if (isStarred) Icons.Rounded.Star else Icons.Rounded.StarOutline,
             label = stringResource(if (isStarred) R.string.action_unstar else R.string.action_star),
             onClick = {
@@ -275,8 +264,8 @@ fun ConversationScreen(
               selectedMessage = null
             },
           )
-          if (isMine) {
-            MessageActionItem(
+          if (activeMessage.fromMe) {
+            WaMessageActionItem(
               icon = Icons.Rounded.Delete,
               label = stringResource(R.string.action_delete),
               tint = MaterialTheme.colorScheme.error,
@@ -296,42 +285,37 @@ fun ConversationScreen(
     )
   }
 
-  if (showContactInfo && peer != null) {
+  if (showContactInfo && chat != null) {
     AlertDialog(
       onDismissRequest = { showContactInfo = false },
       title = {
         Row(verticalAlignment = Alignment.CenterVertically) {
-          UserAvatar(name = peer.displayName, photoUrl = peer.photoUrl, size = 46.dp, cornerRadius = 18.dp)
+          UserAvatar(name = chat.name, photoUrl = chat.avatarUrl, size = 46.dp, cornerRadius = 18.dp)
           Spacer(modifier = Modifier.width(12.dp))
           Column {
-            Text(peer.displayName, style = MaterialTheme.typography.titleMedium)
-            Text("@${peer.handle}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+            Text(chat.name, style = MaterialTheme.typography.titleMedium)
+            if (chat.phone.isNotBlank()) {
+              Text("+${chat.phone}", style = MaterialTheme.typography.labelMedium, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.primary)
+            }
           }
         }
       },
       text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-          Text(peer.statusText?.takeIf { it.isNotBlank() } ?: "Available", style = MaterialTheme.typography.bodyMedium)
-          Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHighest,
-          ) {
-            Text(
-              text = "Public key: ${peer.publicKey.take(28)}...",
-              style = MaterialTheme.typography.labelSmall,
-              fontFamily = FontFamily.Monospace,
-              modifier = Modifier.padding(10.dp),
-            )
-          }
-          MessageActionItem(
-            icon = Icons.Rounded.PushPin,
-            label = stringResource(if (conversationItem?.pinned == true) R.string.action_unpin else R.string.action_pin),
-            onClick = { onToggleFlag(ConversationFlag.PINNED, conversationItem?.pinned != true) },
+          Text(
+            text = if (chat.isGroup) "WhatsApp Group" else "WhatsApp Linked Chat",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
-          MessageActionItem(
+          WaMessageActionItem(
+            icon = Icons.Rounded.PushPin,
+            label = stringResource(if (chat.pinned) R.string.action_unpin else R.string.action_pin),
+            onClick = { onToggleFlag(ConversationFlag.PINNED, !chat.pinned) },
+          )
+          WaMessageActionItem(
             icon = Icons.Rounded.NotificationsOff,
-            label = stringResource(if (conversationItem?.muted == true) R.string.action_unmute else R.string.action_mute),
-            onClick = { onToggleFlag(ConversationFlag.MUTED, conversationItem?.muted != true) },
+            label = stringResource(if (chat.muted) R.string.action_unmute else R.string.action_mute),
+            onClick = { onToggleFlag(ConversationFlag.MUTED, !chat.muted) },
           )
         }
       },
@@ -347,18 +331,10 @@ fun ConversationScreen(
     contentWindowInsets = WindowInsets(0, 0, 0, 0),
     topBar = {
       TopAppBar(
-        colors = TopAppBarDefaults.topAppBarColors(
-          containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        ),
+        colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
         navigationIcon = {
-          IconButton(
-            onClick = onBack,
-            modifier = Modifier.testTag("conversation_back_button"),
-          ) {
-            Icon(
-              imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-              contentDescription = stringResource(R.string.action_back),
-            )
+          IconButton(onClick = onBack, modifier = Modifier.testTag("conversation_back_button")) {
+            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.action_back))
           }
         },
         title = {
@@ -366,55 +342,28 @@ fun ConversationScreen(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
               .clip(RoundedCornerShape(12.dp))
-              .clickable(enabled = peer != null) { showContactInfo = true },
+              .clickable(enabled = chat != null) { showContactInfo = true },
           ) {
-            Box(contentAlignment = Alignment.BottomEnd) {
-              UserAvatar(
-                name = peer?.displayName ?: "Member",
-                photoUrl = peer?.photoUrl,
-                size = 38.dp,
-                cornerRadius = 14.dp,
-              )
-              if (peer?.online == true) {
-                Box(
-                  modifier = Modifier
-                    .size(11.dp)
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                    .padding(1.5.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xFF2E7D32)),
-                )
-              }
-            }
+            UserAvatar(name = chatTitle, photoUrl = chat?.avatarUrl, size = 38.dp, cornerRadius = 14.dp)
             Spacer(modifier = Modifier.width(10.dp))
             Column {
-              Text(
-                text = peer?.displayName ?: "Member",
-                style = MaterialTheme.typography.titleMedium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
-              val subtitleText = when {
-                conversationItem?.peerTyping == true -> stringResource(R.string.status_typing)
-                peer?.online == true -> stringResource(R.string.status_online)
-                else -> stringResource(R.string.e2ee_badge)
+              Text(chatTitle, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+              val subtitle = when {
+                chat?.typing == true -> stringResource(R.string.status_typing)
+                !isConnected -> stringResource(R.string.bridge_state_disconnected)
+                chat?.isGroup == true -> "WhatsApp group"
+                else -> stringResource(R.string.linked_device_badge)
               }
               Row(verticalAlignment = Alignment.CenterVertically) {
-                if (conversationItem?.peerTyping != true && peer?.online != true) {
-                  Icon(
-                    imageVector = Icons.Rounded.Lock,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(11.dp),
-                  )
+                if (chat?.typing != true && isConnected) {
+                  Icon(Icons.Rounded.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(11.dp))
                   Spacer(modifier = Modifier.width(3.dp))
                 }
                 Text(
-                  text = subtitleText,
+                  text = subtitle,
                   style = MaterialTheme.typography.labelSmall,
-                  fontStyle = if (conversationItem?.peerTyping == true) FontStyle.Italic else FontStyle.Normal,
-                  color = if (peer?.online == true && conversationItem?.peerTyping != true) Color(0xFF2E7D32) else MaterialTheme.colorScheme.primary,
+                  fontStyle = if (chat?.typing == true) FontStyle.Italic else FontStyle.Normal,
+                  color = if (!isConnected) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                 )
               }
             }
@@ -424,7 +373,7 @@ fun ConversationScreen(
           IconButton(onClick = { showSearch = !showSearch; if (!showSearch) searchQuery = "" }) {
             Icon(Icons.Rounded.Search, contentDescription = stringResource(R.string.action_search))
           }
-          IconButton(onClick = { if (peer != null) showContactInfo = true }) {
+          IconButton(onClick = { if (chat != null) showContactInfo = true }) {
             Icon(Icons.Rounded.Info, contentDescription = stringResource(R.string.action_contact_info))
           }
         },
@@ -437,11 +386,7 @@ fun ConversationScreen(
           .navigationBarsPadding()
           .imePadding(),
       ) {
-        AnimatedVisibility(
-          visible = showEmojiRow,
-          enter = expandVertically(),
-          exit = shrinkVertically(),
-        ) {
+        AnimatedVisibility(visible = showEmojiRow, enter = expandVertically(), exit = shrinkVertically()) {
           Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
             Row(
               modifier = Modifier
@@ -458,7 +403,7 @@ fun ConversationScreen(
                     .size(40.dp)
                     .clip(CircleShape)
                     .clickable {
-                      if (draft.length + emoji.length <= 2000) {
+                      if (draft.length + emoji.length <= 4000) {
                         draft += emoji
                         onDraftChanged(draft)
                       }
@@ -473,17 +418,10 @@ fun ConversationScreen(
           }
         }
 
-        AnimatedVisibility(
-          visible = replyTarget != null,
-          enter = expandVertically(),
-          exit = shrinkVertically(),
-        ) {
+        AnimatedVisibility(visible = replyTarget != null, enter = expandVertically(), exit = shrinkVertically()) {
           val reply = replyTarget
           if (reply != null) {
-            Surface(
-              color = MaterialTheme.colorScheme.surfaceContainerHigh,
-              modifier = Modifier.fillMaxWidth(),
-            ) {
+            Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
               Row(
                 modifier = Modifier
                   .fillMaxWidth()
@@ -500,17 +438,12 @@ fun ConversationScreen(
                 Spacer(modifier = Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                   Text(
-                    text = if (reply.senderId == currentUserId) "You" else (peer?.displayName ?: "Member"),
+                    text = if (reply.fromMe) "You" else reply.senderName,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                     fontWeight = FontWeight.SemiBold,
                   )
-                  Text(
-                    text = if (reply.decryptionFailed) stringResource(R.string.encrypted_preview) else reply.text,
-                    style = MaterialTheme.typography.bodySmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                  )
+                  Text(reply.text, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 IconButton(onClick = { replyTarget = null }) {
                   Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.action_close), modifier = Modifier.size(18.dp))
@@ -520,15 +453,15 @@ fun ConversationScreen(
           }
         }
 
-        MessageComposerBar(
+        WaComposerBar(
           value = draft,
           onValueChange = {
-            if (it.length <= 2000) {
+            if (it.length <= 4000) {
               draft = it
               onDraftChanged(it)
             }
           },
-          enabled = peer != null && !peer.suspended,
+          enabled = isConnected,
           enterToSend = preferences.enterToSend,
           onToggleEmoji = { showEmojiRow = !showEmojiRow },
           onSend = {
@@ -571,73 +504,53 @@ fun ConversationScreen(
           )
         }
 
-        when (messagesState) {
-          UiState.Loading -> ExpressiveLoadingBox()
-          is UiState.Error -> EmptyStateView(
-            icon = Icons.Rounded.WarningAmber,
-            title = stringResource(R.string.error_generic),
-            body = messagesState.message,
+        when {
+          isLoading && visibleMessages.isEmpty() -> ExpressiveLoadingBox()
+          visibleMessages.isEmpty() -> EmptyStateView(
+            icon = Icons.Rounded.Lock,
+            title = stringResource(R.string.empty_messages_title),
+            body = stringResource(R.string.empty_messages_body),
           )
-          is UiState.Success -> {
-            if (messages.isEmpty()) {
-              EmptyStateView(
-                icon = Icons.Rounded.Lock,
-                title = stringResource(R.string.empty_messages_title),
-                body = stringResource(R.string.empty_messages_body),
-              )
-            } else {
-              LazyColumn(
-                state = listState,
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-              ) {
-                items(
-                  items = messages.indices.toList(),
-                  key = { messages[it].id },
-                ) { index ->
-                  val message = messages[index]
-                  val prev = if (index > 0) messages[index - 1] else null
-                  val currentDay = dayLabel(message.createdAt)
-                  val showDateHeader = currentDay.isNotEmpty() && currentDay != dayLabel(prev?.createdAt)
-                  val isMine = message.senderId == currentUserId
-                  val isStarred = "$conversationId:${message.id}" in preferences.starredMessageIds
-                  val isRead = isMine && (message.createdAt?.toDate()?.time ?: Long.MAX_VALUE) <= peerReadMs
-                  val replied = message.replyToId?.let { messagesById[it] }
+          else -> {
+            LazyColumn(
+              state = listState,
+              modifier = Modifier.fillMaxSize(),
+              contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
+              verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              items(items = visibleMessages.indices.toList(), key = { visibleMessages[it].id }) { index ->
+                val message = visibleMessages[index]
+                val prev = if (index > 0) visibleMessages[index - 1] else null
+                val currentDay = dayLabelMillis(message.timestamp)
+                val showDateHeader = currentDay.isNotEmpty() && currentDay != dayLabelMillis(prev?.timestamp ?: 0L)
+                val isStarred = "$chatJid:${message.id}" in preferences.starredMessageIds
 
-                  Column(modifier = Modifier.animateItem()) {
-                    if (showDateHeader) {
-                      Box(
-                        modifier = Modifier
-                          .fillMaxWidth()
-                          .padding(vertical = 8.dp),
-                        contentAlignment = Alignment.Center,
-                      ) {
-                        Surface(
-                          shape = RoundedCornerShape(12.dp),
-                          color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        ) {
-                          Text(
-                            text = currentDay,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                          )
-                        }
+                Column(modifier = Modifier.animateItem()) {
+                  if (showDateHeader) {
+                    Box(
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 8.dp),
+                      contentAlignment = Alignment.Center,
+                    ) {
+                      Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                        Text(
+                          text = currentDay,
+                          style = MaterialTheme.typography.labelSmall,
+                          color = MaterialTheme.colorScheme.onSurfaceVariant,
+                          modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        )
                       }
                     }
-                    MessageBubble(
-                      message = message,
-                      repliedMessage = replied,
-                      repliedAuthor = if (replied?.senderId == currentUserId) "You" else (peer?.displayName ?: "Member"),
-                      isMine = isMine,
-                      isRead = isRead,
-                      isStarred = isStarred,
-                      textSize = messageTextSize,
-                      showReadTicks = preferences.readReceipts,
-                      onLongPress = { selectedMessage = message },
-                    )
                   }
+                  WaMessageBubble(
+                    message = message,
+                    showSenderLabel = chat?.isGroup == true && !message.fromMe,
+                    isStarred = isStarred,
+                    textSize = messageTextSize,
+                    showReadTicks = preferences.readReceipts,
+                    onLongPress = { selectedMessage = message },
+                  )
                 }
               }
             }
@@ -649,7 +562,7 @@ fun ConversationScreen(
         SmallFloatingActionButton(
           onClick = {
             scope.launch {
-              if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
+              if (visibleMessages.isNotEmpty()) listState.animateScrollToItem(visibleMessages.lastIndex)
             }
           },
           containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -666,28 +579,17 @@ fun ConversationScreen(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun MessageBubble(
-  message: DecryptedMessage,
-  repliedMessage: DecryptedMessage?,
-  repliedAuthor: String,
-  isMine: Boolean,
-  isRead: Boolean,
+private fun WaMessageBubble(
+  message: WaMessage,
+  showSenderLabel: Boolean,
   isStarred: Boolean,
   textSize: androidx.compose.ui.unit.TextUnit,
   showReadTicks: Boolean,
   onLongPress: () -> Unit,
 ) {
-  val bubbleColor = when {
-    message.decryptionFailed -> MaterialTheme.colorScheme.surfaceVariant
-    isMine -> MaterialTheme.colorScheme.primary
-    else -> MaterialTheme.colorScheme.surfaceContainerHigh
-  }
-  val textColor = when {
-    message.decryptionFailed -> MaterialTheme.colorScheme.onSurfaceVariant
-    isMine -> MaterialTheme.colorScheme.onPrimary
-    else -> MaterialTheme.colorScheme.onSurface
-  }
-  val shape = if (isMine) {
+  val bubbleColor = if (message.fromMe) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh
+  val textColor = if (message.fromMe) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
+  val shape = if (message.fromMe) {
     RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 6.dp)
   } else {
     RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 6.dp, bottomEnd = 20.dp)
@@ -695,7 +597,7 @@ private fun MessageBubble(
 
   Column(
     modifier = Modifier.fillMaxWidth(),
-    horizontalAlignment = if (isMine) Alignment.End else Alignment.Start,
+    horizontalAlignment = if (message.fromMe) Alignment.End else Alignment.Start,
   ) {
     Surface(
       shape = shape,
@@ -707,7 +609,16 @@ private fun MessageBubble(
         .animateContentSize(spring(stiffness = Spring.StiffnessMediumLow)),
     ) {
       Column(modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp)) {
-        if (repliedMessage != null) {
+        if (showSenderLabel && message.senderName.isNotBlank()) {
+          Text(
+            text = message.senderName,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.padding(bottom = 2.dp),
+          )
+        }
+        if (!message.replyToText.isNullOrBlank()) {
           Surface(
             shape = RoundedCornerShape(10.dp),
             color = textColor.copy(alpha = 0.12f),
@@ -715,13 +626,13 @@ private fun MessageBubble(
           ) {
             Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
               Text(
-                text = repliedAuthor,
+                text = message.replyToSender.orEmpty().ifBlank { "Quoted" },
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.Bold,
                 color = textColor,
               )
               Text(
-                text = if (repliedMessage.decryptionFailed) stringResource(R.string.encrypted_preview) else repliedMessage.text,
+                text = message.replyToText,
                 style = MaterialTheme.typography.bodySmall,
                 color = textColor.copy(alpha = 0.85f),
                 maxLines = 2,
@@ -730,28 +641,11 @@ private fun MessageBubble(
             }
           }
         }
-        if (message.decryptionFailed) {
-          Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(
-              imageVector = Icons.Rounded.Lock,
-              contentDescription = null,
-              tint = textColor,
-              modifier = Modifier.size(14.dp),
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-              text = stringResource(R.string.encryption_warning),
-              style = MaterialTheme.typography.bodyMedium,
-              color = textColor,
-            )
-          }
-        } else {
-          Text(
-            text = message.text,
-            style = MaterialTheme.typography.bodyLarge.copy(fontSize = textSize),
-            color = textColor,
-          )
-        }
+        Text(
+          text = message.text,
+          style = MaterialTheme.typography.bodyLarge.copy(fontSize = textSize),
+          color = textColor,
+        )
         Row(
           modifier = Modifier
             .align(Alignment.End)
@@ -760,24 +654,17 @@ private fun MessageBubble(
           horizontalArrangement = Arrangement.spacedBy(3.dp),
         ) {
           if (isStarred) {
-            Icon(
-              imageVector = Icons.Rounded.Star,
-              contentDescription = null,
-              tint = textColor.copy(alpha = 0.85f),
-              modifier = Modifier.size(12.dp),
-            )
+            Icon(Icons.Rounded.Star, contentDescription = null, tint = textColor.copy(alpha = 0.85f), modifier = Modifier.size(12.dp))
           }
-          val time = formatMessageTime(message.createdAt)
+          val time = formatMillisMessageTime(message.timestamp)
           if (time.isNotEmpty()) {
-            Text(
-              text = time,
-              style = MaterialTheme.typography.labelSmall,
-              color = textColor.copy(alpha = 0.72f),
-            )
+            Text(text = time, style = MaterialTheme.typography.labelSmall, color = textColor.copy(alpha = 0.72f))
           }
-          if (isMine && !message.decryptionFailed) {
+          if (message.fromMe) {
+            val isRead = message.status == "read"
+            val isDelivered = message.status == "delivered" || isRead
             Icon(
-              imageVector = if (showReadTicks && isRead) Icons.Rounded.DoneAll else Icons.Rounded.Done,
+              imageVector = if (isDelivered) Icons.Rounded.DoneAll else Icons.Rounded.Done,
               contentDescription = null,
               tint = if (showReadTicks && isRead) Color(0xFFB3E5FC) else textColor.copy(alpha = 0.72f),
               modifier = Modifier.size(14.dp),
@@ -804,7 +691,7 @@ private fun MessageBubble(
 }
 
 @Composable
-private fun MessageComposerBar(
+private fun WaComposerBar(
   value: String,
   onValueChange: (String) -> Unit,
   enabled: Boolean,
@@ -815,34 +702,19 @@ private fun MessageComposerBar(
   val canSend = enabled && value.trim().isNotEmpty()
   val sendScale by animateFloatAsState(
     targetValue = if (canSend) 1f else 0.9f,
-    animationSpec = spring(
-      dampingRatio = Spring.DampingRatioMediumBouncy,
-      stiffness = Spring.StiffnessMedium,
-    ),
+    animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
     label = "send_scale",
   )
 
-  Surface(
-    color = MaterialTheme.colorScheme.surfaceContainerLow,
-    tonalElevation = 2.dp,
-    modifier = Modifier.fillMaxWidth(),
-  ) {
+  Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, tonalElevation = 2.dp, modifier = Modifier.fillMaxWidth()) {
     Row(
       modifier = Modifier
         .fillMaxWidth()
         .padding(horizontal = 8.dp, vertical = 8.dp),
       verticalAlignment = Alignment.Bottom,
     ) {
-      IconButton(
-        onClick = onToggleEmoji,
-        enabled = enabled,
-        modifier = Modifier.testTag("emoji_toggle_button"),
-      ) {
-        Icon(
-          imageVector = Icons.Rounded.Mood,
-          contentDescription = "Emoji",
-          tint = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+      IconButton(onClick = onToggleEmoji, enabled = enabled, modifier = Modifier.testTag("emoji_toggle_button")) {
+        Icon(Icons.Rounded.Mood, contentDescription = "Emoji", tint = MaterialTheme.colorScheme.onSurfaceVariant)
       }
       OutlinedTextField(
         value = value,
@@ -850,12 +722,8 @@ private fun MessageComposerBar(
         enabled = enabled,
         placeholder = { Text(stringResource(R.string.message_placeholder)) },
         maxLines = 5,
-        keyboardOptions = KeyboardOptions(
-          imeAction = if (enterToSend) ImeAction.Send else ImeAction.Default,
-        ),
-        keyboardActions = KeyboardActions(
-          onSend = { if (enterToSend) onSend() },
-        ),
+        keyboardOptions = KeyboardOptions(imeAction = if (enterToSend) ImeAction.Send else ImeAction.Default),
+        keyboardActions = KeyboardActions(onSend = { if (enterToSend) onSend() }),
         shape = RoundedCornerShape(26.dp),
         colors = OutlinedTextFieldDefaults.colors(
           focusedContainerColor = MaterialTheme.colorScheme.surface,
@@ -881,29 +749,20 @@ private fun MessageComposerBar(
           .scale(sendScale)
           .testTag("send_message_button"),
       ) {
-        Icon(
-          imageVector = Icons.AutoMirrored.Rounded.Send,
-          contentDescription = stringResource(R.string.action_send),
-          modifier = Modifier.size(21.dp),
-        )
+        Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = stringResource(R.string.action_send), modifier = Modifier.size(21.dp))
       }
     }
   }
 }
 
 @Composable
-private fun MessageActionItem(
+private fun WaMessageActionItem(
   icon: androidx.compose.ui.graphics.vector.ImageVector,
   label: String,
   tint: Color = MaterialTheme.colorScheme.primary,
   onClick: () -> Unit,
 ) {
-  Surface(
-    shape = RoundedCornerShape(12.dp),
-    color = MaterialTheme.colorScheme.surface,
-    onClick = onClick,
-    modifier = Modifier.fillMaxWidth(),
-  ) {
+  Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surface, onClick = onClick, modifier = Modifier.fillMaxWidth()) {
     Row(
       modifier = Modifier
         .fillMaxWidth()
@@ -921,9 +780,9 @@ private fun MessageActionItem(
   }
 }
 
-private fun dayLabel(timestamp: Timestamp?): String {
-  if (timestamp == null) return ""
-  val date = timestamp.toDate()
+private fun dayLabelMillis(millis: Long): String {
+  if (millis <= 0L) return ""
+  val date = Date(millis)
   val now = Calendar.getInstance()
   val target = Calendar.getInstance().apply { time = date }
   return when {

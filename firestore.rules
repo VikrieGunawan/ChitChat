@@ -6,6 +6,10 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    match /conversations/{document=**} {
+      allow read, write: if false;
+    }
+
     function isSignedIn() {
       return request.auth != null;
     }
@@ -88,51 +92,6 @@ service cloud.firestore {
         data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
         data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
         data.addedBy is string && data.addedBy.size() >= 1 && data.addedBy.size() <= 128 &&
-        isValidTimestamp(data.createdAt);
-    }
-
-    function isValidParticipantPair(list) {
-      return list is list &&
-        list.size() == 2 &&
-        list[0] is string && list[0].size() >= 1 && list[0].size() <= 128 &&
-        list[1] is string && list[1].size() >= 1 && list[1].size() <= 128 &&
-        list[0] != list[1];
-    }
-
-    function isValidUidFlagList(list) {
-      return list is list && list.size() <= 2;
-    }
-
-    function isValidConversation(data) {
-      return isValidParticipantPair(data.participantIds) &&
-        data.lastCiphertext is string && data.lastCiphertext.size() <= 8192 &&
-        data.lastIv is string && data.lastIv.size() <= 128 &&
-        data.lastSenderId is string && data.lastSenderId.size() <= 128 &&
-        data.lastSenderName is string && data.lastSenderName.size() <= 60 &&
-        (!('readAtMap' in data) || (data.readAtMap is map && data.readAtMap.size() <= 2)) &&
-        (!('typingMap' in data) || (data.typingMap is map && data.typingMap.size() <= 2)) &&
-        (!('unreadCountMap' in data) || (data.unreadCountMap is map && data.unreadCountMap.size() <= 2)) &&
-        (!('pinnedBy' in data) || isValidUidFlagList(data.pinnedBy)) &&
-        (!('archivedBy' in data) || isValidUidFlagList(data.archivedBy)) &&
-        (!('mutedBy' in data) || isValidUidFlagList(data.mutedBy)) &&
-        isValidTimestamp(data.lastMessageAt) &&
-        isValidTimestamp(data.createdAt) &&
-        isValidTimestamp(data.updatedAt);
-    }
-
-    function isValidMessage(data) {
-      return data.conversationId is string && isValidId(data.conversationId) &&
-        isValidParticipantPair(data.participantIds) &&
-        data.senderId is string && data.senderId.size() >= 1 && data.senderId.size() <= 128 &&
-        data.recipientId is string && data.recipientId.size() >= 1 && data.recipientId.size() <= 128 &&
-        data.senderId != data.recipientId &&
-        data.ciphertext is string && data.ciphertext.size() >= 1 && data.ciphertext.size() <= 8192 &&
-        data.iv is string && data.iv.size() >= 8 && data.iv.size() <= 128 &&
-        data.senderPublicKey is string && data.senderPublicKey.size() >= 32 && data.senderPublicKey.size() <= 512 &&
-        data.recipientPublicKey is string && data.recipientPublicKey.size() >= 32 && data.recipientPublicKey.size() <= 512 &&
-        (!('replyToId' in data) || data.replyToId == null || (data.replyToId is string && data.replyToId.size() <= 160)) &&
-        (!('replyToSenderId' in data) || data.replyToSenderId == null || (data.replyToSenderId is string && data.replyToSenderId.size() <= 128)) &&
-        (!('reactions' in data) || (data.reactions is map && data.reactions.size() <= 2)) &&
         isValidTimestamp(data.createdAt);
     }
 
@@ -243,72 +202,6 @@ service cloud.firestore {
         incoming().keys().hasOnly(['announcement', 'maintenanceMode', 'updatedBy', 'updatedAt']);
 
       allow delete: if false;
-    }
-
-    match /conversations/{conversationId} {
-      allow get: if isSignedIn() &&
-        isValidId(conversationId) &&
-        (resource == null || request.auth.uid in existing().participantIds || isAdmin());
-
-      allow list: if isSignedIn() &&
-        (request.auth.uid in existing().participantIds || isAdmin());
-
-      allow create: if isSignedIn() &&
-        isValidId(conversationId) &&
-        isValidConversation(incoming()) &&
-        request.auth.uid in incoming().participantIds &&
-        incoming().keys().hasAll(['participantIds', 'lastCiphertext', 'lastIv', 'lastSenderId', 'lastSenderName', 'lastMessageAt', 'createdAt', 'updatedAt']) &&
-        incoming().keys().hasOnly(['participantIds', 'lastCiphertext', 'lastIv', 'lastSenderId', 'lastSenderName', 'lastMessageAt', 'readAtMap', 'typingMap', 'unreadCountMap', 'pinnedBy', 'archivedBy', 'mutedBy', 'createdAt', 'updatedAt']);
-
-      allow update: if isSignedIn() &&
-        isValidId(conversationId) &&
-        isValidConversation(incoming()) &&
-        request.auth.uid in existing().participantIds &&
-        incoming().participantIds == existing().participantIds &&
-        incoming().createdAt == existing().createdAt && (
-          (incoming().lastSenderId == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['lastCiphertext', 'lastIv', 'lastSenderId', 'lastSenderName', 'lastMessageAt', 'unreadCountMap', 'typingMap', 'readAtMap', 'updatedAt'])) ||
-          (incoming().diff(existing()).affectedKeys().hasOnly(['readAtMap', 'typingMap', 'unreadCountMap', 'pinnedBy', 'archivedBy', 'mutedBy', 'updatedAt']))
-        );
-
-      allow delete: if isSignedIn() &&
-        isValidId(conversationId) &&
-        request.auth.uid in existing().participantIds;
-
-      match /messages/{messageId} {
-        allow get: if isSignedIn() &&
-          isValidId(conversationId) &&
-          isValidId(messageId) &&
-          request.auth.uid in existing().participantIds;
-
-        allow list: if isSignedIn() &&
-          request.auth.uid in existing().participantIds;
-
-        allow create: if isSignedIn() &&
-          isValidId(conversationId) &&
-          isValidId(messageId) &&
-          isValidMessage(incoming()) &&
-          incoming().conversationId == conversationId &&
-          incoming().senderId == request.auth.uid &&
-          request.auth.uid in incoming().participantIds &&
-          incoming().recipientId in incoming().participantIds &&
-          incoming().keys().hasAll(['conversationId', 'participantIds', 'senderId', 'recipientId', 'ciphertext', 'iv', 'senderPublicKey', 'recipientPublicKey', 'createdAt']) &&
-          incoming().keys().hasOnly(['conversationId', 'participantIds', 'senderId', 'recipientId', 'ciphertext', 'iv', 'senderPublicKey', 'recipientPublicKey', 'replyToId', 'replyToSenderId', 'reactions', 'createdAt']) &&
-          exists(/databases/$(database)/documents/conversations/$(conversationId)) &&
-          request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds;
-
-        allow update: if isSignedIn() &&
-          isValidId(conversationId) &&
-          isValidId(messageId) &&
-          request.auth.uid in existing().participantIds &&
-          isValidMessage(incoming()) &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['reactions']);
-
-        allow delete: if isSignedIn() &&
-          isValidId(conversationId) &&
-          isValidId(messageId) &&
-          existing().senderId == request.auth.uid;
-      }
     }
   }
 }

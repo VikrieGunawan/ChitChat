@@ -22,7 +22,6 @@ import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
@@ -68,7 +67,6 @@ fun AdminPanelScreen(
   isOwner: Boolean,
   adminsState: UiState<List<AdminMember>>,
   usersState: UiState<List<UserPrivate>>,
-  totalConversations: Int,
   appConfig: AppConfig?,
   isBusy: Boolean,
   onBack: () -> Unit,
@@ -159,9 +157,9 @@ fun AdminPanelScreen(
             modifier = Modifier.weight(1f),
           )
           StatCard(
-            icon = Icons.Rounded.Forum,
-            label = stringResource(R.string.admin_stats_chats),
-            value = totalConversations.toString(),
+            icon = Icons.Rounded.Block,
+            label = stringResource(R.string.admin_suspended_badge),
+            value = allUsers.count { it.suspended }.toString(),
             modifier = Modifier.weight(1f),
           )
           StatCard(

@@ -1,5 +1,6 @@
 package com.example.ui
 
+import android.net.Uri
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
@@ -13,30 +14,39 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Call
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
-import androidx.compose.material.icons.outlined.PeopleOutline
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.AddComment
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.ChatBubble
-import androidx.compose.material.icons.rounded.People
+import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -53,6 +63,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.Lifecycle
@@ -63,21 +74,25 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
 import com.example.R
 import com.example.auth.signOut
+import com.example.bridge.BridgeClient
+import com.example.bridge.BridgeConnectionState
 import com.example.crypto.E2eeCryptoManager
 import com.example.data.ChatPreferences
 import com.example.data.ChitChatRepository
-import com.example.data.UiState
 import com.example.data.UserPreferences
 import com.example.ui.screens.AdminPanelScreen
 import com.example.ui.screens.AuthScreen
+import com.example.ui.screens.CallsScreen
 import com.example.ui.screens.ChatsScreen
 import com.example.ui.screens.ConversationScreen
-import com.example.ui.screens.PeopleScreen
+import com.example.ui.screens.LinkedDeviceScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.UpdatesScreen
 import com.example.ui.theme.ChitChatTheme
@@ -87,7 +102,8 @@ import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
 
 private const val ROUTE_HOME = "home"
-private const val ROUTE_CONVERSATION = "conversation/{conversationId}/{peerUid}"
+private const val ROUTE_CONVERSATION = "conversation/{chatJid}"
+private const val ROUTE_LINKED_DEVICE = "linked_device"
 private const val ROUTE_ADMIN = "admin"
 
 private enum class HomeTab(
@@ -98,7 +114,7 @@ private enum class HomeTab(
 ) {
   CHATS(R.string.nav_chats, Icons.Rounded.ChatBubble, Icons.Outlined.ChatBubbleOutline, "nav_tab_chats"),
   UPDATES(R.string.nav_updates, Icons.Rounded.AutoAwesome, Icons.Outlined.AutoAwesome, "nav_tab_updates"),
-  PEOPLE(R.string.nav_contacts, Icons.Rounded.People, Icons.Outlined.PeopleOutline, "nav_tab_people"),
+  CALLS(R.string.nav_calls, Icons.Rounded.Call, Icons.Outlined.Call, "nav_tab_calls"),
   SETTINGS(R.string.nav_settings, Icons.Rounded.Settings, Icons.Outlined.Settings, "nav_tab_settings"),
 }
 
@@ -171,29 +187,33 @@ private fun AuthenticatedApp(
         val db = FirebaseFirestore.getInstance(app.getString(R.string.firestore_database_id))
         val crypto = E2eeCryptoManager(app)
         val repository = ChitChatRepository(db, crypto)
-        ChatViewModel(repository, preferences, app.applicationContext, currentUserId)
+        ChatViewModel(repository, BridgeClient(), preferences, app.applicationContext, currentUserId)
       }
     },
   )
 
   val chatPreferences by vm.chatPreferences.collectAsStateWithLifecycle()
+  val bridgeConfig by vm.bridgeConfig.collectAsStateWithLifecycle()
+  val bridgeStatus by vm.bridgeStatus.collectAsStateWithLifecycle()
   val ownDirectory by vm.ownDirectory.collectAsStateWithLifecycle()
   val ownPrivate by vm.ownPrivate.collectAsStateWithLifecycle()
   val appConfig by vm.appConfig.collectAsStateWithLifecycle()
-  val conversationsState by vm.conversationsState.collectAsStateWithLifecycle()
-  val filteredConversationsState by vm.filteredConversationsState.collectAsStateWithLifecycle()
+  val allChats by vm.waChats.collectAsStateWithLifecycle()
+  val filteredChats by vm.filteredChats.collectAsStateWithLifecycle()
+  val chatsLoaded by vm.chatsLoaded.collectAsStateWithLifecycle()
   val chatFilter by vm.chatFilter.collectAsStateWithLifecycle()
   val chatSearchQuery by vm.chatSearchQuery.collectAsStateWithLifecycle()
-  val activeConversationItem by vm.activeConversationItem.collectAsStateWithLifecycle()
-  val directoryState by vm.directoryState.collectAsStateWithLifecycle()
-  val filteredPeers by vm.filteredPeers.collectAsStateWithLifecycle()
-  val messagesState by vm.messagesState.collectAsStateWithLifecycle()
-  val searchQuery by vm.searchQuery.collectAsStateWithLifecycle()
+  val activeChat by vm.activeChat.collectAsStateWithLifecycle()
+  val activeMessages by vm.activeMessages.collectAsStateWithLifecycle()
+  val messagesLoading by vm.messagesLoading.collectAsStateWithLifecycle()
+  val waStatuses by vm.waStatuses.collectAsStateWithLifecycle()
+  val waChannels by vm.waChannels.collectAsStateWithLifecycle()
+  val filteredCalls by vm.filteredCalls.collectAsStateWithLifecycle()
+  val callFilter by vm.callFilter.collectAsStateWithLifecycle()
   val isOwner by vm.isOwner.collectAsStateWithLifecycle()
   val isAdmin by vm.isAdmin.collectAsStateWithLifecycle()
   val adminsState by vm.adminsState.collectAsStateWithLifecycle()
   val adminUsersState by vm.adminUsersState.collectAsStateWithLifecycle()
-  val adminTotalConversations by vm.adminTotalConversations.collectAsStateWithLifecycle()
   val isBusy by vm.isBusy.collectAsStateWithLifecycle()
   val actionError by vm.actionError.collectAsStateWithLifecycle()
   val actionNotice by vm.actionNotice.collectAsStateWithLifecycle()
@@ -201,7 +221,48 @@ private fun AuthenticatedApp(
   val snackbarHostState = remember { SnackbarHostState() }
   val navController = rememberNavController()
   var activeTab by remember { mutableStateOf(HomeTab.CHATS) }
-  val allConversationsCount = (conversationsState as? UiState.Success)?.data?.size ?: 0
+  var showNewChatDialog by remember { mutableStateOf(false) }
+
+  if (showNewChatDialog) {
+    var phoneInput by remember { mutableStateOf("") }
+    AlertDialog(
+      onDismissRequest = { showNewChatDialog = false },
+      title = { Text(stringResource(R.string.action_new_chat)) },
+      text = {
+        OutlinedTextField(
+          value = phoneInput,
+          onValueChange = { phoneInput = it },
+          label = { Text(stringResource(R.string.bridge_phone_label)) },
+          placeholder = { Text("6281234567890") },
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+          singleLine = true,
+          shape = RoundedCornerShape(16.dp),
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("new_chat_phone_input"),
+        )
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            showNewChatDialog = false
+            vm.startChatWithPhone(phoneInput) { jid ->
+              navController.navigate("conversation/${Uri.encode(jid)}")
+            }
+          },
+          enabled = phoneInput.count { it.isDigit() } >= 7,
+          modifier = Modifier.testTag("start_new_chat_button"),
+        ) {
+          Text(stringResource(R.string.action_new_chat))
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showNewChatDialog = false }) {
+          Text(stringResource(R.string.action_cancel))
+        }
+      },
+    )
+  }
 
   DisposableEffect(lifecycleOwner, vm) {
     val observer = LifecycleEventObserver { _, event ->
@@ -219,8 +280,8 @@ private fun AuthenticatedApp(
 
   LaunchedEffect(pendingConversationTarget) {
     val target = pendingConversationTarget ?: return@LaunchedEffect
-    vm.selectConversation(target.first)
-    navController.navigate("conversation/${target.first}/${target.second}") {
+    vm.selectChat(target.first)
+    navController.navigate("conversation/${Uri.encode(target.first)}") {
       launchSingleTop = true
     }
     onPendingTargetConsumed()
@@ -258,33 +319,62 @@ private fun AuthenticatedApp(
           contentWindowInsets = WindowInsets(0, 0, 0, 0),
           topBar = {
             TopAppBar(
-              colors = TopAppBarDefaults.topAppBarColors(
-                containerColor = MaterialTheme.colorScheme.background,
-              ),
+              colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
               title = {
                 Text(
                   text = when (activeTab) {
                     HomeTab.CHATS -> stringResource(R.string.app_name)
                     HomeTab.UPDATES -> stringResource(R.string.nav_updates)
-                    HomeTab.PEOPLE -> stringResource(R.string.nav_contacts)
+                    HomeTab.CALLS -> stringResource(R.string.nav_calls)
                     HomeTab.SETTINGS -> stringResource(R.string.settings_title)
                   },
                   style = MaterialTheme.typography.headlineSmall,
                 )
+              },
+              actions = {
+                if (activeTab != HomeTab.SETTINGS) {
+                  IconButton(
+                    onClick = vm::syncAllNow,
+                    modifier = Modifier.testTag("top_sync_button"),
+                  ) {
+                    Icon(Icons.Rounded.Sync, contentDescription = stringResource(R.string.action_sync_now))
+                  }
+                  IconButton(
+                    onClick = { navController.navigate(ROUTE_LINKED_DEVICE) },
+                    modifier = Modifier.testTag("top_linked_device_button"),
+                  ) {
+                    Icon(
+                      imageVector = Icons.Rounded.Devices,
+                      contentDescription = stringResource(R.string.linked_device_title),
+                      tint = if (bridgeStatus.state == BridgeConnectionState.CONNECTED) {
+                        MaterialTheme.colorScheme.primary
+                      } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                      },
+                    )
+                  }
+                }
               },
             )
           },
           floatingActionButton = {
             if (activeTab == HomeTab.CHATS) {
               FloatingActionButton(
-                onClick = { activeTab = HomeTab.PEOPLE },
+                onClick = {
+                  if (bridgeStatus.state == BridgeConnectionState.CONNECTED) showNewChatDialog = true
+                  else navController.navigate(ROUTE_LINKED_DEVICE)
+                },
                 shape = RoundedCornerShape(20.dp),
                 containerColor = MaterialTheme.colorScheme.primaryContainer,
                 contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
                 modifier = Modifier.testTag("new_chat_fab"),
               ) {
                 Icon(
-                  imageVector = Icons.Rounded.AddComment,
+                  imageVector = if (bridgeStatus.state == BridgeConnectionState.CONNECTED) {
+                    Icons.Rounded.AddComment
+                  } else {
+                    Icons.Rounded.Devices
+                  },
                   contentDescription = stringResource(R.string.action_new_chat),
                 )
               }
@@ -348,55 +438,58 @@ private fun AuthenticatedApp(
             ) { tab ->
               when (tab) {
                 HomeTab.CHATS -> ChatsScreen(
-                  conversationsState = filteredConversationsState,
-                  allConversationsCount = allConversationsCount,
+                  chats = filteredChats,
+                  allChatsCount = allChats.size,
+                  chatsLoaded = chatsLoaded,
+                  bridgeState = bridgeStatus.state,
                   appConfig = appConfig,
                   isSuspended = ownDirectory?.suspended == true,
-                  currentUserId = currentUserId,
                   chatFilter = chatFilter,
                   searchQuery = chatSearchQuery,
                   onSearchQueryChange = vm::setChatSearchQuery,
                   onFilterChange = vm::setChatFilter,
-                  onOpenConversation = { item ->
-                    val peerUid = item.peer?.uid
-                      ?: item.conversation.participantIds.firstOrNull { it != currentUserId }
-                      ?: return@ChatsScreen
-                    vm.selectConversation(item.conversation.id)
-                    navController.navigate("conversation/${item.conversation.id}/$peerUid")
+                  onOpenChat = { chat ->
+                    vm.selectChat(chat.jid)
+                    navController.navigate("conversation/${Uri.encode(chat.jid)}")
                   },
+                  onOpenLinkedDevice = { navController.navigate(ROUTE_LINKED_DEVICE) },
                   onToggleFlag = vm::toggleConversationFlag,
-                  onMarkRead = vm::markConversationRead,
+                  onMarkRead = vm::markChatRead,
                 )
                 HomeTab.UPDATES -> UpdatesScreen(
-                  ownDirectory = ownDirectory,
-                  directoryState = directoryState,
-                  currentUserId = currentUserId,
-                  onPublishStory = vm::publishStory,
-                  onClearStory = vm::clearStory,
-                  onMessagePeer = { peer ->
-                    vm.startConversationWith(peer) { convId ->
-                      navController.navigate("conversation/$convId/${peer.uid}")
-                    }
+                  statuses = waStatuses,
+                  channels = waChannels,
+                  ownDisplayName = bridgeStatus.user?.name ?: ownDirectory?.displayName.orEmpty(),
+                  bridgeState = bridgeStatus.state,
+                  onPostStatus = vm::postWhatsAppStatus,
+                  onReplyToStatus = { status ->
+                    vm.selectChat(status.senderJid)
+                    navController.navigate("conversation/${Uri.encode(status.senderJid)}")
                   },
+                  onToggleFollowChannel = vm::toggleChannelFollow,
+                  onOpenLinkedDevice = { navController.navigate(ROUTE_LINKED_DEVICE) },
                 )
-                HomeTab.PEOPLE -> PeopleScreen(
-                  peersState = filteredPeers,
-                  searchQuery = searchQuery,
-                  onSearchQueryChange = vm::setSearchQuery,
-                  onUserClick = { peer ->
-                    vm.startConversationWith(peer) { convId ->
-                      navController.navigate("conversation/$convId/${peer.uid}")
-                    }
+                HomeTab.CALLS -> CallsScreen(
+                  calls = filteredCalls,
+                  callFilter = callFilter,
+                  bridgeState = bridgeStatus.state,
+                  onFilterChange = vm::setCallFilter,
+                  onOpenChat = { call ->
+                    vm.selectChat(call.jid)
+                    navController.navigate("conversation/${Uri.encode(call.jid)}")
                   },
+                  onOpenLinkedDevice = { navController.navigate(ROUTE_LINKED_DEVICE) },
                 )
                 HomeTab.SETTINGS -> SettingsScreen(
                   directory = ownDirectory,
                   privateProfile = ownPrivate,
                   keyFingerprint = vm.localKeyFingerprint,
+                  bridgeStatus = bridgeStatus,
                   preferences = chatPreferences,
                   isOwner = isOwner,
                   isAdmin = isAdmin,
                   isBusy = isBusy,
+                  onOpenLinkedDevice = { navController.navigate(ROUTE_LINKED_DEVICE) },
                   onSaveProfile = vm::saveProfile,
                   onDynamicColorChange = vm::setDynamicColor,
                   onThemeModeChange = vm::setThemeMode,
@@ -428,62 +521,66 @@ private fun AuthenticatedApp(
       }
     }
 
-    composable(ROUTE_CONVERSATION) { backStackEntry ->
-      val conversationId = backStackEntry.arguments?.getString("conversationId").orEmpty()
-      val peerUid = backStackEntry.arguments?.getString("peerUid").orEmpty()
-      val peer = (directoryState as? UiState.Success)?.data?.firstOrNull { it.uid == peerUid }
-      val savedDraft by remember(conversationId) { vm.draftFor(conversationId) }
+    composable(
+      route = ROUTE_CONVERSATION,
+      arguments = listOf(navArgument("chatJid") { type = NavType.StringType }),
+    ) { backStackEntry ->
+      val chatJid = Uri.decode(backStackEntry.arguments?.getString("chatJid").orEmpty())
+      val savedDraft by remember(chatJid) { vm.draftFor(chatJid) }
         .collectAsStateWithLifecycle(initialValue = "")
 
-      LaunchedEffect(conversationId) {
-        if (conversationId.isNotBlank()) {
-          vm.selectConversation(conversationId)
-        }
+      LaunchedEffect(chatJid) {
+        if (chatJid.isNotBlank()) vm.selectChat(chatJid)
       }
 
       ConversationScreen(
-        conversationId = conversationId,
-        peer = peer,
-        conversationItem = activeConversationItem,
-        currentUserId = currentUserId,
-        messagesState = messagesState,
+        chatJid = chatJid,
+        chat = activeChat,
+        myLinkedId = bridgeStatus.user?.id ?: "me",
+        messages = activeMessages,
+        isLoading = messagesLoading,
+        isConnected = bridgeStatus.state == BridgeConnectionState.CONNECTED,
         preferences = chatPreferences,
         initialDraft = savedDraft,
         onDraftChanged = { text ->
-          if (conversationId.isNotBlank()) {
-            vm.saveDraft(conversationId, text)
-            vm.onComposerTyping(conversationId, text.isNotBlank())
+          if (chatJid.isNotBlank()) {
+            vm.saveDraft(chatJid, text)
+            vm.onComposerTyping(chatJid, text.isNotBlank())
           }
         },
         onBack = {
-          vm.selectConversation(null)
+          vm.selectChat(null)
           navController.popBackStack()
         },
         onSendMessage = { text, replyTo ->
-          if (peer != null && conversationId.isNotBlank()) {
-            vm.sendMessage(conversationId, peer, text, replyTo)
-          }
+          if (chatJid.isNotBlank()) vm.sendMessage(chatJid, text, replyTo)
         },
         onDeleteMessage = { messageId ->
-          if (conversationId.isNotBlank()) {
-            vm.deleteMessage(conversationId, messageId)
-          }
+          if (chatJid.isNotBlank()) vm.deleteMessage(chatJid, messageId)
         },
         onReact = { message, emoji ->
-          if (conversationId.isNotBlank()) {
-            vm.toggleReaction(conversationId, message, emoji)
-          }
+          if (chatJid.isNotBlank()) vm.toggleReaction(chatJid, message, emoji)
         },
         onToggleStar = { messageId ->
-          if (conversationId.isNotBlank()) {
-            vm.toggleStarredMessage(conversationId, messageId)
-          }
+          if (chatJid.isNotBlank()) vm.toggleStarredMessage(chatJid, messageId)
         },
         onToggleFlag = { flag, enabled ->
-          if (conversationId.isNotBlank()) {
-            vm.toggleConversationFlag(conversationId, flag, enabled)
-          }
+          if (chatJid.isNotBlank()) vm.toggleConversationFlag(chatJid, flag, enabled)
         },
+      )
+    }
+
+    composable(ROUTE_LINKED_DEVICE) {
+      LinkedDeviceScreen(
+        bridgeConfig = bridgeConfig,
+        bridgeStatus = bridgeStatus,
+        isBusy = isBusy,
+        onBack = { navController.popBackStack() },
+        onSaveBridgeConfig = { url, token -> vm.saveBridgeConfig(url, token) },
+        onStartQrPairing = vm::startQrPairing,
+        onRequestPairingCode = vm::requestPairingCode,
+        onSyncNow = vm::syncAllNow,
+        onUnlink = vm::unlinkWhatsAppDevice,
       )
     }
 
@@ -494,7 +591,6 @@ private fun AuthenticatedApp(
           isOwner = isOwner,
           adminsState = adminsState,
           usersState = adminUsersState,
-          totalConversations = adminTotalConversations,
           appConfig = appConfig,
           isBusy = isBusy,
           onBack = { navController.popBackStack() },
@@ -504,9 +600,7 @@ private fun AuthenticatedApp(
           onRemoveAdmin = vm::removeAdmin,
         )
       } else {
-        LaunchedEffect(Unit) {
-          navController.popBackStack()
-        }
+        LaunchedEffect(Unit) { navController.popBackStack() }
       }
     }
   }

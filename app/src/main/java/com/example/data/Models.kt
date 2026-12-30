@@ -54,75 +54,12 @@ data class AdminMember(
 
 @Keep
 @IgnoreExtraProperties
-data class Conversation(
-  @DocumentId val id: String = "",
-  val participantIds: List<String> = emptyList(),
-  val lastCiphertext: String = "",
-  val lastIv: String = "",
-  val lastSenderId: String = "",
-  val lastSenderName: String = "",
-  val readAtMap: Map<String, Timestamp> = emptyMap(),
-  val typingMap: Map<String, Timestamp> = emptyMap(),
-  val unreadCountMap: Map<String, Long> = emptyMap(),
-  val pinnedBy: List<String> = emptyList(),
-  val archivedBy: List<String> = emptyList(),
-  val mutedBy: List<String> = emptyList(),
-  @ServerTimestamp val lastMessageAt: Timestamp? = null,
-  @ServerTimestamp val createdAt: Timestamp? = null,
-  @ServerTimestamp val updatedAt: Timestamp? = null,
-)
-
-@Keep
-@IgnoreExtraProperties
-data class EncryptedMessage(
-  @DocumentId val id: String = "",
-  val conversationId: String = "",
-  val participantIds: List<String> = emptyList(),
-  val senderId: String = "",
-  val recipientId: String = "",
-  val ciphertext: String = "",
-  val iv: String = "",
-  val senderPublicKey: String = "",
-  val recipientPublicKey: String = "",
-  val replyToId: String? = null,
-  val replyToSenderId: String? = null,
-  val reactions: Map<String, String> = emptyMap(),
-  @ServerTimestamp val createdAt: Timestamp? = null,
-)
-
-@Keep
-@IgnoreExtraProperties
 data class AppConfig(
   @DocumentId val id: String = "",
   val announcement: String = "",
   val maintenanceMode: Boolean = false,
   val updatedBy: String = "",
   @ServerTimestamp val updatedAt: Timestamp? = null,
-)
-
-data class DecryptedMessage(
-  val id: String,
-  val senderId: String,
-  val recipientId: String,
-  val text: String,
-  val createdAt: Timestamp?,
-  val replyToId: String? = null,
-  val replyToSenderId: String? = null,
-  val reactions: Map<String, String> = emptyMap(),
-  val decryptionFailed: Boolean = false,
-)
-
-data class ConversationListItem(
-  val conversation: Conversation,
-  val peer: UserDirectory?,
-  val previewText: String,
-  val previewEncryptedFallback: Boolean,
-  val unreadCount: Int = 0,
-  val pinned: Boolean = false,
-  val archived: Boolean = false,
-  val muted: Boolean = false,
-  val lastMessageReadByPeer: Boolean = false,
-  val peerTyping: Boolean = false,
 )
 
 data class ChatPreferences(
@@ -148,10 +85,15 @@ enum class ChatFilter {
   ARCHIVED,
 }
 
-enum class ConversationFlag(val fieldName: String) {
-  PINNED("pinnedBy"),
-  ARCHIVED("archivedBy"),
-  MUTED("mutedBy"),
+enum class CallFilter {
+  ALL,
+  MISSED,
+}
+
+enum class ConversationFlag {
+  PINNED,
+  ARCHIVED,
+  MUTED,
 }
 
 sealed interface UiState<out T> {

@@ -249,3 +249,22 @@ fun formatMessageTime(timestamp: Timestamp?): String {
   if (timestamp == null) return ""
   return SimpleDateFormat("HH:mm", Locale.getDefault()).format(timestamp.toDate())
 }
+
+fun formatMillisRelativeTime(millis: Long): String {
+  if (millis <= 0L) return ""
+  val date = java.util.Date(millis)
+  val now = Calendar.getInstance()
+  val target = Calendar.getInstance().apply { time = date }
+  return if (now.get(Calendar.YEAR) == target.get(Calendar.YEAR) &&
+    now.get(Calendar.DAY_OF_YEAR) == target.get(Calendar.DAY_OF_YEAR)
+  ) {
+    SimpleDateFormat("HH:mm", Locale.getDefault()).format(date)
+  } else {
+    SimpleDateFormat("MMM d", Locale.getDefault()).format(date)
+  }
+}
+
+fun formatMillisMessageTime(millis: Long): String {
+  if (millis <= 0L) return ""
+  return SimpleDateFormat("HH:mm", Locale.getDefault()).format(java.util.Date(millis))
+}
