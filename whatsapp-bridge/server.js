@@ -9,8 +9,10 @@ import pino from "pino";
 import QRCode from "qrcode";
 import { WebSocketServer } from "ws";
 import makeWASocket, {
+  Browsers,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   useMultiFileAuthState,
 } from "@whiskeysockets/baileys";
 
@@ -38,6 +40,7 @@ let lastError = "";
 let connectedUser = null;
 let reconnectTimer = null;
 let startingSocket = false;
+let socketReadyWaiters = [];
 
 const store = {
   chats: new Map(),
@@ -356,15 +359,83 @@ function recordMessage(msg) {
   return normalized;
 }
 
-async function startSocket() {
+function resolveSocketReadyWaiters(err = null) {
+  const waiters = socketReadyWaiters.splice(0, socketReadyWaiters.length);
+  for (const w of waiters) {
+    if (err) w.reject(err);
+    else w.resolve();
+  }
+}
+
+function waitForSocketReady(timeoutMs = 15000) {
+  if (qrRaw || connectionState === "qr" || connectionState === "pairing_code") {
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      socketReadyWaiters = socketReadyWaiters.filter((w) => w !== entry);
+      reject(new Error("Timed out waiting for WhatsApp handshake."));
+    }, timeoutMs);
+    const entry = {
+      resolve: () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      reject: (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    };
+    socketReadyWaiters.push(entry);
+  });
+}
+
+async function resolveWaVersion() {
+  try {
+    if (typeof fetchLatestWaWebVersion === "function") {
+      const live = await fetchLatestWaWebVersion({});
+      if (Array.isArray(live?.version) && live.version.length === 3) {
+        return { version: live.version, source: "wa-web" };
+      }
+    }
+  } catch (err) {
+    console.warn("fetchLatestWaWebVersion failed, falling back:", err?.message || err);
+  }
+  const fallback = await fetchLatestBaileysVersion();
+  return { version: fallback.version, source: "baileys" };
+}
+
+function closeCurrentSocket() {
+  if (!sock) return;
+  try {
+    sock.ev.removeAllListeners();
+    sock.end(new Error("Socket reset"));
+  } catch {
+  }
+  sock = null;
+}
+
+async function startSocket({ resetAuth = false } = {}) {
   if (startingSocket) return;
   startingSocket = true;
   clearTimeout(reconnectTimer);
 
   try {
+    closeCurrentSocket();
+    if (resetAuth) {
+      qrRaw = "";
+      qrDataUrl = "";
+      pairingCode = "";
+      connectedUser = null;
+      try {
+        fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+      } catch {
+      }
+    }
     fs.mkdirSync(AUTH_DIR, { recursive: true });
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-    const { version } = await fetchLatestBaileysVersion();
+    const { version, source } = await resolveWaVersion();
+    console.log(`Starting WhatsApp socket with WA v${version.join(".")} (${source})`);
 
     connectionState = "connecting";
     lastError = "";
@@ -377,7 +448,7 @@ async function startSocket() {
       printQRInTerminal: false,
       markOnlineOnConnect: false,
       syncFullHistory: false,
-      browser: ["ChitChat", "Android", "1.0.0"],
+      browser: Browsers.ubuntu("Chrome"),
     });
 
     sock.ev.on("creds.update", saveCreds);
@@ -391,7 +462,10 @@ async function startSocket() {
         } catch {
           qrDataUrl = "";
         }
-        connectionState = "qr";
+        if (connectionState !== "pairing_code") {
+          connectionState = "qr";
+        }
+        resolveSocketReadyWaiters();
         broadcast("status", serverStatusPayload());
       }
 
@@ -407,12 +481,16 @@ async function startSocket() {
           name: sock.user?.name || "WhatsApp User",
           phone: rawId.split(":")[0].split("@")[0],
         };
+        console.log(`WhatsApp connected as ${connectedUser.phone}`);
+        resolveSocketReadyWaiters();
         broadcast("status", serverStatusPayload());
       }
 
       if (connection === "close") {
         const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const message = lastDisconnect?.error?.message || "Connection closed.";
         const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+        console.warn(`WhatsApp connection closed (code=${statusCode || "unknown"}): ${message}`);
         connectionState = "disconnected";
         connectedUser = null;
         if (!shouldReconnect) {
@@ -420,15 +498,21 @@ async function startSocket() {
           qrDataUrl = "";
           pairingCode = "";
           lastError = "Logged out from WhatsApp.";
+          resolveSocketReadyWaiters(new Error(lastError));
           try {
             fs.rmSync(AUTH_DIR, { recursive: true, force: true });
           } catch {
           }
         } else {
-          lastError = lastDisconnect?.error?.message || "Connection closed. Reconnecting...";
+          const isRestart = statusCode === DisconnectReason.restartRequired;
+          lastError = isRestart ? "Restarting session..." : `${message} Reconnecting...`;
+          const delayMs = isRestart ? 500 : 3500;
+          if (!isRestart) {
+            resolveSocketReadyWaiters(new Error(message));
+          }
           reconnectTimer = setTimeout(() => {
             startSocket();
-          }, 3500);
+          }, delayMs);
         }
         broadcast("status", serverStatusPayload());
       }
@@ -602,6 +686,8 @@ async function startSocket() {
   } catch (err) {
     connectionState = "disconnected";
     lastError = err?.message || "Failed to initialize WhatsApp socket.";
+    console.error("Failed to initialize WhatsApp socket:", lastError);
+    resolveSocketReadyWaiters(err);
     broadcast("status", serverStatusPayload());
   } finally {
     startingSocket = false;
@@ -621,27 +707,40 @@ app.post("/api/pair/qr", requireAuth, async (_req, res) => {
   if (sock && connectionState === "connected") {
     return res.json(serverStatusPayload());
   }
-  await startSocket();
+  await startSocket({ resetAuth: true });
+  try {
+    await waitForSocketReady(12000);
+  } catch {
+  }
   res.json(serverStatusPayload());
 });
 
 app.post("/api/pair/code", requireAuth, async (req, res) => {
   const digits = String(req.body?.phoneNumber || "").replace(/[^\d]/g, "");
+  if (digits.startsWith("0")) {
+    return res.status(400).json({ error: "Include country code without leading 0 (example: 6281234567890)." });
+  }
   if (digits.length < 8 || digits.length > 15) {
     return res.status(400).json({ error: "Provide a valid phone number with country code." });
   }
+  if (sock && connectionState === "connected") {
+    return res.json(serverStatusPayload());
+  }
   try {
-    if (!sock || connectionState === "disconnected") {
-      await startSocket();
-      await new Promise((r) => setTimeout(r, 1500));
-    }
+    await startSocket({ resetAuth: true });
+    await waitForSocketReady(15000);
     if (!sock) return res.status(503).json({ error: "Socket unavailable." });
+    if (sock.authState?.creds?.registered) {
+      return res.json(serverStatusPayload());
+    }
     const code = await sock.requestPairingCode(digits);
     pairingCode = code;
     connectionState = "pairing_code";
+    console.log(`Pairing code generated for ${digits}`);
     broadcast("status", serverStatusPayload());
     res.json(serverStatusPayload());
   } catch (err) {
+    console.error("Failed to request pairing code:", err?.message || err);
     res.status(500).json({ error: err?.message || "Failed to request pairing code." });
   }
 });
