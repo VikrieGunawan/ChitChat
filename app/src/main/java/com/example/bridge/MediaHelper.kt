@@ -72,10 +72,12 @@ class VoiceNoteRecorder(private val context: Context) {
 
   fun start(): Boolean {
     stopAndDiscard()
-    return tryStart(useOpus = true) || tryStart(useOpus = false)
+    return tryStart(useOpus = true, sampleRate = 16_000, bitRate = 24_000) ||
+      tryStart(useOpus = true, sampleRate = 48_000, bitRate = 32_000) ||
+      tryStart(useOpus = false, sampleRate = 16_000, bitRate = 48_000)
   }
 
-  private fun tryStart(useOpus: Boolean): Boolean {
+  private fun tryStart(useOpus: Boolean, sampleRate: Int, bitRate: Int): Boolean {
     val ext = if (useOpus) "ogg" else "m4a"
     val mime = if (useOpus) "audio/ogg; codecs=opus" else "audio/mp4"
     val file = File(context.cacheDir, "vn_${System.currentTimeMillis()}.$ext")
@@ -87,16 +89,17 @@ class VoiceNoteRecorder(private val context: Context) {
         MediaRecorder()
       }
       instance.setAudioSource(MediaRecorder.AudioSource.MIC)
+      instance.setAudioChannels(1)
       if (useOpus) {
         instance.setOutputFormat(MediaRecorder.OutputFormat.OGG)
         instance.setAudioEncoder(MediaRecorder.AudioEncoder.OPUS)
-        instance.setAudioEncodingBitRate(32_000)
-        instance.setAudioSamplingRate(48_000)
+        instance.setAudioEncodingBitRate(bitRate)
+        instance.setAudioSamplingRate(sampleRate)
       } else {
         instance.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
         instance.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-        instance.setAudioEncodingBitRate(64_000)
-        instance.setAudioSamplingRate(24_000)
+        instance.setAudioEncodingBitRate(bitRate)
+        instance.setAudioSamplingRate(sampleRate)
       }
       instance.setOutputFile(file.absolutePath)
       instance.prepare()

@@ -76,6 +76,7 @@ data class ChatPreferences(
   val showNotificationPreview: Boolean = true,
   val vibrateOnMessage: Boolean = true,
   val starredMessageIds: Set<String> = emptySet(),
+  val viewedStatusIds: Set<String> = emptySet(),
 )
 
 enum class ChatFilter {

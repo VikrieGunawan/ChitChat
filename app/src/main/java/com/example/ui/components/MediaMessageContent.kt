@@ -24,11 +24,13 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.StickyNote2
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -125,15 +127,42 @@ fun WaMediaContent(
 
   when (message.mediaType) {
     "sticker" -> {
-      if (!fullMediaUrl.isNullOrBlank()) {
+      var loadFailed by remember(fullMediaUrl) { mutableStateOf(false) }
+      if (!fullMediaUrl.isNullOrBlank() && !loadFailed) {
         AsyncImage(
           model = fullMediaUrl,
           contentDescription = "Sticker",
           contentScale = ContentScale.Fit,
+          onError = { loadFailed = true },
           modifier = Modifier
             .size(164.dp)
             .clickable { openImageViewer = true },
         )
+      } else {
+        Surface(
+          shape = RoundedCornerShape(16.dp),
+          color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f),
+          modifier = Modifier.size(120.dp),
+        ) {
+          Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+            modifier = Modifier.padding(12.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.StickyNote2,
+              contentDescription = "Sticker unavailable",
+              tint = MaterialTheme.colorScheme.onSurfaceVariant,
+              modifier = Modifier.size(30.dp),
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+              text = "Sticker",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
       }
     }
     "image" -> {
@@ -201,6 +230,7 @@ fun WaMediaContent(
             shape = CircleShape,
             color = textColor.copy(alpha = 0.2f),
             modifier = Modifier
+              .minimumInteractiveComponentSize()
               .size(40.dp)
               .clip(CircleShape)
               .clickable(enabled = !fullMediaUrl.isNullOrBlank()) {

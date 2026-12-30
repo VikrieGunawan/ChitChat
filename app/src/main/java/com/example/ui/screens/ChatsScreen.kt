@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.Done
 import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.MarkChatRead
@@ -63,14 +64,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
 import com.example.bridge.BridgeConnectionState
 import com.example.bridge.WaChat
+import com.example.bridge.WaStatusGroup
 import com.example.data.AppConfig
 import com.example.data.ChatFilter
 import com.example.data.ConversationFlag
 import com.example.ui.components.AppBannerCard
 import com.example.ui.components.EmptyStateView
 import com.example.ui.components.ExpressiveLoadingBox
+import com.example.ui.components.StatusRingAvatar
 import com.example.ui.components.UserAvatar
 import com.example.ui.components.formatMillisRelativeTime
 
@@ -90,6 +95,9 @@ fun ChatsScreen(
   onOpenLinkedDevice: () -> Unit,
   onToggleFlag: (String, ConversationFlag, Boolean) -> Unit,
   onMarkRead: (String) -> Unit,
+  activeStatusByJid: Map<String, WaStatusGroup> = emptyMap(),
+  viewedStatusIds: Set<String> = emptySet(),
+  onOpenStatus: (String) -> Unit = {},
   resolveMediaUrl: (String?) -> String? = { it },
   modifier: Modifier = Modifier,
 ) {
@@ -315,9 +323,14 @@ fun ChatsScreen(
           verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
           items(items = chats, key = { it.jid }) { chat ->
+            val statusGroup = if (chat.isGroup) null else activeStatusByJid[chat.jid]
+            val viewedCount = statusGroup?.items?.count { it.id in viewedStatusIds } ?: 0
             WaChatRow(
               chat = chat,
               avatarUrl = resolveMediaUrl(chat.avatarUrl),
+              statusTotal = statusGroup?.items?.size ?: 0,
+              statusViewed = viewedCount,
+              onAvatarClick = if (statusGroup != null) ({ onOpenStatus(statusGroup.senderJid) }) else null,
               onClick = { onOpenChat(chat) },
               onLongClick = { actionTarget = chat },
               modifier = Modifier.animateItem(),
@@ -334,6 +347,9 @@ fun ChatsScreen(
 private fun WaChatRow(
   chat: WaChat,
   avatarUrl: String?,
+  statusTotal: Int,
+  statusViewed: Int,
+  onAvatarClick: (() -> Unit)?,
   onClick: () -> Unit,
   onLongClick: () -> Unit,
   modifier: Modifier = Modifier,
@@ -359,12 +375,32 @@ private fun WaChatRow(
         .padding(horizontal = 12.dp, vertical = 12.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
-      UserAvatar(
-        name = chat.name,
-        photoUrl = avatarUrl,
-        size = 52.dp,
-        cornerRadius = 20.dp,
-      )
+      if (statusTotal > 0 && onAvatarClick != null) {
+        Box(
+          contentAlignment = Alignment.Center,
+          modifier = Modifier
+            .size(56.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onAvatarClick)
+            .testTag("chat_status_ring_${chat.jid}"),
+        ) {
+          StatusRingAvatar(
+            name = chat.name,
+            photoUrl = avatarUrl,
+            totalSegments = statusTotal,
+            viewedSegments = statusViewed,
+            size = 54.dp,
+            ringWidth = 2.6.dp,
+          )
+        }
+      } else {
+        UserAvatar(
+          name = chat.name,
+          photoUrl = avatarUrl,
+          size = 52.dp,
+          cornerRadius = 20.dp,
+        )
+      }
       Spacer(modifier = Modifier.width(14.dp))
       Column(modifier = Modifier.weight(1f)) {
         Row(
@@ -408,10 +444,12 @@ private fun WaChatRow(
         ) {
           Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
             if (chat.lastFromMe && !chat.typing) {
+              val isRead = chat.lastMessageStatus == "read"
+              val isDelivered = chat.lastMessageStatus == "delivered" || isRead
               Icon(
-                imageVector = Icons.Rounded.DoneAll,
+                imageVector = if (isDelivered) Icons.Rounded.DoneAll else Icons.Rounded.Done,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = if (isRead) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.size(16.dp),
               )
               Spacer(modifier = Modifier.width(4.dp))

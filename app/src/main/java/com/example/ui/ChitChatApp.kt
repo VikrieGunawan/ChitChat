@@ -90,10 +90,13 @@ import com.example.data.UserPreferences
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.CallsScreen
 import com.example.ui.screens.ChatsScreen
+import com.example.ui.screens.ContactInfoScreen
 import com.example.ui.screens.ContactsPickerScreen
 import com.example.ui.screens.ConversationScreen
 import com.example.ui.screens.LinkedDeviceScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.StatusEditorScreen
+import com.example.ui.screens.StatusViewerScreen
 import com.example.ui.screens.UpdatesScreen
 import com.example.ui.theme.ChitChatTheme
 import com.google.firebase.Firebase
@@ -103,6 +106,9 @@ import com.google.firebase.firestore.FirebaseFirestore
 
 private const val ROUTE_HOME = "home"
 private const val ROUTE_CONVERSATION = "conversation/{chatJid}"
+private const val ROUTE_CONTACT_INFO = "contact_info/{chatJid}"
+private const val ROUTE_STATUS_EDITOR = "status_editor"
+private const val ROUTE_STATUS_VIEWER = "status_viewer/{senderJid}"
 private const val ROUTE_CONTACTS = "contacts"
 private const val ROUTE_LINKED_DEVICE = "linked_device"
 
@@ -206,11 +212,14 @@ private fun AuthenticatedApp(
   val activeChat by vm.activeChat.collectAsStateWithLifecycle()
   val activeMessages by vm.activeMessages.collectAsStateWithLifecycle()
   val messagesLoading by vm.messagesLoading.collectAsStateWithLifecycle()
-  val waStatuses by vm.waStatuses.collectAsStateWithLifecycle()
+  val statusGroups by vm.statusGroups.collectAsStateWithLifecycle()
+  val activeStatusByJid by vm.activeStatusByJid.collectAsStateWithLifecycle()
   val waChannels by vm.waChannels.collectAsStateWithLifecycle()
   val filteredCalls by vm.filteredCalls.collectAsStateWithLifecycle()
   val waContacts by vm.waContacts.collectAsStateWithLifecycle()
   val waStickers by vm.waStickers.collectAsStateWithLifecycle()
+  val contactInfo by vm.contactInfo.collectAsStateWithLifecycle()
+  val contactInfoLoading by vm.contactInfoLoading.collectAsStateWithLifecycle()
   val callFilter by vm.callFilter.collectAsStateWithLifecycle()
   val isBusy by vm.isBusy.collectAsStateWithLifecycle()
   val actionError by vm.actionError.collectAsStateWithLifecycle()
@@ -411,19 +420,22 @@ private fun AuthenticatedApp(
                   onOpenLinkedDevice = { navController.navigate(ROUTE_LINKED_DEVICE) },
                   onToggleFlag = vm::toggleConversationFlag,
                   onMarkRead = vm::markChatRead,
+                  activeStatusByJid = activeStatusByJid,
+                  viewedStatusIds = chatPreferences.viewedStatusIds,
+                  onOpenStatus = { senderJid ->
+                    navController.navigate("status_viewer/${Uri.encode(senderJid)}")
+                  },
                   resolveMediaUrl = vm::resolveMediaUrl,
                 )
                 HomeTab.UPDATES -> UpdatesScreen(
-                  statuses = waStatuses,
+                  statusGroups = statusGroups,
+                  viewedStatusIds = chatPreferences.viewedStatusIds,
                   channels = waChannels,
                   ownDisplayName = bridgeStatus.user?.name ?: ownDirectory?.displayName.orEmpty(),
                   bridgeState = bridgeStatus.state,
-                  onPostStatus = { text, bg, mediaType, base64, mimeType, font ->
-                    vm.postWhatsAppStatus(text, bg, mediaType, base64, mimeType, font)
-                  },
-                  onReplyToStatus = { status ->
-                    vm.selectChat(status.senderJid)
-                    navController.navigate("conversation/${Uri.encode(status.senderJid)}")
+                  onOpenStatusEditor = { navController.navigate(ROUTE_STATUS_EDITOR) },
+                  onOpenStatusViewer = { senderJid ->
+                    navController.navigate("status_viewer/${Uri.encode(senderJid)}")
                   },
                   onToggleFollowChannel = vm::toggleChannelFollow,
                   onOpenChannel = { channel ->
@@ -518,14 +530,15 @@ private fun AuthenticatedApp(
         onSendMessage = { text, replyTo ->
           if (chatJid.isNotBlank()) vm.sendMessage(chatJid, text, replyTo)
         },
-        onSendMedia = { mediaType, base64, stickerId, mimeType, caption, fileName, ptt, replyTo ->
+        onSendMedia = { mediaType, base64, stickerId, mimeType, caption, fileName, ptt, replyTo, durationSec ->
           if (chatJid.isNotBlank()) {
-            vm.sendMedia(chatJid, mediaType, base64, stickerId, mimeType, caption, fileName, ptt, replyTo)
+            vm.sendMedia(chatJid, mediaType, base64, stickerId, mimeType, caption, fileName, ptt, replyTo, durationSec)
           }
         },
         onUploadAndSendSticker = { base64, replyTo ->
           if (chatJid.isNotBlank()) vm.uploadAndSendSticker(chatJid, base64, replyTo)
         },
+        onSyncStickers = vm::syncStickersFromWhatsApp,
         onDeleteSticker = vm::deleteSticker,
         onDeleteMessage = { messageId ->
           if (chatJid.isNotBlank()) vm.deleteMessage(chatJid, messageId)
@@ -536,10 +549,73 @@ private fun AuthenticatedApp(
         onToggleStar = { messageId ->
           if (chatJid.isNotBlank()) vm.toggleStarredMessage(chatJid, messageId)
         },
+        onOpenContactInfo = {
+          if (chatJid.isNotBlank()) {
+            navController.navigate("contact_info/${Uri.encode(chatJid)}")
+          }
+        },
+      )
+    }
+
+    composable(
+      route = ROUTE_CONTACT_INFO,
+      arguments = listOf(navArgument("chatJid") { type = NavType.StringType }),
+    ) { backStackEntry ->
+      val chatJid = Uri.decode(backStackEntry.arguments?.getString("chatJid").orEmpty())
+      val matchedChat = allChats.firstOrNull { it.jid == chatJid }
+      val matchedChannel = waChannels.firstOrNull { it.jid == chatJid }
+      val starredCount = chatPreferences.starredMessageIds.count { it.startsWith("$chatJid:") }
+      ContactInfoScreen(
+        chatJid = chatJid,
+        chat = matchedChat,
+        channel = matchedChannel,
+        contactInfo = contactInfo?.takeIf { it.jid == chatJid },
+        isLoading = contactInfoLoading,
+        starredCount = starredCount,
+        resolveMediaUrl = vm::resolveMediaUrl,
+        onLoadInfo = vm::loadContactInfo,
+        onBack = { navController.popBackStack() },
+        onOpenChat = { targetJid ->
+          vm.selectChat(targetJid)
+          navController.navigate("conversation/${Uri.encode(targetJid)}") {
+            launchSingleTop = true
+          }
+        },
         onToggleFlag = { flag, enabled ->
           if (chatJid.isNotBlank()) vm.toggleConversationFlag(chatJid, flag, enabled)
         },
         onToggleFollowChannel = vm::toggleChannelFollow,
+      )
+    }
+
+    composable(ROUTE_STATUS_EDITOR) {
+      StatusEditorScreen(
+        isPosting = isBusy,
+        onBack = { navController.popBackStack() },
+        onPostStatus = { text, bg, mediaType, base64, mimeType, font, durationSec, onDone ->
+          vm.postWhatsAppStatus(text, bg, mediaType, base64, mimeType, font, durationSec, onDone)
+        },
+      )
+    }
+
+    composable(
+      route = ROUTE_STATUS_VIEWER,
+      arguments = listOf(navArgument("senderJid") { type = NavType.StringType }),
+    ) { backStackEntry ->
+      val senderJid = Uri.decode(backStackEntry.arguments?.getString("senderJid").orEmpty())
+      val group = statusGroups.firstOrNull { it.groupKey == senderJid || it.senderJid == senderJid }
+      StatusViewerScreen(
+        group = group,
+        resolveMediaUrl = vm::resolveMediaUrl,
+        onMarkViewed = vm::markStatusViewed,
+        onReply = { status, text, onSent ->
+          vm.replyToStatus(status, text, onSent)
+        },
+        onAddMoreStatus = {
+          navController.popBackStack()
+          navController.navigate(ROUTE_STATUS_EDITOR)
+        },
+        onBack = { navController.popBackStack() },
       )
     }
 

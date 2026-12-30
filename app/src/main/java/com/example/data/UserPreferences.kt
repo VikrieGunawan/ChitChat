@@ -28,6 +28,7 @@ class UserPreferences(private val context: Context) {
   private val showNotificationPreviewKey = booleanPreferencesKey("show_notification_preview")
   private val vibrateOnMessageKey = booleanPreferencesKey("vibrate_on_message")
   private val starredMessageIdsKey = stringSetPreferencesKey("starred_message_ids")
+  private val viewedStatusIdsKey = stringSetPreferencesKey("viewed_status_ids")
   private val bridgeUrlKey = stringPreferencesKey("bridge_server_url")
   private val bridgeTokenEncKey = stringPreferencesKey("bridge_api_token_enc")
 
@@ -59,6 +60,7 @@ class UserPreferences(private val context: Context) {
       showNotificationPreview = prefs[showNotificationPreviewKey] ?: true,
       vibrateOnMessage = prefs[vibrateOnMessageKey] ?: true,
       starredMessageIds = prefs[starredMessageIdsKey] ?: emptySet(),
+      viewedStatusIds = prefs[viewedStatusIdsKey] ?: emptySet(),
     )
   }
 
@@ -132,6 +134,17 @@ class UserPreferences(private val context: Context) {
     context.chitchatPrefs.edit { prefs ->
       val current = prefs[starredMessageIdsKey] ?: emptySet()
       prefs[starredMessageIdsKey] = if (key in current) current - key else current + key
+    }
+  }
+
+  suspend fun markStatusViewed(statusId: String) {
+    if (statusId.isBlank()) return
+    context.chitchatPrefs.edit { prefs ->
+      val current = prefs[viewedStatusIdsKey] ?: emptySet()
+      if (statusId !in current) {
+        val next = (current + statusId).toList().takeLast(500).toSet()
+        prefs[viewedStatusIdsKey] = next
+      }
     }
   }
 

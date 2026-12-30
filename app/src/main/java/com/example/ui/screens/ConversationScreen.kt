@@ -29,12 +29,14 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -85,6 +87,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -127,6 +130,7 @@ import com.example.ui.components.ExpressiveLoadingBox
 import com.example.ui.components.UserAvatar
 import com.example.ui.components.WaMediaContent
 import com.example.ui.components.formatDuration
+import com.example.ui.components.formatLastSeenMillis
 import com.example.ui.components.formatMillisMessageTime
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -154,14 +158,14 @@ fun ConversationScreen(
   onDraftChanged: (String) -> Unit,
   onBack: () -> Unit,
   onSendMessage: (String, WaMessage?) -> Unit,
-  onSendMedia: (mediaType: String, base64: String?, stickerId: String?, mimeType: String?, caption: String?, fileName: String?, ptt: Boolean, replyTo: WaMessage?) -> Unit,
+  onSendMedia: (mediaType: String, base64: String?, stickerId: String?, mimeType: String?, caption: String?, fileName: String?, ptt: Boolean, replyTo: WaMessage?, durationSeconds: Int) -> Unit,
   onUploadAndSendSticker: (base64: String, replyTo: WaMessage?) -> Unit,
+  onSyncStickers: (() -> Unit)? = null,
   onDeleteSticker: ((WaSticker) -> Unit)? = null,
   onDeleteMessage: (String) -> Unit,
   onReact: (WaMessage, String) -> Unit,
   onToggleStar: (String) -> Unit,
-  onToggleFlag: (ConversationFlag, Boolean) -> Unit,
-  onToggleFollowChannel: ((WaChannel) -> Unit)? = null,
+  onOpenContactInfo: () -> Unit,
 ) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
@@ -176,7 +180,6 @@ fun ConversationScreen(
   var searchQuery by remember { mutableStateOf("") }
   var showEmojiPanel by remember { mutableStateOf(false) }
   var showAttachMenu by remember { mutableStateOf(false) }
-  var showContactInfo by remember { mutableStateOf(false) }
   var playingAudioUrl by remember { mutableStateOf<String?>(null) }
   var isRecording by remember { mutableStateOf(false) }
   var recordingSeconds by remember { mutableIntStateOf(0) }
@@ -207,7 +210,7 @@ fun ConversationScreen(
     if (uri != null) {
       scope.launch {
         MediaIoHelper.readUriPayload(context, uri, "image").onSuccess { payload ->
-          onSendMedia(payload.mediaType, payload.base64, null, payload.mimeType, draft.trim().ifBlank { null }, payload.fileName, false, replyTarget)
+          onSendMedia(payload.mediaType, payload.base64, null, payload.mimeType, draft.trim().ifBlank { null }, payload.fileName, false, replyTarget, 0)
           if (draft.isNotBlank()) draft = ""
           replyTarget = null
         }
@@ -235,7 +238,7 @@ fun ConversationScreen(
     if (uri != null) {
       scope.launch {
         MediaIoHelper.readUriPayload(context, uri, "document").onSuccess { payload ->
-          onSendMedia(payload.mediaType, payload.base64, null, payload.mimeType, draft.trim().ifBlank { null }, payload.fileName, false, replyTarget)
+          onSendMedia(payload.mediaType, payload.base64, null, payload.mimeType, draft.trim().ifBlank { null }, payload.fileName, false, replyTarget, 0)
           if (draft.isNotBlank()) draft = ""
           replyTarget = null
         }
@@ -262,11 +265,10 @@ fun ConversationScreen(
     val needle = searchQuery.trim().lowercase()
     if (needle.isEmpty()) messages else messages.filter { it.text.lowercase().contains(needle) }
   }
+  val reversedMessages = remember(visibleMessages) { visibleMessages.asReversed() }
   val showScrollDown by remember {
     derivedStateOf {
-      val info = listState.layoutInfo
-      val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
-      info.totalItemsCount > 0 && lastVisible < info.totalItemsCount - 2
+      listState.firstVisibleItemIndex > 1
     }
   }
 
@@ -288,11 +290,12 @@ fun ConversationScreen(
     else -> chat?.name ?: chatJid.substringBefore("@").ifBlank { "WhatsApp Chat" }
   }
   val headerAvatar = resolveMediaUrl(if (isChannel) channel?.avatarUrl else chat?.avatarUrl)
-
+  val prevCount = remember(chatJid) { mutableIntStateOf(messages.size) }
   LaunchedEffect(messages.size) {
-    if (messages.isNotEmpty() && searchQuery.isBlank()) {
-      listState.animateScrollToItem(messages.lastIndex)
+    if (messages.size > prevCount.intValue && listState.firstVisibleItemIndex <= 1 && searchQuery.isBlank()) {
+      listState.animateScrollToItem(0)
     }
+    prevCount.intValue = messages.size
   }
 
   if (pendingDeleteId != null) {
@@ -334,6 +337,7 @@ fun ConversationScreen(
               shape = CircleShape,
               color = if (picked) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
               modifier = Modifier
+                .minimumInteractiveComponentSize()
                 .size(40.dp)
                 .clip(CircleShape)
                 .clickable {
@@ -398,72 +402,6 @@ fun ConversationScreen(
     )
   }
 
-  if (showContactInfo) {
-    AlertDialog(
-      onDismissRequest = { showContactInfo = false },
-      title = {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-          UserAvatar(name = chatTitle, photoUrl = headerAvatar, size = 46.dp, cornerRadius = 18.dp)
-          Spacer(modifier = Modifier.width(12.dp))
-          Column {
-            Text(chatTitle, style = MaterialTheme.typography.titleMedium)
-            if (!isChannel && !chat?.phone.isNullOrBlank()) {
-              Text("+${chat?.phone}", style = MaterialTheme.typography.labelMedium, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.primary)
-            } else if (isChannel && (channel?.subscribers ?: 0L) > 0L) {
-              Text("${channel?.subscribers} followers", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-            }
-          }
-        }
-      },
-      text = {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-          if (isChannel) {
-            if (!channel?.description.isNullOrBlank()) {
-              Text(channel?.description.orEmpty(), style = MaterialTheme.typography.bodySmall)
-            }
-            Text(
-              text = if (channel?.isAdmin == true) "Role: Admin (can post updates)" else "Role: Follower (read-only)",
-              style = MaterialTheme.typography.labelMedium,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            if (channel != null && onToggleFollowChannel != null) {
-              Button(
-                onClick = {
-                  onToggleFollowChannel(channel)
-                  showContactInfo = false
-                },
-                modifier = Modifier.fillMaxWidth(),
-              ) {
-                Text(stringResource(if (channel.following) R.string.channel_unfollow else R.string.channel_follow))
-              }
-            }
-          } else if (chat != null) {
-            Text(
-              text = if (chat.isGroup) "WhatsApp Group" else "WhatsApp Linked Chat",
-              style = MaterialTheme.typography.bodySmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            WaMessageActionItem(
-              icon = Icons.Rounded.PushPin,
-              label = stringResource(if (chat.pinned) R.string.action_unpin else R.string.action_pin),
-              onClick = { onToggleFlag(ConversationFlag.PINNED, !chat.pinned) },
-            )
-            WaMessageActionItem(
-              icon = Icons.Rounded.NotificationsOff,
-              label = stringResource(if (chat.muted) R.string.action_unmute else R.string.action_mute),
-              onClick = { onToggleFlag(ConversationFlag.MUTED, !chat.muted) },
-            )
-          }
-        }
-      },
-      confirmButton = {
-        TextButton(onClick = { showContactInfo = false }) {
-          Text(stringResource(R.string.action_close))
-        }
-      },
-    )
-  }
-
   Scaffold(
     contentWindowInsets = WindowInsets(0, 0, 0, 0),
     topBar = {
@@ -479,46 +417,65 @@ fun ConversationScreen(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
               .clip(RoundedCornerShape(12.dp))
-              .clickable { showContactInfo = true },
+              .clickable { onOpenContactInfo() }
+              .testTag("conversation_header_profile"),
           ) {
             UserAvatar(name = chatTitle, photoUrl = headerAvatar, size = 38.dp, cornerRadius = 14.dp)
             Spacer(modifier = Modifier.width(10.dp))
-            Column {
-              Text(chatTitle, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-              val subtitle = when {
-                isChannel -> if (channel?.isAdmin == true) {
-                  "Channel · Admin"
-                } else {
-                  if ((channel?.subscribers ?: 0L) > 0L) "${channel?.subscribers} followers" else "WhatsApp Channel"
-                }
-                chat?.typing == true -> stringResource(R.string.status_typing)
-                !isConnected -> stringResource(R.string.bridge_state_disconnected)
-                chat?.isGroup == true -> "WhatsApp group"
-                else -> stringResource(R.string.linked_device_badge)
+            val subtitle: String? = when {
+              isChannel -> if (channel?.isAdmin == true) {
+                "Channel · Admin"
+              } else {
+                if ((channel?.subscribers ?: 0L) > 0L) "${channel?.subscribers} followers" else "WhatsApp Channel"
               }
-              Row(verticalAlignment = Alignment.CenterVertically) {
-                if (!isChannel && chat?.typing != true && isConnected) {
-                  Icon(Icons.Rounded.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(11.dp))
-                  Spacer(modifier = Modifier.width(3.dp))
-                } else if (isChannel) {
-                  Icon(Icons.Rounded.Campaign, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(12.dp))
-                  Spacer(modifier = Modifier.width(3.dp))
+              chat?.typing == true -> stringResource(R.string.status_typing)
+              !isConnected -> stringResource(R.string.bridge_state_disconnected)
+              chat?.isGroup == true -> "WhatsApp group"
+              chat?.online == true -> stringResource(R.string.status_online)
+              (chat?.lastSeen ?: 0L) > 0L -> "${stringResource(R.string.status_last_seen_prefix)} ${formatLastSeenMillis(chat?.lastSeen ?: 0L)}"
+              else -> null
+            }
+            Column(verticalArrangement = Arrangement.Center) {
+              Text(
+                text = chatTitle,
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+              if (!subtitle.isNullOrBlank()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                  if (isChannel) {
+                    Icon(Icons.Rounded.Campaign, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(12.dp))
+                    Spacer(modifier = Modifier.width(3.dp))
+                  }
+                  Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontStyle = if (chat?.typing == true) FontStyle.Italic else FontStyle.Normal,
+                    color = when {
+                      !isConnected -> MaterialTheme.colorScheme.error
+                      chat?.online == true || chat?.typing == true -> MaterialTheme.colorScheme.primary
+                      else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
                 }
-                Text(
-                  text = subtitle,
-                  style = MaterialTheme.typography.labelSmall,
-                  fontStyle = if (chat?.typing == true) FontStyle.Italic else FontStyle.Normal,
-                  color = if (!isConnected) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                )
               }
             }
           }
         },
         actions = {
-          IconButton(onClick = { showSearch = !showSearch; if (!showSearch) searchQuery = "" }) {
+          IconButton(
+            onClick = { showSearch = !showSearch; if (!showSearch) searchQuery = "" },
+            modifier = Modifier.testTag("conversation_search_button"),
+          ) {
             Icon(Icons.Rounded.Search, contentDescription = stringResource(R.string.action_search))
           }
-          IconButton(onClick = { showContactInfo = true }) {
+          IconButton(
+            onClick = { onOpenContactInfo() },
+            modifier = Modifier.testTag("conversation_info_button"),
+          ) {
             Icon(Icons.Rounded.Info, contentDescription = stringResource(R.string.action_contact_info))
           }
         },
@@ -528,8 +485,7 @@ fun ConversationScreen(
       Column(
         modifier = Modifier
           .fillMaxWidth()
-          .navigationBarsPadding()
-          .imePadding(),
+          .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
       ) {
         if (isChannel && channel?.isAdmin != true) {
           Surface(
@@ -564,12 +520,13 @@ fun ConversationScreen(
                 }
               },
               onStickerPicked = { sticker ->
-                onSendMedia("sticker", null, sticker.id, sticker.mimeType, null, null, false, replyTarget)
+                onSendMedia("sticker", null, sticker.id, sticker.mimeType, null, null, false, replyTarget, 0)
                 replyTarget = null
               },
               onAddStickerClick = {
                 stickerPicker.launch(arrayOf("image/webp", "image/*"))
               },
+              onSyncStickers = onSyncStickers,
               onDeleteSticker = onDeleteSticker,
             )
           }
@@ -652,7 +609,7 @@ fun ConversationScreen(
             onSendVoiceRecord = {
               isRecording = false
               val result = recorder.stopAndGetFile() ?: return@WaComposerBar
-              val (file, _, mimeType) = result
+              val (file, durationSec, mimeType) = result
               val isOpusOgg = mimeType.contains("ogg", ignoreCase = true)
               scope.launch {
                 val base64 = MediaIoHelper.encodeFileBase64(file)
@@ -666,6 +623,7 @@ fun ConversationScreen(
                   file.name,
                   isOpusOgg,
                   replyTarget,
+                  durationSec,
                 )
                 replyTarget = null
               }
@@ -721,13 +679,15 @@ fun ConversationScreen(
           else -> {
             LazyColumn(
               state = listState,
+              reverseLayout = true,
               modifier = Modifier.fillMaxSize(),
               contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
               verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-              items(items = visibleMessages.indices.toList(), key = { visibleMessages[it].id }) { index ->
-                val message = visibleMessages[index]
-                val prev = if (index > 0) visibleMessages[index - 1] else null
+              items(items = reversedMessages.indices.toList(), key = { reversedMessages[it].id }) { revIndex ->
+                val message = reversedMessages[revIndex]
+                val originalIndex = visibleMessages.lastIndex - revIndex
+                val prev = if (originalIndex > 0) visibleMessages[originalIndex - 1] else null
                 val currentDay = dayLabelMillis(message.timestamp)
                 val showDateHeader = currentDay.isNotEmpty() && currentDay != dayLabelMillis(prev?.timestamp ?: 0L)
                 val isStarred = "$chatJid:${message.id}" in preferences.starredMessageIds
@@ -773,7 +733,7 @@ fun ConversationScreen(
         SmallFloatingActionButton(
           onClick = {
             scope.launch {
-              if (visibleMessages.isNotEmpty()) listState.animateScrollToItem(visibleMessages.lastIndex)
+              if (reversedMessages.isNotEmpty()) listState.animateScrollToItem(0)
             }
           },
           containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -901,10 +861,15 @@ private fun WaMessageBubble(
           if (message.fromMe) {
             val isRead = message.status == "read"
             val isDelivered = message.status == "delivered" || isRead
+            val readTint = if (isStickerOnly) {
+              MaterialTheme.colorScheme.primary
+            } else {
+              MaterialTheme.colorScheme.tertiaryContainer
+            }
             Icon(
               imageVector = if (isDelivered) Icons.Rounded.DoneAll else Icons.Rounded.Done,
-              contentDescription = null,
-              tint = if (showReadTicks && isRead) Color(0xFFB3E5FC) else textColor.copy(alpha = 0.72f),
+              contentDescription = if (isRead) "Read" else if (isDelivered) "Delivered" else "Sent",
+              tint = if (showReadTicks && isRead) readTint else textColor.copy(alpha = 0.72f),
               modifier = Modifier.size(14.dp),
             )
           }

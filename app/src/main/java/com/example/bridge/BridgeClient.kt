@@ -131,6 +131,45 @@ class BridgeClient {
     path = "/api/stickers/${encodeSegment(stickerId)}",
   ).map { Unit }
 
+  suspend fun syncStickers(
+    config: BridgeConfig,
+  ): Result<Pair<Int, List<WaSticker>>> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/stickers/sync",
+    body = JSONObject(),
+  ).mapCatching { json ->
+    val queued = json.optInt("queued", 0)
+    val arr = json.optJSONArray("stickers") ?: JSONArray()
+    val list = buildList {
+      for (i in 0 until arr.length()) {
+        add(parseSticker(arr.getJSONObject(i)))
+      }
+    }
+    queued to list
+  }
+
+  suspend fun subscribePresence(
+    config: BridgeConfig,
+    jid: String,
+  ): Result<Pair<Boolean, Long>> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/chats/${encodeSegment(jid)}/subscribe-presence",
+    body = JSONObject(),
+  ).mapCatching { json ->
+    json.optBoolean("online", false) to json.optLong("lastSeen", 0L)
+  }
+
+  suspend fun fetchContactInfo(
+    config: BridgeConfig,
+    jid: String,
+  ): Result<WaContactInfo> = requestJson(
+    config = config,
+    method = "GET",
+    path = "/api/contacts/${encodeSegment(jid)}/info",
+  ).mapCatching { parseContactInfo(it) }
+
   suspend fun startChatByPhone(
     config: BridgeConfig,
     phoneNumber: String,
@@ -209,6 +248,7 @@ class BridgeClient {
     fileName: String? = null,
     ptt: Boolean = false,
     replyToId: String? = null,
+    durationSeconds: Int = 0,
   ): Result<WaMessage?> = requestJson(
     config = config,
     method = "POST",
@@ -221,6 +261,7 @@ class BridgeClient {
       if (!caption.isNullOrBlank()) put("caption", caption)
       if (!fileName.isNullOrBlank()) put("fileName", fileName)
       put("ptt", ptt)
+      if (durationSeconds > 0) put("durationSeconds", durationSeconds)
       if (!replyToId.isNullOrBlank()) put("replyToId", replyToId)
     },
   ).mapCatching { json ->
@@ -303,6 +344,7 @@ class BridgeClient {
     base64: String? = null,
     mimeType: String? = null,
     font: Int = 1,
+    durationSeconds: Int = 0,
   ): Result<Pair<WaStatus?, Int>> = requestJson(
     config = config,
     method = "POST",
@@ -312,6 +354,7 @@ class BridgeClient {
       put("text", text)
       put("backgroundColor", backgroundColor)
       put("font", font)
+      if (durationSeconds > 0) put("durationSeconds", durationSeconds)
       if (!base64.isNullOrBlank()) put("base64", base64)
       if (!mimeType.isNullOrBlank()) put("mimetype", mimeType)
     },
@@ -319,6 +362,19 @@ class BridgeClient {
     val status = json.optJSONObject("status")?.let { parseStatusItem(it) }
     val recipients = json.optInt("recipients", 0)
     status to recipients
+  }
+
+  suspend fun replyToStatus(
+    config: BridgeConfig,
+    statusId: String,
+    text: String,
+  ): Result<WaMessage?> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/statuses/${encodeSegment(statusId)}/reply",
+    body = JSONObject().put("text", text),
+  ).mapCatching { json ->
+    json.optJSONObject("message")?.let { parseMessage(it) }
   }
 
   suspend fun fetchChannels(config: BridgeConfig): Result<List<WaChannel>> = requestJson(
@@ -458,6 +514,15 @@ class BridgeClient {
         val data = root.getJSONObject("data")
         BridgeEvent.TypingChanged(data.optString("jid"), data.optBoolean("typing"))
       }
+      "presence" -> {
+        val data = root.getJSONObject("data")
+        BridgeEvent.PresenceChanged(
+          jid = data.optString("jid"),
+          typing = data.optBoolean("typing"),
+          online = data.optBoolean("online"),
+          lastSeen = data.optLong("lastSeen", 0L),
+        )
+      }
       else -> null
     }
   } catch (_: Exception) {
@@ -511,6 +576,9 @@ class BridgeClient {
     muted = json.optBoolean("muted"),
     typing = json.optBoolean("typing"),
     avatarUrl = json.optString("avatarUrl").takeIf { it.isNotBlank() && it != "null" },
+    lastMessageStatus = json.optString("lastMessageStatus", "sent").ifBlank { "sent" },
+    online = json.optBoolean("online", false),
+    lastSeen = json.optLong("lastSeen", 0L),
   )
 
   private fun parseMessage(json: JSONObject): WaMessage {
@@ -555,6 +623,8 @@ class BridgeClient {
     mediaUrl = json.optString("mediaUrl").takeIf { it.isNotBlank() && it != "null" },
     avatarUrl = json.optString("avatarUrl").takeIf { it.isNotBlank() && it != "null" },
     backgroundColor = json.optString("backgroundColor", "#006874"),
+    font = json.optInt("font", 1),
+    durationSeconds = json.optInt("durationSeconds", 0),
     timestamp = json.optLong("timestamp"),
     fromMe = json.optBoolean("fromMe"),
   )
@@ -600,6 +670,60 @@ class BridgeClient {
     timestamp = json.optLong("timestamp"),
     fromMe = json.optBoolean("fromMe"),
   )
+
+  private fun parseContactInfo(json: JSONObject): WaContactInfo {
+    val mediaArr = json.optJSONArray("sharedMedia") ?: JSONArray()
+    val sharedMedia = buildList {
+      for (i in 0 until mediaArr.length()) {
+        val obj = mediaArr.getJSONObject(i)
+        add(
+          WaSharedMedia(
+            id = obj.optString("id"),
+            mediaType = obj.optString("mediaType", "image"),
+            mediaUrl = obj.optString("mediaUrl").takeIf { it.isNotBlank() && it != "null" },
+            text = obj.optString("text"),
+            timestamp = obj.optLong("timestamp"),
+          )
+        )
+      }
+    }
+    val groupsArr = json.optJSONArray("commonGroups") ?: JSONArray()
+    val commonGroups = buildList {
+      for (i in 0 until groupsArr.length()) {
+        val obj = groupsArr.getJSONObject(i)
+        add(
+          WaCommonGroup(
+            jid = obj.optString("jid"),
+            name = obj.optString("name").ifBlank { "WhatsApp Group" },
+            avatarUrl = obj.optString("avatarUrl").takeIf { it.isNotBlank() && it != "null" },
+          )
+        )
+      }
+    }
+    return WaContactInfo(
+      jid = json.optString("jid"),
+      name = json.optString("name").ifBlank { json.optString("phone", "Contact") },
+      phone = json.optString("phone"),
+      about = json.optString("about"),
+      aboutUpdatedAt = json.optLong("aboutUpdatedAt", 0L),
+      avatarUrl = json.optString("avatarUrl").takeIf { it.isNotBlank() && it != "null" },
+      isGroup = json.optBoolean("isGroup"),
+      isChannel = json.optBoolean("isChannel"),
+      groupParticipantsCount = json.optInt("groupParticipantsCount", 0),
+      channelSubscribers = json.optLong("channelSubscribers", 0L),
+      channelIsAdmin = json.optBoolean("channelIsAdmin", false),
+      channelFollowing = json.optBoolean("channelFollowing", true),
+      online = json.optBoolean("online", false),
+      lastSeen = json.optLong("lastSeen", 0L),
+      isBlocked = json.optBoolean("isBlocked", false),
+      pinned = json.optBoolean("pinned", false),
+      muted = json.optBoolean("muted", false),
+      archived = json.optBoolean("archived", false),
+      mediaCount = json.optInt("mediaCount", sharedMedia.size),
+      sharedMedia = sharedMedia,
+      commonGroups = commonGroups,
+    )
+  }
 
   private fun encodeSegment(value: String): String = URLEncoder.encode(value, "UTF-8")
 }

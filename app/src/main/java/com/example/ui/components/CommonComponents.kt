@@ -37,7 +37,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -267,4 +270,84 @@ fun formatMillisRelativeTime(millis: Long): String {
 fun formatMillisMessageTime(millis: Long): String {
   if (millis <= 0L) return ""
   return SimpleDateFormat("HH:mm", Locale.getDefault()).format(java.util.Date(millis))
+}
+
+fun formatLastSeenMillis(millis: Long): String {
+  if (millis <= 0L) return ""
+  val date = java.util.Date(millis)
+  val now = Calendar.getInstance()
+  val target = Calendar.getInstance().apply { time = date }
+  val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(date)
+  return when {
+    now.get(Calendar.YEAR) == target.get(Calendar.YEAR) &&
+      now.get(Calendar.DAY_OF_YEAR) == target.get(Calendar.DAY_OF_YEAR) -> "today at $timeStr"
+    now.get(Calendar.YEAR) == target.get(Calendar.YEAR) &&
+      now.get(Calendar.DAY_OF_YEAR) - target.get(Calendar.DAY_OF_YEAR) == 1 -> "yesterday at $timeStr"
+    else -> "${SimpleDateFormat("MMM d", Locale.getDefault()).format(date)} at $timeStr"
+  }
+}
+
+@Composable
+fun StatusRingAvatar(
+  name: String,
+  photoUrl: String?,
+  totalSegments: Int,
+  viewedSegments: Int,
+  size: Dp = 54.dp,
+  ringWidth: Dp = 2.8.dp,
+  modifier: Modifier = Modifier,
+) {
+  val primary = MaterialTheme.colorScheme.primary
+  val tertiary = MaterialTheme.colorScheme.tertiary
+  val viewedColor = MaterialTheme.colorScheme.outlineVariant
+  val safeTotal = totalSegments.coerceAtLeast(0)
+  val safeViewed = viewedSegments.coerceIn(0, safeTotal)
+
+  Box(
+    modifier = modifier.size(size),
+    contentAlignment = Alignment.Center,
+  ) {
+    if (safeTotal > 0) {
+      Canvas(modifier = Modifier.fillMaxSize()) {
+        val strokePx = ringWidth.toPx()
+        val inset = strokePx / 2f
+        val arcSize = Size(this.size.width - strokePx, this.size.height - strokePx)
+        val gap = if (safeTotal <= 1) 0f else 8f
+        val sweep = (360f - gap * safeTotal) / safeTotal
+        val activeBrush = Brush.sweepGradient(listOf(primary, tertiary, primary))
+        for (i in 0 until safeTotal) {
+          val startAngle = -90f + i * (sweep + gap)
+          val isViewed = i < safeViewed
+          if (isViewed) {
+            drawArc(
+              color = viewedColor,
+              startAngle = startAngle,
+              sweepAngle = sweep,
+              useCenter = false,
+              topLeft = Offset(inset, inset),
+              size = arcSize,
+              style = Stroke(width = strokePx, cap = StrokeCap.Round),
+            )
+          } else {
+            drawArc(
+              brush = activeBrush,
+              startAngle = startAngle,
+              sweepAngle = sweep,
+              useCenter = false,
+              topLeft = Offset(inset, inset),
+              size = arcSize,
+              style = Stroke(width = strokePx, cap = StrokeCap.Round),
+            )
+          }
+        }
+      }
+    }
+    val innerSize = if (safeTotal > 0) size - ringWidth * 2 - 5.dp else size
+    UserAvatar(
+      name = name,
+      photoUrl = photoUrl,
+      size = innerSize,
+      cornerRadius = innerSize / 2f,
+    )
+  }
 }

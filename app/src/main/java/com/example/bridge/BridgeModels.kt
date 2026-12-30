@@ -71,6 +71,9 @@ data class WaChat(
   val muted: Boolean = false,
   val typing: Boolean = false,
   val avatarUrl: String? = null,
+  val lastMessageStatus: String = "sent",
+  val online: Boolean = false,
+  val lastSeen: Long = 0L,
 )
 
 data class WaMessage(
@@ -102,8 +105,58 @@ data class WaStatus(
   val mediaUrl: String? = null,
   val avatarUrl: String? = null,
   val backgroundColor: String = "#006874",
+  val font: Int = 1,
+  val durationSeconds: Int = 0,
   val timestamp: Long = 0L,
   val fromMe: Boolean = false,
+)
+
+data class WaStatusGroup(
+  val groupKey: String,
+  val senderJid: String,
+  val senderName: String,
+  val avatarUrl: String? = null,
+  val fromMe: Boolean = false,
+  val items: List<WaStatus> = emptyList(),
+  val latestTimestamp: Long = 0L,
+)
+
+data class WaCommonGroup(
+  val jid: String,
+  val name: String,
+  val avatarUrl: String? = null,
+)
+
+data class WaSharedMedia(
+  val id: String,
+  val mediaType: String,
+  val mediaUrl: String? = null,
+  val text: String = "",
+  val timestamp: Long = 0L,
+)
+
+data class WaContactInfo(
+  val jid: String,
+  val name: String,
+  val phone: String = "",
+  val about: String = "",
+  val aboutUpdatedAt: Long = 0L,
+  val avatarUrl: String? = null,
+  val isGroup: Boolean = false,
+  val isChannel: Boolean = false,
+  val groupParticipantsCount: Int = 0,
+  val channelSubscribers: Long = 0L,
+  val channelIsAdmin: Boolean = false,
+  val channelFollowing: Boolean = true,
+  val online: Boolean = false,
+  val lastSeen: Long = 0L,
+  val isBlocked: Boolean = false,
+  val pinned: Boolean = false,
+  val muted: Boolean = false,
+  val archived: Boolean = false,
+  val mediaCount: Int = 0,
+  val sharedMedia: List<WaSharedMedia> = emptyList(),
+  val commonGroups: List<WaCommonGroup> = emptyList(),
 )
 
 data class WaChannel(
@@ -159,5 +212,11 @@ sealed interface BridgeEvent {
   data class ChannelUpdated(val channel: WaChannel) : BridgeEvent
   data class CallLogged(val call: WaCallLog) : BridgeEvent
   data class TypingChanged(val jid: String, val typing: Boolean) : BridgeEvent
+  data class PresenceChanged(
+    val jid: String,
+    val typing: Boolean,
+    val online: Boolean,
+    val lastSeen: Long,
+  ) : BridgeEvent
   data class StickerAdded(val sticker: WaSticker) : BridgeEvent
 }

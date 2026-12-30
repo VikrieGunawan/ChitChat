@@ -1,9 +1,11 @@
 import "dotenv/config";
+import { execFile, execFileSync } from "child_process";
 import cors from "cors";
 import crypto from "crypto";
 import express from "express";
 import fs from "fs";
 import http from "http";
+import os from "os";
 import path from "path";
 import pino from "pino";
 import QRCode from "qrcode";
@@ -67,6 +69,119 @@ const rawMessages = new Map();
 const avatarCache = new Map();
 const channelFetchCooldown = new Map();
 const channelLastError = new Map();
+const lastServerUnreadAt = new Map();
+const blocklistCache = { set: new Set(), expiresAt: 0 };
+const stickerDownloadsInFlight = new Set();
+const seenMessageIds = new Set();
+
+let hasFfmpeg = false;
+try {
+  execFileSync("ffmpeg", ["-version"], { stdio: "ignore", timeout: 3000 });
+  hasFfmpeg = true;
+} catch {
+  hasFfmpeg = false;
+}
+
+function storeRawMessage(msgId, jid, msg) {
+  if (!msgId || !msg) return;
+  if (rawMessages.size > 4000) {
+    let removed = 0;
+    for (const k of rawMessages.keys()) {
+      rawMessages.delete(k);
+      removed += 1;
+      if (removed >= 800) break;
+    }
+  }
+  rawMessages.set(msgId, msg);
+  if (jid) rawMessages.set(`${jid}:${msgId}`, msg);
+}
+
+function runFfmpeg(args) {
+  return new Promise((resolve, reject) => {
+    execFile("ffmpeg", args, { timeout: 25_000 }, (err) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+
+async function prepareWhatsAppVoiceBuffer(inputBuffer, rawMime) {
+  const isOgg = String(rawMime || "").toLowerCase().includes("ogg") || String(rawMime || "").toLowerCase().includes("opus");
+  if (!hasFfmpeg) {
+    return {
+      buffer: inputBuffer,
+      mimetype: isOgg ? "audio/ogg; codecs=opus" : (rawMime || "audio/mp4"),
+      isOggOpus: isOgg,
+    };
+  }
+  const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const inExt = isOgg ? "ogg" : (String(rawMime || "").includes("webm") ? "webm" : (String(rawMime || "").includes("mp3") || String(rawMime || "").includes("mpeg") ? "mp3" : "m4a"));
+  const inFile = path.join(os.tmpdir(), `cc_vn_in_${stamp}.${inExt}`);
+  const outFile = path.join(os.tmpdir(), `cc_vn_out_${stamp}.ogg`);
+  try {
+    fs.writeFileSync(inFile, inputBuffer);
+    await runFfmpeg([
+      "-y",
+      "-i", inFile,
+      "-vn",
+      "-c:a", "libopus",
+      "-ar", "16000",
+      "-ac", "1",
+      "-b:a", "24k",
+      "-vbr", "on",
+      "-compression_level", "10",
+      "-application", "voip",
+      "-avoid_negative_ts", "make_zero",
+      "-f", "ogg",
+      outFile,
+    ]);
+    if (fs.existsSync(outFile) && fs.statSync(outFile).size > 256) {
+      return {
+        buffer: fs.readFileSync(outFile),
+        mimetype: "audio/ogg; codecs=opus",
+        isOggOpus: true,
+      };
+    }
+  } catch (err) {
+    console.warn("ffmpeg voice transcode failed, using raw buffer:", err?.message || err);
+  } finally {
+    try { fs.rmSync(inFile, { force: true }); } catch {}
+    try { fs.rmSync(outFile, { force: true }); } catch {}
+  }
+  return {
+    buffer: inputBuffer,
+    mimetype: isOgg ? "audio/ogg; codecs=opus" : (rawMime || "audio/mp4"),
+    isOggOpus: isOgg,
+  };
+}
+
+function buildVoiceWaveform(buffer, sampleCount = 64) {
+  const wave = new Uint8Array(sampleCount);
+  if (!buffer || buffer.length === 0) {
+    for (let i = 0; i < sampleCount; i += 1) {
+      wave[i] = 20 + Math.round(Math.abs(Math.sin(i * 0.45)) * 55);
+    }
+    return wave;
+  }
+  const chunkSize = Math.max(1, Math.floor(buffer.length / sampleCount));
+  let maxEnergy = 1;
+  const energies = new Array(sampleCount).fill(0);
+  for (let i = 0; i < sampleCount; i += 1) {
+    const start = i * chunkSize;
+    const end = Math.min(buffer.length, start + chunkSize);
+    let sum = 0;
+    for (let j = start; j < end; j += 1) {
+      sum += Math.abs(buffer[j] - 128);
+    }
+    const avg = sum / Math.max(1, end - start);
+    energies[i] = avg;
+    if (avg > maxEnergy) maxEnergy = avg;
+  }
+  for (let i = 0; i < sampleCount; i += 1) {
+    wave[i] = Math.min(100, Math.max(8, Math.round((energies[i] / maxEnergy) * 95)));
+  }
+  return wave;
+}
 
 function withTimeout(promise, ms, label = "Operation") {
   let timer;
@@ -133,6 +248,7 @@ const store = {
   stickers: new Map(),
   mediaFiles: new Map(),
   typing: new Map(),
+  presence: new Map(),
 };
 
 function stripDevice(jid) {
@@ -477,13 +593,18 @@ function extractMediaAndText(message) {
       sha256: null,
     };
   }
+  const normalized = typeof normalizeMessageContent === "function"
+    ? (normalizeMessageContent(message) || message)
+    : message;
   const inner =
-    message.ephemeralMessage?.message ||
-    message.viewOnceMessage?.message ||
-    message.viewOnceMessageV2?.message ||
-    message.viewOnceMessageV2Extension?.message ||
-    message.documentWithCaptionMessage?.message ||
-    message;
+    normalized.deviceSentMessage?.message ||
+    normalized.ephemeralMessage?.message ||
+    normalized.viewOnceMessage?.message ||
+    normalized.viewOnceMessageV2?.message ||
+    normalized.viewOnceMessageV2Extension?.message ||
+    normalized.documentWithCaptionMessage?.message ||
+    normalized.editedMessage?.message?.protocolMessage?.editedMessage ||
+    normalized;
 
   if (inner.conversation) {
     return { text: inner.conversation, mediaType: "text", mimetype: null, fileName: null, ptt: false, seconds: 0, hasMedia: false, sha256: null };
@@ -528,16 +649,18 @@ function extractMediaAndText(message) {
       sha256: inner.audioMessage.fileSha256 ? Buffer.from(inner.audioMessage.fileSha256).toString("hex") : null,
     };
   }
-  if (inner.stickerMessage) {
+  if (inner.stickerMessage || inner.lottieStickerMessage?.message?.stickerMessage) {
+    const stk = inner.stickerMessage || inner.lottieStickerMessage.message.stickerMessage;
     return {
       text: "Sticker",
       mediaType: "sticker",
-      mimetype: inner.stickerMessage.mimetype || "image/webp",
+      mimetype: stk.mimetype || "image/webp",
       fileName: null,
       ptt: false,
       seconds: 0,
       hasMedia: true,
-      sha256: inner.stickerMessage.fileSha256 ? Buffer.from(inner.stickerMessage.fileSha256).toString("hex") : null,
+      sha256: stk.fileSha256 ? Buffer.from(stk.fileSha256).toString("hex") : null,
+      isAnimated: Boolean(stk.isAnimated),
     };
   }
   if (inner.documentMessage) {
@@ -602,23 +725,58 @@ async function ensureMediaFile(mediaId, jidHint) {
   const cached = store.mediaFiles.get(mediaId);
   if (cached?.path && fs.existsSync(cached.path)) return cached;
 
-  const rawMsg = rawMessages.get(mediaId) || (jidHint ? rawMessages.get(`${jidHint}:${mediaId}`) : null);
+  const rawMsg = (jidHint ? rawMessages.get(`${jidHint}:${mediaId}`) : null) || rawMessages.get(mediaId);
   if (!rawMsg || !sock) return null;
   const parsed = extractMediaAndText(rawMsg.message);
   if (!parsed.hasMedia) return null;
 
   try {
-    const buffer = await downloadMediaMessage(
-      rawMsg,
-      "buffer",
-      {},
-      { logger, reuploadRequest: sock.updateMediaMessage },
+    const buffer = await withTimeout(
+      downloadMediaMessage(
+        rawMsg,
+        "buffer",
+        {},
+        { logger, reuploadRequest: sock.updateMediaMessage },
+      ),
+      20_000,
+      "downloadMediaMessage",
     );
     if (!buffer || buffer.length === 0) return null;
     const info = await saveBufferMedia(mediaId, buffer, parsed.mimetype, parsed.mediaType);
     return info;
-  } catch {
+  } catch (err) {
+    console.warn(`ensureMediaFile failed for ${mediaId} (${parsed.mediaType}):`, err?.message || err);
     return null;
+  }
+}
+
+async function cacheStickerFromMessage(msgId, jid, rawMsg, parsed, fromMe) {
+  if (!msgId || stickerDownloadsInFlight.has(msgId)) return;
+  stickerDownloadsInFlight.add(msgId);
+  try {
+    const info = await ensureMediaFile(msgId, jid);
+    if (!info?.path || !fs.existsSync(info.path)) return;
+    const buffer = fs.readFileSync(info.path);
+    if (!buffer.length) return;
+    const hash = parsed.sha256 || crypto.createHash("sha256").update(buffer).digest("hex").slice(0, 24);
+    const id = `stk_${safeId(hash).slice(0, 28)}`;
+    await saveBufferMedia(id, buffer, info.mimetype || "image/webp", "sticker");
+    if (!store.stickers.has(id)) {
+      const entry = {
+        id,
+        url: `/api/media/${encodeURIComponent(id)}`,
+        mimetype: info.mimetype || "image/webp",
+        timestamp: toTimestampMs(rawMsg?.messageTimestamp, Date.now()),
+        fromMe: Boolean(fromMe),
+        savedByUser: true,
+      };
+      store.stickers.set(id, entry);
+      scheduleSave();
+      broadcast("sticker_added", entry);
+    }
+  } catch {
+  } finally {
+    stickerDownloadsInFlight.delete(msgId);
   }
 }
 
@@ -867,15 +1025,21 @@ function buildDeduplicatedChats() {
     const latestMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
     const effectiveTs = Math.max(Number(chat.lastMessageAt || 0), Number(latestMsg?.timestamp || 0));
     const existing = merged.get(key);
+    const pres = store.presence.get(canonJid);
+    const isTyping = now - (store.typing.get(canonJid) || 0) < 12000;
+    const isOnline = Boolean(pres?.online && now - (pres?.updatedAt || 0) < 180_000);
     const normalized = {
       ...chat,
       jid: canonJid,
       phone: isGroupJid(canonJid) ? phoneDigits(canonJid) : key,
       name: resolvedName,
       lastMessage: (chat.lastMessage || latestMsg?.text || ""),
+      lastMessageStatus: chat.lastMessageStatus || latestMsg?.status || "sent",
       lastMessageAt: effectiveTs,
       avatarUrl: avatarEndpoint(canonJid),
-      typing: now - (store.typing.get(canonJid) || 0) < 12000,
+      typing: isTyping,
+      online: isOnline,
+      lastSeen: Number(pres?.lastSeen || 0),
     };
     if (!existing) {
       merged.set(key, normalized);
@@ -1042,9 +1206,12 @@ function recordMessage(msg, { isHistory = false } = {}) {
   const msgId = key.id || `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
   if (parsed.hasMedia) {
-    if (rawMessages.size > 3000) rawMessages.clear();
-    rawMessages.set(msgId, msg);
-    rawMessages.set(`${jid}:${msgId}`, msg);
+    storeRawMessage(msgId, jid, msg);
+    if (parsed.mediaType === "sticker" && jid !== "status@broadcast" && !isHistory) {
+      void cacheStickerFromMessage(msgId, jid, msg, parsed, fromMe);
+    } else if (parsed.mediaType === "sticker" && jid !== "status@broadcast" && isHistory && fromMe) {
+      void cacheStickerFromMessage(msgId, jid, msg, parsed, fromMe);
+    }
   }
 
   const mediaUrl = parsed.hasMedia
@@ -1052,6 +1219,7 @@ function recordMessage(msg, { isHistory = false } = {}) {
     : null;
 
   if (jid === "status@broadcast") {
+    storeRawMessage(msgId, jid, msg);
     const bgInt = msg.message?.extendedTextMessage?.backgroundArgb;
     const statusItem = {
       id: msgId,
@@ -1064,6 +1232,8 @@ function recordMessage(msg, { isHistory = false } = {}) {
       backgroundColor: typeof bgInt === "number" ? `#${(bgInt >>> 0).toString(16).padStart(8, "0").slice(2)}` : "#006874",
       timestamp,
       fromMe,
+      font: Number(msg.message?.extendedTextMessage?.font || 1),
+      durationSeconds: parsed.seconds || 0,
     };
     store.statuses.set(msgId, statusItem);
     scheduleSave();
@@ -1093,11 +1263,16 @@ function recordMessage(msg, { isHistory = false } = {}) {
   };
 
   const list = store.messages.get(jid) || [];
-  if (!list.some((m) => m.id === normalized.id)) {
+  const isDuplicate = list.some((m) => m.id === normalized.id);
+  const seenKey = `${jid}:${normalized.id}`;
+  const wasAlreadySeen = isDuplicate || seenMessageIds.has(seenKey);
+  if (!isDuplicate) {
     list.push(normalized);
     list.sort((a, b) => a.timestamp - b.timestamp);
     store.messages.set(jid, list.slice(-MAX_MESSAGES_PER_CHAT));
   }
+  if (seenMessageIds.size > 20_000) seenMessageIds.clear();
+  seenMessageIds.add(seenKey);
 
   if (isChannelJid(jid)) {
     const existing = store.channels.get(jid) || {
@@ -1118,14 +1293,14 @@ function recordMessage(msg, { isHistory = false } = {}) {
     }
     store.channels.set(jid, existing);
     scheduleSave();
-    if (!isHistory) {
+    if (!isHistory && !wasAlreadySeen) {
       broadcast("channel_update", existing);
       broadcast("message", normalized);
     }
     if (existing.name === jid.split("@")[0] || existing.name === "Channel") {
       void hydrateChannelMetadata(jid);
     }
-    return normalized;
+    return { ...normalized, __isNew: !wasAlreadySeen };
   }
 
   const existingChat = store.chats.get(jid) || {
@@ -1137,6 +1312,7 @@ function recordMessage(msg, { isHistory = false } = {}) {
     lastMessage: "",
     lastSenderName: "",
     lastFromMe: false,
+    lastMessageStatus: "sent",
     lastMessageAt: 0,
     pinned: false,
     archived: false,
@@ -1153,6 +1329,7 @@ function recordMessage(msg, { isHistory = false } = {}) {
     existingChat.lastMessage = parsed.text;
     existingChat.lastSenderName = senderName;
     existingChat.lastFromMe = fromMe;
+    existingChat.lastMessageStatus = normalized.status;
     existingChat.lastMessageAt = timestamp;
   }
 
@@ -1160,9 +1337,23 @@ function recordMessage(msg, { isHistory = false } = {}) {
   scheduleSave();
   if (!isHistory) {
     broadcast("message", normalized);
-    broadcast("chat_update", existingChat);
+    broadcast("chat_update", enrichChatSnapshot(existingChat));
   }
-  return normalized;
+  return { ...normalized, __isNew: !wasAlreadySeen };
+}
+
+function enrichChatSnapshot(chat) {
+  const canonJid = resolveCanonicalJid(chat.jid);
+  const pres = store.presence.get(canonJid);
+  const now = Date.now();
+  return {
+    ...chat,
+    jid: canonJid,
+    avatarUrl: avatarEndpoint(canonJid),
+    typing: now - (store.typing.get(canonJid) || 0) < 12000,
+    online: Boolean(pres?.online && now - (pres?.updatedAt || 0) < 180_000),
+    lastSeen: Number(pres?.lastSeen || 0),
+  };
 }
 
 function recordCallEntry(rawCall) {
@@ -1494,7 +1685,10 @@ async function startSocket({ resetAuth = false } = {}) {
         };
         if (isGroupJid(jid) && ch.name) prev.name = ch.name;
         else if (!isGroupJid(jid)) prev.name = displayNameForJid(jid, ch.name || "", { allowFallback: true });
-        prev.unreadCount = typeof ch.unreadCount === "number" ? Math.max(0, ch.unreadCount) : prev.unreadCount;
+        if (typeof ch.unreadCount === "number" && ch.unreadCount >= 0) {
+          prev.unreadCount = ch.unreadCount;
+          lastServerUnreadAt.set(jid, Date.now());
+        }
         prev.archived = Boolean(ch.archived ?? prev.archived);
         prev.pinned = Boolean(ch.pinned || prev.pinned);
         prev.muted = Boolean((ch.muteEndTime && ch.muteEndTime > Date.now() / 1000) || prev.muted);
@@ -1512,7 +1706,10 @@ async function startSocket({ resetAuth = false } = {}) {
         const jid = resolveCanonicalJid(ch?.id || "");
         if (!jid || isLidJid(jid) || !store.chats.has(jid)) continue;
         const prev = store.chats.get(jid);
-        if (typeof ch.unreadCount === "number") prev.unreadCount = Math.max(0, ch.unreadCount);
+        if (typeof ch.unreadCount === "number" && ch.unreadCount >= 0) {
+          prev.unreadCount = ch.unreadCount;
+          lastServerUnreadAt.set(jid, Date.now());
+        }
         if (typeof ch.archived === "boolean") prev.archived = ch.archived;
         if (typeof ch.pinned === "number" || typeof ch.pinned === "boolean") prev.pinned = Boolean(ch.pinned);
         if (ch.name && prev.isGroup) prev.name = ch.name;
@@ -1520,7 +1717,7 @@ async function startSocket({ resetAuth = false } = {}) {
           prev.lastMessageAt = Math.max(prev.lastMessageAt || 0, toTimestampMs(ch.conversationTimestamp));
         }
         store.chats.set(jid, prev);
-        broadcast("chat_update", prev);
+        broadcast("chat_update", enrichChatSnapshot(prev));
       }
       scheduleSave();
     });
@@ -1554,15 +1751,21 @@ async function startSocket({ resetAuth = false } = {}) {
         const name = isGroupJid(jid)
           ? (ch.name || prev?.name || "WhatsApp Group")
           : displayNameForJid(jid, ch.name || "", { allowFallback: true });
+        const incomingUnread = typeof ch.unreadCount === "number" && ch.unreadCount >= 0 ? ch.unreadCount : null;
+        const resolvedUnread = incomingUnread === null
+          ? (prev?.unreadCount || 0)
+          : (incomingUnread === 0 && (prev?.unreadCount || 0) > 0 && !lastServerUnreadAt.has(jid) ? prev.unreadCount : incomingUnread);
+        if (incomingUnread !== null) lastServerUnreadAt.set(jid, Date.now());
         store.chats.set(jid, {
           jid,
           name,
           phone: phoneDigits(jid),
           isGroup: isGroupJid(jid),
-          unreadCount: Math.max(0, Number(ch.unreadCount ?? prev?.unreadCount ?? 0)),
+          unreadCount: resolvedUnread,
           lastMessage: prev?.lastMessage || "",
           lastSenderName: prev?.lastSenderName || "",
           lastFromMe: Boolean(prev?.lastFromMe),
+          lastMessageStatus: prev?.lastMessageStatus || "sent",
           lastMessageAt: Math.max(prev?.lastMessageAt || 0, toTimestampMs(ch.conversationTimestamp)),
           pinned: Boolean(ch.pinned ?? prev?.pinned),
           archived: Boolean(ch.archived ?? prev?.archived),
@@ -1595,12 +1798,23 @@ async function startSocket({ resetAuth = false } = {}) {
         const saved = recordMessage(m, { isHistory: false });
         const rawJid = stripDevice(m.key?.remoteJid || "");
         const jid = rawJid === "status@broadcast" ? rawJid : resolveCanonicalJid(rawJid);
-        if (saved && type === "notify" && !m.key?.fromMe && jid && jid !== "status@broadcast" && !isChannelJid(jid) && !isLidJid(jid)) {
+        const recentServerUnread = Date.now() - (lastServerUnreadAt.get(jid) || 0) < 3000;
+        if (
+          saved &&
+          saved.__isNew &&
+          type === "notify" &&
+          !m.key?.fromMe &&
+          !recentServerUnread &&
+          jid &&
+          jid !== "status@broadcast" &&
+          !isChannelJid(jid) &&
+          !isLidJid(jid)
+        ) {
           const chat = store.chats.get(jid);
           if (chat) {
             chat.unreadCount = (chat.unreadCount || 0) + 1;
             store.chats.set(chat.jid, chat);
-            broadcast("chat_update", chat);
+            broadcast("chat_update", enrichChatSnapshot(chat));
           }
         }
       }
@@ -1614,8 +1828,14 @@ async function startSocket({ resetAuth = false } = {}) {
         const list = store.messages.get(jid);
         const found = list.find((m) => m.id === id);
         if (!found) continue;
-        if (item.update?.status === 3) found.status = "delivered";
+        if (item.update?.status === 3 && found.status !== "read") found.status = "delivered";
         if (item.update?.status >= 4) found.status = "read";
+        const chat = store.chats.get(jid);
+        if (chat && found.fromMe && list[list.length - 1]?.id === id) {
+          chat.lastMessageStatus = found.status;
+          store.chats.set(jid, chat);
+          broadcast("chat_update", enrichChatSnapshot(chat));
+        }
         scheduleSave();
         broadcast("message_update", found);
       }
@@ -1632,6 +1852,12 @@ async function startSocket({ resetAuth = false } = {}) {
         const receipt = item.receipt || {};
         if (receipt.readTimestamp || receipt.playedTimestamp) found.status = "read";
         else if (receipt.receiptTimestamp && found.status !== "read") found.status = "delivered";
+        const chat = store.chats.get(jid);
+        if (chat && found.fromMe && list[list.length - 1]?.id === id) {
+          chat.lastMessageStatus = found.status;
+          store.chats.set(jid, chat);
+          broadcast("chat_update", enrichChatSnapshot(chat));
+        }
         scheduleSave();
         broadcast("message_update", found);
       }
@@ -1640,11 +1866,32 @@ async function startSocket({ resetAuth = false } = {}) {
     sock.ev.on("presence.update", ({ id, presences }) => {
       const cleanId = resolveCanonicalJid(id);
       if (isLidJid(cleanId)) return;
-      const anyTyping = Object.values(presences || {}).some(
+      const entries = Object.values(presences || {});
+      const anyTyping = entries.some(
         (p) => p?.lastKnownPresence === "composing" || p?.lastKnownPresence === "recording",
       );
+      const anyAvailable = entries.some(
+        (p) => p?.lastKnownPresence === "available" || p?.lastKnownPresence === "composing" || p?.lastKnownPresence === "recording",
+      );
+      const lastSeenSec = entries.reduce((max, p) => {
+        const n = Number(p?.lastSeen || 0);
+        return Number.isFinite(n) && n > max ? n : max;
+      }, 0);
+      const prevPres = store.presence.get(cleanId) || {};
+      const nextPres = {
+        online: anyAvailable,
+        lastSeen: lastSeenSec > 0 ? (lastSeenSec > 1e12 ? lastSeenSec : lastSeenSec * 1000) : (prevPres.lastSeen || 0),
+        updatedAt: Date.now(),
+      };
+      store.presence.set(cleanId, nextPres);
       if (anyTyping) store.typing.set(cleanId, Date.now());
       else store.typing.delete(cleanId);
+      broadcast("presence", {
+        jid: cleanId,
+        typing: anyTyping,
+        online: nextPres.online,
+        lastSeen: nextPres.lastSeen,
+      });
       broadcast("typing", { jid: cleanId, typing: anyTyping });
     });
 
@@ -1782,8 +2029,29 @@ app.get("/api/media/:id", requireAuth, async (req, res) => {
   if (!info?.path || !fs.existsSync(info.path)) {
     return res.status(404).json({ error: "Media unavailable." });
   }
-  res.setHeader("Content-Type", info.mimetype || "application/octet-stream");
+  const stat = fs.statSync(info.path);
+  const total = stat.size;
+  const mime = info.mimetype || "application/octet-stream";
+  res.setHeader("Content-Type", mime);
+  res.setHeader("Accept-Ranges", "bytes");
   res.setHeader("Cache-Control", "public, max-age=86400");
+
+  const range = req.headers.range;
+  if (range) {
+    const match = /bytes=(\d*)-(\d*)/.exec(range);
+    const start = match && match[1] ? Number(match[1]) : 0;
+    const end = match && match[2] ? Number(match[2]) : total - 1;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start >= total || start > end) {
+      res.setHeader("Content-Range", `bytes */${total}`);
+      return res.status(416).end();
+    }
+    const clampedEnd = Math.min(end, total - 1);
+    res.status(206);
+    res.setHeader("Content-Range", `bytes ${start}-${clampedEnd}/${total}`);
+    res.setHeader("Content-Length", clampedEnd - start + 1);
+    return fs.createReadStream(info.path, { start, end: clampedEnd }).pipe(res);
+  }
+  res.setHeader("Content-Length", total);
   fs.createReadStream(info.path).pipe(res);
 });
 
@@ -1826,8 +2094,146 @@ app.delete("/api/stickers/:id", requireAuth, (req, res) => {
   res.json({ ok: true });
 });
 
+app.post("/api/stickers/sync", requireAuth, async (_req, res) => {
+  let queued = 0;
+  for (const [jid, list] of store.messages.entries()) {
+    for (const msg of list) {
+      if (msg.mediaType === "sticker" && msg.fromMe) {
+        const raw = rawMessages.get(`${jid}:${msg.id}`) || rawMessages.get(msg.id);
+        if (raw) {
+          queued += 1;
+          void cacheStickerFromMessage(msg.id, jid, raw, extractMediaAndText(raw.message), true);
+        }
+      }
+    }
+  }
+  const stickers = Array.from(store.stickers.values())
+    .filter((s) => s.savedByUser)
+    .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+  res.json({ ok: true, queued, stickers });
+});
+
 app.get("/api/contacts", requireAuth, (_req, res) => {
   res.json({ contacts: buildDeduplicatedContacts() });
+});
+
+app.post("/api/chats/:jid/subscribe-presence", requireAuth, async (req, res) => {
+  const jid = resolveCanonicalJid(decodeURIComponent(req.params.jid));
+  if (sock && connectionState === "connected" && !isChannelJid(jid) && typeof sock.presenceSubscribe === "function") {
+    try {
+      await withTimeout(sock.presenceSubscribe(jid), 5000, "presenceSubscribe");
+    } catch {
+    }
+  }
+  const pres = store.presence.get(jid);
+  res.json({
+    ok: true,
+    online: Boolean(pres?.online && Date.now() - (pres?.updatedAt || 0) < 180_000),
+    lastSeen: Number(pres?.lastSeen || 0),
+  });
+});
+
+app.get("/api/contacts/:jid/info", requireAuth, async (req, res) => {
+  const jid = resolveCanonicalJid(decodeURIComponent(req.params.jid));
+  const isGroup = isGroupJid(jid);
+  const isChannel = isChannelJid(jid);
+  const chat = store.chats.get(jid);
+  const channel = isChannel ? store.channels.get(jid) : null;
+  const pres = store.presence.get(jid);
+  const messages = store.messages.get(jid) || [];
+
+  let about = "";
+  let aboutUpdatedAt = 0;
+  let groupDescription = "";
+  let groupParticipantsCount = 0;
+  let isBlocked = false;
+  let commonGroups = [];
+
+  if (sock && connectionState === "connected") {
+    if (!isGroup && !isChannel) {
+      if (typeof sock.fetchStatus === "function") {
+        try {
+          const st = await withTimeout(sock.fetchStatus(jid), 6000, "fetchStatus");
+          const entry = Array.isArray(st) ? st[0] : st;
+          const statusVal = entry?.status?.status ?? entry?.status;
+          if (typeof statusVal === "string") about = statusVal;
+          const setAt = entry?.setAt ?? entry?.status?.setAt;
+          if (setAt) aboutUpdatedAt = toTimestampMs(setAt, 0);
+        } catch {
+        }
+      }
+      if (blocklistCache.expiresAt < Date.now() && typeof sock.fetchBlocklist === "function") {
+        try {
+          const list = await withTimeout(sock.fetchBlocklist(), 5000, "fetchBlocklist");
+          blocklistCache.set = new Set((list || []).map((b) => resolveCanonicalJid(b)));
+          blocklistCache.expiresAt = Date.now() + 5 * 60 * 1000;
+        } catch {
+        }
+      }
+      isBlocked = blocklistCache.set.has(jid);
+    } else if (isGroup && typeof sock.groupMetadata === "function") {
+      try {
+        const meta = await withTimeout(sock.groupMetadata(jid), 8000, "groupMetadata");
+        groupDescription = meta?.desc || "";
+        groupParticipantsCount = Array.isArray(meta?.participants) ? meta.participants.length : 0;
+        if (meta?.subject && chat) {
+          chat.name = meta.subject;
+          store.chats.set(jid, chat);
+        }
+      } catch {
+      }
+    }
+  }
+
+  if (!isGroup && !isChannel) {
+    for (const [gjid, gchat] of store.chats.entries()) {
+      if (!isGroupJid(gjid)) continue;
+      const gmsgs = store.messages.get(gjid) || [];
+      if (gmsgs.some((m) => m.senderId === jid)) {
+        commonGroups.push({
+          jid: gjid,
+          name: gchat.name || "WhatsApp Group",
+          avatarUrl: avatarEndpoint(gjid),
+        });
+      }
+    }
+  }
+
+  const sharedMedia = messages
+    .filter((m) => m.mediaType === "image" || m.mediaType === "video" || m.mediaType === "sticker" || m.mediaType === "document")
+    .slice(-30)
+    .reverse()
+    .map((m) => ({
+      id: m.id,
+      mediaType: m.mediaType,
+      mediaUrl: m.mediaUrl,
+      text: m.text,
+      timestamp: m.timestamp,
+    }));
+
+  res.json({
+    jid,
+    name: isChannel ? (channel?.name || jid.split("@")[0]) : (chat?.name || displayNameForJid(jid, "", { allowFallback: true })),
+    phone: isGroup || isChannel ? "" : phoneDigits(jid),
+    about: isChannel ? (channel?.description || "") : (isGroup ? groupDescription : about),
+    aboutUpdatedAt,
+    avatarUrl: avatarEndpoint(jid),
+    isGroup,
+    isChannel,
+    groupParticipantsCount,
+    channelSubscribers: Number(channel?.subscribers || 0),
+    channelIsAdmin: Boolean(channel?.isAdmin),
+    channelFollowing: Boolean(channel?.following ?? true),
+    online: Boolean(pres?.online && Date.now() - (pres?.updatedAt || 0) < 180_000),
+    lastSeen: Number(pres?.lastSeen || 0),
+    isBlocked,
+    pinned: Boolean(chat?.pinned),
+    muted: Boolean(chat?.muted),
+    archived: Boolean(chat?.archived),
+    mediaCount: sharedMedia.length,
+    sharedMedia,
+    commonGroups: commonGroups.slice(0, 12),
+  });
 });
 
 app.post("/api/contacts/sync", requireAuth, (req, res) => {
@@ -2113,6 +2519,7 @@ app.post("/api/chats/:jid/media", requireAuth, async (req, res) => {
         };
       }
     }
+    const requestedDuration = Number(req.body?.durationSeconds || 0);
     let content;
     let savedMime = rawMime;
     if (mediaType === "image") {
@@ -2122,13 +2529,26 @@ app.post("/api/chats/:jid/media", requireAuth, async (req, res) => {
       savedMime = rawMime || "video/mp4";
       content = { video: buffer, caption: caption || undefined, mimetype: savedMime };
     } else if (mediaType === "voice" || mediaType === "audio") {
-      const isOggOpus = rawMime.includes("ogg") || rawMime.includes("opus");
-      if (mediaType === "voice" && isOggOpus) {
-        savedMime = "audio/ogg; codecs=opus";
-        content = { audio: buffer, ptt: true, mimetype: savedMime };
+      if (mediaType === "voice") {
+        const prepared = await prepareWhatsAppVoiceBuffer(buffer, rawMime);
+        buffer = prepared.buffer;
+        savedMime = prepared.mimetype;
+        content = {
+          audio: buffer,
+          ptt: prepared.isOggOpus,
+          mimetype: savedMime,
+          seconds: requestedDuration > 0 ? requestedDuration : undefined,
+          waveform: prepared.isOggOpus ? buildVoiceWaveform(buffer, 64) : undefined,
+        };
       } else {
+        const isOggOpus = rawMime.includes("ogg") || rawMime.includes("opus");
         savedMime = rawMime || "audio/mp4";
-        content = { audio: buffer, ptt: requestedPtt && isOggOpus, mimetype: savedMime };
+        content = {
+          audio: buffer,
+          ptt: requestedPtt && isOggOpus,
+          mimetype: savedMime,
+          seconds: requestedDuration > 0 ? requestedDuration : undefined,
+        };
       }
     } else if (mediaType === "sticker") {
       savedMime = "image/webp";
@@ -2313,13 +2733,21 @@ app.post("/api/statuses", requireAuth, async (req, res) => {
     } else if (mediaType === "voice" || mediaType === "audio") {
       if (!base64) return res.status(400).json({ error: "Missing audio data." });
       buffer = Buffer.from(base64, "base64");
-      const isOggOpus = rawMime.includes("ogg") || rawMime.includes("opus");
-      if (mediaType === "voice" && isOggOpus) {
-        savedMime = "audio/ogg; codecs=opus";
-        content = { audio: buffer, ptt: true, mimetype: savedMime };
+      const reqDur = Number(req.body?.durationSeconds || 0);
+      if (mediaType === "voice") {
+        const prepared = await prepareWhatsAppVoiceBuffer(buffer, rawMime);
+        buffer = prepared.buffer;
+        savedMime = prepared.mimetype;
+        content = {
+          audio: buffer,
+          ptt: prepared.isOggOpus,
+          mimetype: savedMime,
+          seconds: reqDur > 0 ? reqDur : undefined,
+          waveform: prepared.isOggOpus ? buildVoiceWaveform(buffer, 64) : undefined,
+        };
       } else {
         savedMime = rawMime || "audio/mp4";
-        content = { audio: buffer, ptt: false, mimetype: savedMime };
+        content = { audio: buffer, ptt: false, mimetype: savedMime, seconds: reqDur > 0 ? reqDur : undefined };
       }
     } else {
       if (!text) return res.status(400).json({ error: "Status text cannot be empty." });
@@ -2336,6 +2764,7 @@ app.post("/api/statuses", requireAuth, async (req, res) => {
     const saved = recordMessage(sent);
     if (saved) {
       saved.backgroundColor = bgColor;
+      saved.font = font;
       if (mediaType === "audio" && text && !saved.text) saved.text = text;
       if (buffer && saved.id) {
         await saveBufferMedia(saved.id, buffer, savedMime, mediaType);
@@ -2348,6 +2777,40 @@ app.post("/api/statuses", requireAuth, async (req, res) => {
   } catch (err) {
     console.error("Failed to post status:", err?.message || err);
     res.status(500).json({ error: err?.message || "Failed to post status." });
+  }
+});
+
+app.post("/api/statuses/:id/reply", requireAuth, async (req, res) => {
+  if (!sock || connectionState !== "connected") {
+    return res.status(503).json({ error: "WhatsApp device is not linked." });
+  }
+  const statusId = decodeURIComponent(req.params.id);
+  const text = String(req.body?.text || "").trim().slice(0, 4000);
+  if (!text) return res.status(400).json({ error: "Reply text cannot be empty." });
+  const status = store.statuses.get(statusId);
+  if (!status || !status.senderJid) {
+    return res.status(404).json({ error: "Status not found." });
+  }
+  const targetJid = resolveCanonicalJid(status.senderJid);
+  const rawQuoted = rawMessages.get(`status@broadcast:${statusId}`) || rawMessages.get(statusId);
+  const quoted = rawQuoted?.key
+    ? rawQuoted
+    : {
+      key: {
+        remoteJid: "status@broadcast",
+        participant: targetJid,
+        id: statusId,
+        fromMe: false,
+      },
+      message: { conversation: status.text || status.mediaType || "Status" },
+    };
+  try {
+    const sent = await sendMessageSafe(targetJid, { text }, { quoted });
+    const saved = recordMessage(sent);
+    res.json({ ok: true, message: saved, jid: targetJid });
+  } catch (err) {
+    console.error("Failed to reply to status:", err?.message || err);
+    res.status(500).json({ error: err?.message || "Failed to reply to status." });
   }
 });
 

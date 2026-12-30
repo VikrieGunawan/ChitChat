@@ -21,9 +21,12 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
+import androidx.compose.material.icons.rounded.BrokenImage
 import androidx.compose.material.icons.rounded.Mood
 import androidx.compose.material.icons.rounded.StickyNote2
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -77,6 +80,7 @@ fun EmojiStickerPanel(
   onEmojiPicked: (String) -> Unit,
   onStickerPicked: (WaSticker) -> Unit,
   onAddStickerClick: () -> Unit,
+  onSyncStickers: (() -> Unit)? = null,
   onDeleteSticker: ((WaSticker) -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
@@ -136,6 +140,19 @@ fun EmojiStickerPanel(
         )
         Spacer(modifier = Modifier.weight(1f))
         if (selectedTab == 1) {
+          if (onSyncStickers != null) {
+            IconButton(
+              onClick = onSyncStickers,
+              modifier = Modifier.testTag("sync_stickers_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Sync,
+                contentDescription = "Sync stickers",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp),
+              )
+            }
+          }
           TextButton(
             onClick = onAddStickerClick,
             modifier = Modifier.testTag("add_sticker_webp_button"),
@@ -177,7 +194,7 @@ fun EmojiStickerPanel(
               .padding(horizontal = 24.dp),
           ) {
             Text(
-              text = "No stickers saved from your phone yet. Tap .webp above to add static or animated stickers.",
+              text = "Tap Sync to pull stickers from your WhatsApp chats, or tap .webp above to add stickers from your phone.",
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
               textAlign = TextAlign.Center,
@@ -207,13 +224,24 @@ fun EmojiStickerPanel(
                   )
                   .testTag("sticker_item_${sticker.id}"),
               ) {
-                if (!fullUrl.isNullOrBlank()) {
+                var failed by remember(fullUrl) { mutableStateOf(false) }
+                if (!fullUrl.isNullOrBlank() && !failed) {
                   AsyncImage(
                     model = fullUrl,
                     contentDescription = "Sticker",
                     contentScale = ContentScale.Fit,
+                    onError = { failed = true },
                     modifier = Modifier.padding(6.dp),
                   )
+                } else {
+                  Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                      imageVector = Icons.Rounded.BrokenImage,
+                      contentDescription = "Sticker unavailable",
+                      tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                      modifier = Modifier.size(24.dp),
+                    )
+                  }
                 }
               }
             }
