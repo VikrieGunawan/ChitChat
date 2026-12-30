@@ -478,12 +478,19 @@ class ChatViewModel(
       viewModelScope.launch {
         _messagesLoading.value = true
         if (jid.endsWith("@newsletter")) {
-          bridgeClient.fetchChannelMessages(cfg, jid).onSuccess { (channel, list) ->
-            if (channel != null) handleBridgeEvent(BridgeEvent.ChannelUpdated(channel))
-            val map = _messagesByJid.value.toMutableMap()
-            map[jid] = list
-            _messagesByJid.value = map
-          }
+          bridgeClient.fetchChannelMessages(cfg, jid)
+            .onSuccess { (channel, list, errorMsg) ->
+              if (channel != null) handleBridgeEvent(BridgeEvent.ChannelUpdated(channel))
+              val map = _messagesByJid.value.toMutableMap()
+              map[jid] = list
+              _messagesByJid.value = map
+              if (list.isEmpty() && errorMsg.isNotBlank()) {
+                _actionError.value = "Channel sync: $errorMsg"
+              }
+            }
+            .onFailure {
+              _actionError.value = it.localizedMessage ?: "Failed to sync channel messages."
+            }
         } else {
           bridgeClient.fetchMessages(cfg, jid).onSuccess { list ->
             val map = _messagesByJid.value.toMutableMap()
@@ -651,7 +658,14 @@ class ChatViewModel(
     }
   }
 
-  fun postWhatsAppStatus(text: String, backgroundColorHex: String) {
+  fun postWhatsAppStatus(
+    text: String,
+    backgroundColorHex: String,
+    mediaType: String = "text",
+    base64: String? = null,
+    mimeType: String? = null,
+    font: Int = 1,
+  ) {
     val cfg = bridgeConfig.value
     if (!cfg.isConfigured) {
       _actionError.value = "Link a WhatsApp bridge server first."
@@ -659,10 +673,22 @@ class ChatViewModel(
     }
     viewModelScope.launch {
       _isBusy.value = true
-      bridgeClient.postStatus(cfg, text, backgroundColorHex)
-        .onSuccess { status ->
+      bridgeClient.postStatus(
+        config = cfg,
+        text = text,
+        backgroundColor = backgroundColorHex,
+        mediaType = mediaType,
+        base64 = base64,
+        mimeType = mimeType,
+        font = font,
+      )
+        .onSuccess { (status, recipients) ->
           if (status != null) handleBridgeEvent(BridgeEvent.StatusItem(status))
-          _actionNotice.value = "WhatsApp status posted"
+          _actionNotice.value = if (recipients > 0) {
+            "Status sent to WhatsApp ($recipients contacts)"
+          } else {
+            "Status posted to WhatsApp"
+          }
         }
         .onFailure { _actionError.value = it.localizedMessage ?: "Failed to post status." }
       _isBusy.value = false

@@ -14,6 +14,9 @@ import makeWASocket, {
   downloadMediaMessage,
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
+  getContentType,
+  makeCacheableSignalKeyStore,
+  normalizeMessageContent,
   useMultiFileAuthState,
 } from "@whiskeysockets/baileys";
 
@@ -63,6 +66,50 @@ let socketReadyWaiters = [];
 
 const rawMessages = new Map();
 const avatarCache = new Map();
+const channelFetchCooldown = new Map();
+const channelLastError = new Map();
+
+function withTimeout(promise, ms, label = "Operation") {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+function getStatusJidList(maxCount = 400) {
+  const jids = new Set();
+  if (connectedUser?.id) {
+    const own = resolveCanonicalJid(connectedUser.id);
+    if (own && own.endsWith("@s.whatsapp.net")) jids.add(own);
+  }
+  for (const [jid] of store.chats.entries()) {
+    const canon = resolveCanonicalJid(jid);
+    if (canon && canon.endsWith("@s.whatsapp.net") && !isLidJid(canon)) {
+      jids.add(canon);
+      if (jids.size >= maxCount) break;
+    }
+  }
+  if (jids.size < maxCount) {
+    for (const [rawId] of store.contacts.entries()) {
+      const canon = resolveCanonicalJid(rawId);
+      if (canon && canon.endsWith("@s.whatsapp.net") && !isLidJid(canon)) {
+        jids.add(canon);
+        if (jids.size >= maxCount) break;
+      }
+    }
+  }
+  if (jids.size < maxCount) {
+    for (const [rawDigits] of store.phonebookNames.entries()) {
+      const d = canonicalDigits(rawDigits);
+      if (d && d.length >= 9 && d.length <= 15) {
+        jids.add(`${d}@s.whatsapp.net`);
+        if (jids.size >= maxCount) break;
+      }
+    }
+  }
+  return Array.from(jids);
+}
 
 const retryCounterMap = new Map();
 const msgRetryCounterCache = {
@@ -327,15 +374,19 @@ function broadcast(type, data) {
   }
 }
 
-function toTimestampMs(value) {
-  if (!value) return Date.now();
-  if (typeof value === "number") return value > 1e12 ? value : value * 1000;
+function toTimestampMs(value, fallback = 0) {
+  if (value === undefined || value === null || value === 0 || value === "") return fallback;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value <= 0) return fallback;
+    return value > 1e12 ? value : value * 1000;
+  }
   if (typeof value === "object" && typeof value.toNumber === "function") {
     const n = value.toNumber();
+    if (!Number.isFinite(n) || n <= 0) return fallback;
     return n > 1e12 ? n : n * 1000;
   }
   const n = Number(value);
-  if (!Number.isFinite(n)) return Date.now();
+  if (!Number.isFinite(n) || n <= 0) return fallback;
   return n > 1e12 ? n : n * 1000;
 }
 
@@ -587,10 +638,10 @@ async function hydrateChannelMetadata(jid) {
   if (typeof sock.newsletterMetadata !== "function") return store.channels.get(jid) || null;
   let meta = null;
   try {
-    meta = await sock.newsletterMetadata("jid", jid);
+    meta = await withTimeout(sock.newsletterMetadata("jid", jid), 8000, "newsletterMetadata");
   } catch {
     try {
-      meta = await sock.newsletterMetadata("direct", jid);
+      meta = await withTimeout(sock.newsletterMetadata("direct", jid), 6000, "newsletterMetadata direct");
     } catch {
       meta = null;
     }
@@ -632,43 +683,115 @@ async function hydrateChannelMetadata(jid) {
   return updated;
 }
 
-async function fetchChannelHistory(jid, count = 80) {
+function extractMessagesFromNewsletterRaw(raw, jid) {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw;
+  if (Array.isArray(raw?.messages)) return raw.messages;
+  if (Array.isArray(raw?.newsletter_messages)) return raw.newsletter_messages;
+  if (raw?.tag && Array.isArray(raw?.content)) {
+    const out = [];
+    const visit = (node) => {
+      if (!node || typeof node !== "object") return;
+      if (node.tag === "message") {
+        const attrs = node.attrs || {};
+        const plaintextNode = Array.isArray(node.content)
+          ? node.content.find((c) => c?.tag === "plaintext")
+          : null;
+        if (plaintextNode?.content) {
+          out.push({
+            key: {
+              remoteJid: jid,
+              id: String(attrs.server_id || attrs.id || `${Date.now()}_${out.length}`),
+              fromMe: false,
+            },
+            message: plaintextNode.content,
+            messageTimestamp: Number(attrs.t || 0) || Math.floor(Date.now() / 1000),
+          });
+        }
+        return;
+      }
+      if (Array.isArray(node.content)) {
+        for (const child of node.content) visit(child);
+      }
+    };
+    visit(raw);
+    return out;
+  }
+  return [];
+}
+
+async function fetchChannelHistory(jid, count = 30, { force = false } = {}) {
   if (!sock || connectionState !== "connected" || !isChannelJid(jid)) return [];
   if (typeof sock.newsletterFetchMessages !== "function") return [];
+  const now = Date.now();
+  const lastFetched = channelFetchCooldown.get(jid) || 0;
+  if (!force && now - lastFetched < 25_000) {
+    return store.messages.get(jid) || [];
+  }
+  channelFetchCooldown.set(jid, now);
+  const safeCount = Math.min(Math.max(Number(count) || 30, 5), 50);
   let raw = null;
-  try {
-    raw = await sock.newsletterFetchMessages(jid, count);
-  } catch {
+  let lastErr = null;
+  const attempts = [
+    () => sock.newsletterFetchMessages(jid, safeCount, 0, 0),
+    () => sock.newsletterFetchMessages(jid, safeCount),
+    () => sock.newsletterFetchMessages("jid", jid, safeCount),
+  ];
+  for (const run of attempts) {
     try {
-      raw = await sock.newsletterFetchMessages("jid", jid, count);
-    } catch {
-      return [];
+      raw = await withTimeout(run(), 8000, "newsletterFetchMessages");
+      if (raw) {
+        lastErr = null;
+        break;
+      }
+    } catch (err) {
+      lastErr = err;
     }
   }
-  const list = Array.isArray(raw)
-    ? raw
-    : Array.isArray(raw?.messages)
-      ? raw.messages
-      : Array.isArray(raw?.newsletter_messages)
-        ? raw.newsletter_messages
-        : [];
+  if (lastErr && !raw) {
+    const msg = lastErr?.message || String(lastErr);
+    channelLastError.set(jid, msg);
+    console.warn(`Channel fetch failed for ${jid}: ${msg}`);
+    return store.messages.get(jid) || [];
+  }
+  channelLastError.delete(jid);
+  const list = extractMessagesFromNewsletterRaw(raw, jid);
   const saved = [];
   for (const item of list) {
+    const msgContent = item?.message || item?.content || null;
+    if (!msgContent) continue;
+    let normalizedContent = msgContent;
+    if (typeof normalizeMessageContent === "function" && !(msgContent instanceof Uint8Array) && !Buffer.isBuffer(msgContent)) {
+      try {
+        normalizedContent = normalizeMessageContent(msgContent) || msgContent;
+      } catch {
+        normalizedContent = msgContent;
+      }
+    }
+    if (typeof normalizedContent === "object" && !Buffer.isBuffer(normalizedContent) && !(normalizedContent instanceof Uint8Array)) {
+      if (typeof getContentType === "function") {
+        const type = getContentType(normalizedContent);
+        if (!type && !normalizedContent.conversation) continue;
+      }
+    } else {
+      continue;
+    }
     const normalizedMsg = item?.key
-      ? item
+      ? { ...item, message: normalizedContent }
       : {
         key: {
           remoteJid: jid,
           id: String(item?.server_id || item?.id || `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
           fromMe: false,
         },
-        message: item?.message || item?.content || null,
-        messageTimestamp: item?.timestamp || item?.creation_time || item?.t || Date.now(),
+        message: normalizedContent,
+        messageTimestamp: item?.timestamp || item?.creation_time || item?.t || Math.floor(Date.now() / 1000),
       };
-    if (normalizedMsg.message) {
-      const rec = recordMessage(normalizedMsg, { isHistory: true });
-      if (rec) saved.push(rec);
-    }
+    const rec = recordMessage(normalizedMsg, { isHistory: true });
+    if (rec) saved.push(rec);
+  }
+  if (saved.length > 0) {
+    broadcast("chats_synced", buildDeduplicatedChats());
   }
   return saved;
 }
@@ -677,7 +800,7 @@ async function hydrateAllGroupsAndChannels() {
   if (!sock || connectionState !== "connected") return;
   try {
     if (typeof sock.groupFetchAllParticipating === "function") {
-      const groups = await sock.groupFetchAllParticipating();
+      const groups = await withTimeout(sock.groupFetchAllParticipating(), 15_000, "groupFetchAllParticipating");
       for (const [jid, meta] of Object.entries(groups || {})) {
         if (!isGroupJid(jid)) continue;
         const prev = store.chats.get(jid) || {
@@ -689,7 +812,7 @@ async function hydrateAllGroupsAndChannels() {
           lastMessage: "",
           lastSenderName: "",
           lastFromMe: false,
-          lastMessageAt: toTimestampMs(meta.creation),
+          lastMessageAt: toTimestampMs(meta.creation, 0),
           pinned: false,
           archived: false,
           muted: false,
@@ -707,9 +830,11 @@ async function hydrateAllGroupsAndChannels() {
     console.warn("Group metadata sync skipped:", err?.message || err);
   }
 
-  for (const jid of Array.from(store.channels.keys())) {
-    await hydrateChannelMetadata(jid);
-    await fetchChannelHistory(jid, 40);
+  for (const jid of Array.from(store.channels.keys()).slice(0, 20)) {
+    try {
+      await hydrateChannelMetadata(jid);
+    } catch {
+    }
   }
 }
 
@@ -721,17 +846,35 @@ function buildDeduplicatedChats() {
     if (!canonJid || isLidJid(canonJid) || isChannelJid(canonJid) || canonJid === "status@broadcast") {
       continue;
     }
+    const msgs = store.messages.get(canonJid) || [];
+    const hasHistory = Boolean(
+      (chat.lastMessage && String(chat.lastMessage).trim().length > 0) ||
+      msgs.length > 0 ||
+      chat.startedByUser === true ||
+      chat.pinned === true ||
+      chat.unreadCount > 0,
+    );
+    if (!chat.isGroup && !hasHistory) {
+      continue;
+    }
+    if (chat.isGroup && !hasHistory && !(chat.lastMessageAt > 0)) {
+      continue;
+    }
     const key = isGroupJid(canonJid) ? canonJid : canonicalDigits(phoneDigits(canonJid));
     if (!key) continue;
     const resolvedName = isGroupJid(canonJid)
       ? chat.name
       : displayNameForJid(canonJid, "", { allowFallback: false });
+    const latestMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
+    const effectiveTs = Math.max(Number(chat.lastMessageAt || 0), Number(latestMsg?.timestamp || 0));
     const existing = merged.get(key);
     const normalized = {
       ...chat,
       jid: canonJid,
       phone: isGroupJid(canonJid) ? phoneDigits(canonJid) : key,
       name: resolvedName,
+      lastMessage: (chat.lastMessage || latestMsg?.text || ""),
+      lastMessageAt: effectiveTs,
       avatarUrl: avatarEndpoint(canonJid),
       typing: now - (store.typing.get(canonJid) || 0) < 12000,
     };
@@ -745,6 +888,7 @@ function buildDeduplicatedChats() {
         archived: Boolean(existing.archived && normalized.archived),
         muted: Boolean(existing.muted || normalized.muted),
         typing: Boolean(existing.typing || normalized.typing),
+        startedByUser: Boolean(existing.startedByUser || normalized.startedByUser),
         lastMessage: (normalized.lastMessageAt || 0) >= (existing.lastMessageAt || 0) ? normalized.lastMessage : existing.lastMessage,
         lastSenderName: (normalized.lastMessageAt || 0) >= (existing.lastMessageAt || 0) ? normalized.lastSenderName : existing.lastSenderName,
         lastFromMe: (normalized.lastMessageAt || 0) >= (existing.lastMessageAt || 0) ? normalized.lastFromMe : existing.lastFromMe,
@@ -880,7 +1024,7 @@ function recordMessage(msg, { isHistory = false } = {}) {
   const parsed = extractMediaAndText(msg.message);
   if (!parsed.text && parsed.mediaType === "unknown") return null;
 
-  const timestamp = toTimestampMs(msg.messageTimestamp);
+  const timestamp = toTimestampMs(msg.messageTimestamp, Date.now());
   const fromMe = Boolean(key.fromMe);
   const senderJid = fromMe
     ? (connectedUser?.id || "me")
@@ -1148,20 +1292,34 @@ async function startSocket({ resetAuth = false } = {}) {
     lastError = "";
     broadcast("status", serverStatusPayload());
 
+    const cachedKeys = typeof makeCacheableSignalKeyStore === "function"
+      ? makeCacheableSignalKeyStore(state.keys, logger)
+      : state.keys;
+
     sock = makeWASocket({
       version,
-      auth: state,
+      auth: {
+        creds: state.creds,
+        keys: cachedKeys,
+      },
       logger,
       printQRInTerminal: false,
       markOnlineOnConnect: false,
-      syncFullHistory: true,
-      shouldSyncHistoryMessage: () => true,
+      syncFullHistory: false,
+      shouldSyncHistoryMessage: (msg) => msg?.syncType !== 4,
       shouldIgnoreJid: (jid) => !jid || jid === "broadcast",
+      defaultQueryTimeoutMs: 25_000,
+      connectTimeoutMs: 30_000,
+      keepAliveIntervalMs: 25_000,
+      retryRequestDelayMs: 1_500,
+      maxMsgRetryCount: 2,
       msgRetryCounterCache,
       getMessage: async (key) => {
-        const list = store.messages.get(resolveCanonicalJid(key?.remoteJid || "")) || [];
-        const match = list.find((m) => m.id === key?.id);
-        return match?.text ? { conversation: match.text } : undefined;
+        const msgId = key?.id;
+        if (!msgId) return undefined;
+        const raw = rawMessages.get(msgId) || rawMessages.get(`${resolveCanonicalJid(key?.remoteJid || "")}:${msgId}`);
+        if (raw?.message) return raw.message;
+        return undefined;
       },
       browser: Browsers.ubuntu("Chrome"),
     });
@@ -1697,8 +1855,10 @@ app.post("/api/chats/start", requireAuth, async (req, res) => {
     pinned: false,
     archived: false,
     muted: false,
+    startedByUser: true,
     avatarUrl: avatarEndpoint(jid),
   };
+  existing.startedByUser = true;
   if (!existing.isGroup) {
     existing.name = displayNameForJid(jid, providedName, { allowFallback: true });
   }
@@ -1711,12 +1871,39 @@ app.post("/api/chats/start", requireAuth, async (req, res) => {
 app.get("/api/chats/:jid/messages", requireAuth, async (req, res) => {
   const jid = resolveCanonicalJid(decodeURIComponent(req.params.jid));
   const limit = Math.min(Math.max(Number(req.query.limit || 200), 1), MAX_MESSAGES_PER_CHAT);
-  if (isChannelJid(jid)) {
-    await fetchChannelHistory(jid, 80);
-  }
   const list = (store.messages.get(jid) || []).slice(-limit);
   res.json({ messages: list });
 });
+
+async function resolveSendJid(jid) {
+  let target = resolveCanonicalJid(jid);
+  if (!isGroupJid(target) && !isChannelJid(target) && target !== "status@broadcast" && sock && typeof sock.onWhatsApp === "function") {
+    try {
+      const checked = await withTimeout(sock.onWhatsApp(phoneDigits(target)), 5000, "onWhatsApp");
+      if (Array.isArray(checked) && checked[0]?.exists && checked[0]?.jid) {
+        target = resolveCanonicalJid(checked[0].jid);
+      }
+    } catch {
+    }
+  }
+  return target;
+}
+
+async function sendMessageSafe(jid, content, options = {}) {
+  try {
+    return await withTimeout(sock.sendMessage(jid, content, options), 20_000, "sendMessage");
+  } catch (err) {
+    const code = err?.output?.statusCode || err?.data;
+    const msg = String(err?.message || "").toLowerCase();
+    const isBadReq = code === 400 || code === 406 || msg.includes("bad-request") || msg.includes("not-acceptable");
+    if (!isBadReq) throw err;
+    console.warn(`sendMessage bad-request for ${jid}, retrying cleanly without quote...`);
+    const retryJid = await resolveSendJid(jid);
+    const retryOpts = { ...options };
+    delete retryOpts.quoted;
+    return await withTimeout(sock.sendMessage(retryJid, content, retryOpts), 20_000, "sendMessage retry");
+  }
+}
 
 app.post("/api/chats/:jid/messages", requireAuth, async (req, res) => {
   if (!sock || connectionState !== "connected") {
@@ -1736,20 +1923,29 @@ app.post("/api/chats/:jid/messages", requireAuth, async (req, res) => {
   try {
     let options = {};
     if (replyToId) {
+      const rawQuoted = rawMessages.get(`${jid}:${replyToId}`) || rawMessages.get(replyToId);
       const target = (store.messages.get(jid) || []).find((m) => m.id === replyToId);
-      if (target) {
+      if (rawQuoted?.key) {
+        options = { quoted: rawQuoted };
+      } else if (target) {
         options = {
           quoted: {
-            key: { remoteJid: jid, id: target.id, fromMe: target.fromMe },
+            key: {
+              remoteJid: jid,
+              id: target.id,
+              fromMe: target.fromMe,
+              ...(isGroupJid(jid) && !target.fromMe && target.senderId ? { participant: target.senderId } : {}),
+            },
             message: { conversation: target.text },
           },
         };
       }
     }
-    const sent = await sock.sendMessage(jid, { text }, options);
+    const sent = await sendMessageSafe(jid, { text }, options);
     const saved = recordMessage(sent);
     res.json({ ok: true, message: saved });
   } catch (err) {
+    console.error("Failed to send message:", err?.message || err);
     res.status(500).json({ error: err?.message || "Failed to send message." });
   }
 });
@@ -1824,13 +2020,14 @@ app.post("/api/chats/:jid/media", requireAuth, async (req, res) => {
       savedMime = rawMime || "application/octet-stream";
       content = { document: buffer, mimetype: savedMime, fileName, caption: caption || undefined };
     }
-    const sent = await sock.sendMessage(jid, content, options);
+    const sent = await sendMessageSafe(jid, content, options);
     const saved = recordMessage(sent);
     if (saved?.id) {
       await saveBufferMedia(saved.id, buffer, savedMime, mediaType);
     }
     res.json({ ok: true, message: saved });
   } catch (err) {
+    console.error("Failed to send media:", err?.message || err);
     res.status(500).json({ error: err?.message || "Failed to send media." });
   }
 });
@@ -1968,43 +2165,112 @@ app.post("/api/statuses", requireAuth, async (req, res) => {
   if (!sock || connectionState !== "connected") {
     return res.status(503).json({ error: "WhatsApp device is not linked." });
   }
+  const mediaType = String(req.body?.mediaType || "text").trim().toLowerCase();
   const text = String(req.body?.text || "").trim().slice(0, 700);
-  const colorHex = String(req.body?.backgroundColor || "#006874").replace("#", "").slice(0, 6);
-  if (!text) return res.status(400).json({ error: "Status text cannot be empty." });
+  const rawHex = String(req.body?.backgroundColor || "#006874").replace("#", "").slice(0, 6);
+  const bgColor = `#${/^[0-9a-fA-F]{6}$/.test(rawHex) ? rawHex : "006874"}`;
+  const font = Math.min(Math.max(Number(req.body?.font || 1), 0), 5);
+  const base64 = String(req.body?.base64 || "").trim();
+  const rawMime = String(req.body?.mimetype || "").trim().toLowerCase();
+
+  const statusJidList = getStatusJidList(400);
+  if (statusJidList.length === 0) {
+    return res.status(400).json({ error: "No synced contacts available to receive status updates. Sync contacts first." });
+  }
+
   try {
-    const argb = parseInt(`ff${/^[0-9a-fA-F]{6}$/.test(colorHex) ? colorHex : "006874"}`, 16);
-    const sent = await sock.sendMessage(
-      "status@broadcast",
-      { text },
-      { backgroundColor: argb, font: 1 },
-    );
+    let content;
+    let buffer = null;
+    let savedMime = rawMime;
+
+    if (mediaType === "image") {
+      if (!base64) return res.status(400).json({ error: "Missing image data." });
+      buffer = Buffer.from(base64, "base64");
+      savedMime = rawMime || "image/jpeg";
+      content = { image: buffer, caption: text || undefined, mimetype: savedMime };
+    } else if (mediaType === "video") {
+      if (!base64) return res.status(400).json({ error: "Missing video data." });
+      buffer = Buffer.from(base64, "base64");
+      savedMime = rawMime || "video/mp4";
+      content = { video: buffer, caption: text || undefined, mimetype: savedMime };
+    } else if (mediaType === "voice" || mediaType === "audio") {
+      if (!base64) return res.status(400).json({ error: "Missing audio data." });
+      buffer = Buffer.from(base64, "base64");
+      const isOggOpus = rawMime.includes("ogg") || rawMime.includes("opus");
+      if (mediaType === "voice" && isOggOpus) {
+        savedMime = "audio/ogg; codecs=opus";
+        content = { audio: buffer, ptt: true, mimetype: savedMime };
+      } else {
+        savedMime = rawMime || "audio/mp4";
+        content = { audio: buffer, ptt: false, mimetype: savedMime };
+      }
+    } else {
+      if (!text) return res.status(400).json({ error: "Status text cannot be empty." });
+      content = { text };
+    }
+
+    const sendOptions = {
+      broadcast: true,
+      statusJidList,
+      backgroundColor: bgColor,
+      font,
+    };
+    const sent = await withTimeout(sock.sendMessage("status@broadcast", content, sendOptions), 25_000, "postStatus");
     const saved = recordMessage(sent);
-    res.json({ ok: true, status: saved });
+    if (saved) {
+      saved.backgroundColor = bgColor;
+      if (mediaType === "audio" && text && !saved.text) saved.text = text;
+      if (buffer && saved.id) {
+        await saveBufferMedia(saved.id, buffer, savedMime, mediaType);
+      }
+      store.statuses.set(saved.id, saved);
+      scheduleSave();
+      broadcast("status_item", saved);
+    }
+    res.json({ ok: true, status: saved, recipients: statusJidList.length });
   } catch (err) {
+    console.error("Failed to post status:", err?.message || err);
     res.status(500).json({ error: err?.message || "Failed to post status." });
   }
 });
 
 app.get("/api/channels", requireAuth, async (_req, res) => {
-  if (sock && connectionState === "connected") {
-    for (const ch of store.channels.values()) {
-      if (!ch.name || ch.name === "Channel" || ch.name === ch.jid.split("@")[0]) {
-        await hydrateChannelMetadata(ch.jid);
-      }
-    }
-  }
   const list = Array.from(store.channels.values())
     .map((ch) => ({ ...ch, avatarUrl: avatarEndpoint(ch.jid) }))
     .sort((a, b) => (b.lastPostAt || 0) - (a.lastPostAt || 0));
   res.json({ channels: list });
+  if (sock && connectionState === "connected") {
+    for (const ch of store.channels.values()) {
+      if (!ch.name || ch.name === "Channel" || ch.name === ch.jid.split("@")[0]) {
+        void hydrateChannelMetadata(ch.jid);
+      }
+    }
+  }
 });
 
 app.get("/api/channels/:jid/messages", requireAuth, async (req, res) => {
   const jid = resolveCanonicalJid(decodeURIComponent(req.params.jid));
-  const channel = await hydrateChannelMetadata(jid);
-  await fetchChannelHistory(jid, 100);
+  const cachedMessages = (store.messages.get(jid) || []).slice(-MAX_MESSAGES_PER_CHAT);
+  const cachedChannel = store.channels.get(jid) || null;
+  const force = req.query.force === "1";
+
+  let channel = cachedChannel;
+  if (sock && connectionState === "connected") {
+    try {
+      const [meta] = await Promise.all([
+        hydrateChannelMetadata(jid),
+        fetchChannelHistory(jid, 30, { force }),
+      ]);
+      if (meta) channel = meta;
+    } catch {
+    }
+  }
   const messages = (store.messages.get(jid) || []).slice(-MAX_MESSAGES_PER_CHAT);
-  res.json({ channel, messages });
+  res.json({
+    channel: channel || cachedChannel,
+    messages,
+    error: channelLastError.get(jid) || "",
+  });
 });
 
 app.post("/api/channels/:jid/follow", requireAuth, async (req, res) => {

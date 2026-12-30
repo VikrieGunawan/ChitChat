@@ -418,7 +418,9 @@ private fun AuthenticatedApp(
                   channels = waChannels,
                   ownDisplayName = bridgeStatus.user?.name ?: ownDirectory?.displayName.orEmpty(),
                   bridgeState = bridgeStatus.state,
-                  onPostStatus = vm::postWhatsAppStatus,
+                  onPostStatus = { text, bg, mediaType, base64, mimeType, font ->
+                    vm.postWhatsAppStatus(text, bg, mediaType, base64, mimeType, font)
+                  },
                   onReplyToStatus = { status ->
                     vm.selectChat(status.senderJid)
                     navController.navigate("conversation/${Uri.encode(status.senderJid)}")

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -46,7 +47,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -91,6 +94,24 @@ fun ChatsScreen(
   modifier: Modifier = Modifier,
 ) {
   var actionTarget by remember { mutableStateOf<WaChat?>(null) }
+  val listState = rememberLazyListState()
+  var lastTopJid by remember { mutableStateOf(chats.firstOrNull()?.jid) }
+  var lastTopTimestamp by remember { mutableLongStateOf(chats.firstOrNull()?.lastMessageAt ?: 0L) }
+
+  LaunchedEffect(chatFilter, searchQuery) {
+    listState.scrollToItem(0)
+  }
+
+  val currentTop = chats.firstOrNull()
+  LaunchedEffect(currentTop?.jid, currentTop?.lastMessageAt) {
+    val top = currentTop ?: return@LaunchedEffect
+    val changed = top.jid != lastTopJid || top.lastMessageAt > lastTopTimestamp
+    if (changed && listState.firstVisibleItemIndex <= 1) {
+      listState.scrollToItem(0)
+    }
+    lastTopJid = top.jid
+    lastTopTimestamp = top.lastMessageAt
+  }
 
   val target = actionTarget
   if (target != null) {
@@ -288,6 +309,7 @@ fun ChatsScreen(
       }
       else -> {
         LazyColumn(
+          state = listState,
           modifier = Modifier.fillMaxSize(),
           contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
           verticalArrangement = Arrangement.spacedBy(4.dp),

@@ -165,10 +165,11 @@ class BridgeClient {
   suspend fun fetchChannelMessages(
     config: BridgeConfig,
     jid: String,
-  ): Result<Pair<WaChannel?, List<WaMessage>>> = requestJson(
+    force: Boolean = false,
+  ): Result<Triple<WaChannel?, List<WaMessage>, String>> = requestJson(
     config = config,
     method = "GET",
-    path = "/api/channels/${encodeSegment(jid)}/messages",
+    path = "/api/channels/${encodeSegment(jid)}/messages${if (force) "?force=1" else ""}",
   ).mapCatching { json ->
     val ch = json.optJSONObject("channel")?.let { parseChannel(it) }
     val arr = json.optJSONArray("messages") ?: JSONArray()
@@ -177,7 +178,7 @@ class BridgeClient {
         add(parseMessage(arr.getJSONObject(i)))
       }
     }
-    ch to messages
+    Triple(ch, messages, json.optString("error").orEmpty())
   }
 
   suspend fun sendMessage(
@@ -298,14 +299,27 @@ class BridgeClient {
     config: BridgeConfig,
     text: String,
     backgroundColor: String,
-  ): Result<WaStatus?> = requestJson(
+    mediaType: String = "text",
+    base64: String? = null,
+    mimeType: String? = null,
+    font: Int = 1,
+  ): Result<Pair<WaStatus?, Int>> = requestJson(
     config = config,
     method = "POST",
     path = "/api/statuses",
-    body = JSONObject()
-      .put("text", text)
-      .put("backgroundColor", backgroundColor),
-  ).mapCatching { json -> json.optJSONObject("status")?.let { parseStatusItem(it) } }
+    body = JSONObject().apply {
+      put("mediaType", mediaType)
+      put("text", text)
+      put("backgroundColor", backgroundColor)
+      put("font", font)
+      if (!base64.isNullOrBlank()) put("base64", base64)
+      if (!mimeType.isNullOrBlank()) put("mimetype", mimeType)
+    },
+  ).mapCatching { json ->
+    val status = json.optJSONObject("status")?.let { parseStatusItem(it) }
+    val recipients = json.optInt("recipients", 0)
+    status to recipients
+  }
 
   suspend fun fetchChannels(config: BridgeConfig): Result<List<WaChannel>> = requestJson(
     config = config,
