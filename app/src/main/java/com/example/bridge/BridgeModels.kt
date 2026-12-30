@@ -100,6 +100,7 @@ data class WaStatus(
   val text: String,
   val mediaType: String = "text",
   val mediaUrl: String? = null,
+  val avatarUrl: String? = null,
   val backgroundColor: String = "#006874",
   val timestamp: Long = 0L,
   val fromMe: Boolean = false,

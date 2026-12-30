@@ -17,6 +17,16 @@ import makeWASocket, {
   useMultiFileAuthState,
 } from "@whiskeysockets/baileys";
 
+process.on("unhandledRejection", (reason) => {
+  const msg = reason?.message || String(reason || "unknown");
+  console.warn("Ignored unhandledRejection:", msg);
+});
+
+process.on("uncaughtException", (err) => {
+  const msg = err?.message || String(err || "unknown");
+  console.warn("Ignored uncaughtException:", msg);
+});
+
 const PORT = Number(process.env.PORT || 3000);
 const BRIDGE_API_KEY = (process.env.BRIDGE_API_KEY || "").trim();
 const AUTH_DIR = path.resolve(process.env.AUTH_DIR || "./auth_info");
@@ -24,8 +34,8 @@ const STORE_FILE = path.resolve(process.env.STORE_FILE || "./bridge-store.json")
 const MEDIA_DIR = path.resolve(process.env.MEDIA_DIR || "./media");
 const STICKER_DIR = path.join(MEDIA_DIR, "stickers");
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "*").trim();
-const MAX_MESSAGES_PER_CHAT = 500;
-const MAX_STICKERS = 300;
+const MAX_MESSAGES_PER_CHAT = 200;
+const MAX_STICKERS = 200;
 const MAX_CALLS = 500;
 
 fs.mkdirSync(MEDIA_DIR, { recursive: true });
@@ -54,6 +64,17 @@ let socketReadyWaiters = [];
 const rawMessages = new Map();
 const avatarCache = new Map();
 
+const retryCounterMap = new Map();
+const msgRetryCounterCache = {
+  get: (key) => retryCounterMap.get(key),
+  set: (key, value) => {
+    if (retryCounterMap.size > 4000) retryCounterMap.clear();
+    retryCounterMap.set(key, value);
+  },
+  del: (key) => retryCounterMap.delete(key),
+  flushAll: () => retryCounterMap.clear(),
+};
+
 const store = {
   chats: new Map(),
   messages: new Map(),
@@ -62,6 +83,7 @@ const store = {
   calls: [],
   contacts: new Map(),
   phonebookNames: new Map(),
+  lidToPhone: new Map(),
   stickers: new Map(),
   mediaFiles: new Map(),
   typing: new Map(),
@@ -75,8 +97,26 @@ function stripDevice(jid) {
   return server ? `${cleanUser}@${server}` : cleanUser;
 }
 
+function isLidJid(jid) {
+  return String(jid || "").endsWith("@lid");
+}
+
+function isGroupJid(jid) {
+  return String(jid || "").endsWith("@g.us");
+}
+
+function isChannelJid(jid) {
+  return String(jid || "").endsWith("@newsletter");
+}
+
 function phoneDigits(jidOrPhone) {
   return stripDevice(jidOrPhone).split("@")[0].replace(/[^\d]/g, "");
+}
+
+function canonicalDigits(raw) {
+  const d = String(raw || "").replace(/[^\d]/g, "");
+  if (d.startsWith("0") && d.length >= 9) return `62${d.slice(1)}`;
+  return d;
 }
 
 function normalizePhoneVariants(phoneRaw) {
@@ -92,20 +132,69 @@ function normalizePhoneVariants(phoneRaw) {
 }
 
 function normalizePhoneToJid(phoneRaw) {
-  const digits = String(phoneRaw || "").replace(/[^\d]/g, "");
+  const digits = canonicalDigits(phoneRaw);
   if (digits.length < 7 || digits.length > 15) return null;
-  const normalized = digits.startsWith("0") ? `62${digits.slice(1)}` : digits;
-  return `${normalized}@s.whatsapp.net`;
+  return `${digits}@s.whatsapp.net`;
+}
+
+function registerLidMapping(lidRaw, phoneRaw) {
+  const lid = stripDevice(lidRaw);
+  const phone = stripDevice(phoneRaw);
+  if (!lid || !phone) return;
+  if (isLidJid(lid) && phone.endsWith("@s.whatsapp.net")) {
+    store.lidToPhone.set(lid, phone);
+  } else if (isLidJid(phone) && lid.endsWith("@s.whatsapp.net")) {
+    store.lidToPhone.set(phone, lid);
+  }
+}
+
+function resolveCanonicalJid(jidRaw) {
+  const clean = stripDevice(jidRaw);
+  if (!clean) return "";
+  if (isLidJid(clean)) {
+    const mapped = store.lidToPhone.get(clean);
+    return mapped || clean;
+  }
+  if (clean.endsWith("@s.whatsapp.net")) {
+    const digits = canonicalDigits(clean.split("@")[0]);
+    if (digits) return `${digits}@s.whatsapp.net`;
+  }
+  return clean;
 }
 
 function avatarEndpoint(jid) {
   return `/api/avatar/${encodeURIComponent(jid)}`;
 }
 
+function pruneUnmappedLidData() {
+  for (const [jid] of Array.from(store.chats.entries())) {
+    if (isLidJid(jid)) {
+      const mapped = store.lidToPhone.get(jid);
+      if (mapped && !store.chats.has(mapped)) {
+        const old = store.chats.get(jid);
+        old.jid = mapped;
+        old.phone = phoneDigits(mapped);
+        old.avatarUrl = avatarEndpoint(mapped);
+        store.chats.set(mapped, old);
+      }
+      store.chats.delete(jid);
+    }
+  }
+  for (const [id, c] of Array.from(store.contacts.entries())) {
+    if (isLidJid(id)) {
+      if (c?.phoneNumber) registerLidMapping(id, c.phoneNumber.includes("@") ? c.phoneNumber : `${canonicalDigits(c.phoneNumber)}@s.whatsapp.net`);
+      store.contacts.delete(id);
+    }
+  }
+}
+
 function loadStore() {
   try {
     if (!fs.existsSync(STORE_FILE)) return;
     const raw = JSON.parse(fs.readFileSync(STORE_FILE, "utf8"));
+    for (const [lid, phone] of Object.entries(raw.lidToPhone || {})) {
+      if (lid && phone) store.lidToPhone.set(lid, phone);
+    }
     for (const item of raw.chats || []) store.chats.set(item.jid, item);
     for (const [jid, list] of Object.entries(raw.messages || {})) {
       store.messages.set(jid, Array.isArray(list) ? list.slice(-MAX_MESSAGES_PER_CHAT) : []);
@@ -117,12 +206,13 @@ function loadStore() {
       if (digits && name) store.phonebookNames.set(digits, name);
     }
     for (const item of raw.stickers || []) {
-      if (item?.id) store.stickers.set(item.id, item);
+      if (item?.id && item.savedByUser) store.stickers.set(item.id, item);
     }
     for (const [id, info] of Object.entries(raw.mediaFiles || {})) {
       if (id && info?.path && fs.existsSync(info.path)) store.mediaFiles.set(id, info);
     }
     if (Array.isArray(raw.calls)) store.calls = raw.calls.slice(0, MAX_CALLS);
+    pruneUnmappedLidData();
   } catch {
   }
 }
@@ -135,24 +225,32 @@ function scheduleSave() {
     try {
       const messagesObj = {};
       for (const [jid, list] of store.messages.entries()) {
-        messagesObj[jid] = list.slice(-MAX_MESSAGES_PER_CHAT);
+        if (!isLidJid(jid)) {
+          messagesObj[jid] = list.slice(-MAX_MESSAGES_PER_CHAT);
+        }
       }
       const phonebookObj = {};
       for (const [digits, name] of store.phonebookNames.entries()) {
         phonebookObj[digits] = name;
+      }
+      const lidObj = {};
+      for (const [lid, phone] of store.lidToPhone.entries()) {
+        lidObj[lid] = phone;
       }
       const mediaObj = {};
       for (const [id, info] of store.mediaFiles.entries()) {
         mediaObj[id] = info;
       }
       const payload = {
-        chats: Array.from(store.chats.values()),
+        chats: Array.from(store.chats.values()).filter((c) => !isLidJid(c.jid)),
         messages: messagesObj,
         statuses: Array.from(store.statuses.values()).slice(0, 150),
         channels: Array.from(store.channels.values()),
-        contacts: Array.from(store.contacts.values()),
+        contacts: Array.from(store.contacts.values()).filter((c) => !isLidJid(c.id)),
         phonebookNames: phonebookObj,
+        lidToPhone: lidObj,
         stickers: Array.from(store.stickers.values())
+          .filter((s) => s.savedByUser)
           .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
           .slice(0, MAX_STICKERS),
         mediaFiles: mediaObj,
@@ -161,7 +259,7 @@ function scheduleSave() {
       fs.writeFileSync(STORE_FILE, JSON.stringify(payload));
     } catch {
     }
-  }, 600);
+  }, 1500);
 }
 
 loadStore();
@@ -191,6 +289,7 @@ function requireAuth(req, res, next) {
 }
 
 function serverStatusPayload() {
+  const visibleChatsCount = buildDeduplicatedChats().length;
   return {
     state: connectionState,
     qrRaw,
@@ -198,11 +297,11 @@ function serverStatusPayload() {
     pairingCode,
     lastError,
     user: connectedUser,
-    chatsCount: store.chats.size,
+    chatsCount: visibleChatsCount,
     statusesCount: store.statuses.size,
     channelsCount: store.channels.size,
     callsCount: store.calls.length,
-    contactsCount: Math.max(store.contacts.size, store.phonebookNames.size),
+    contactsCount: buildDeduplicatedContacts().length,
     stickersCount: store.stickers.size,
   };
 }
@@ -241,7 +340,7 @@ function toTimestampMs(value) {
 }
 
 function lookupPhonebookName(jid) {
-  const digits = phoneDigits(jid);
+  const digits = phoneDigits(resolveCanonicalJid(jid));
   if (!digits) return "";
   for (const variant of normalizePhoneVariants(digits)) {
     const saved = store.phonebookNames.get(variant);
@@ -258,17 +357,17 @@ function isOwnNameCandidate(candidate) {
 }
 
 function displayNameForJid(jid, fallbackName = "", { allowFallback = true } = {}) {
-  const cleanJid = stripDevice(jid);
+  const cleanJid = resolveCanonicalJid(jid);
   if (!cleanJid) return "Contact";
 
-  if (cleanJid.endsWith("@newsletter")) {
+  if (isChannelJid(cleanJid)) {
     const ch = store.channels.get(cleanJid);
     if (ch?.name && ch.name !== "Channel") return ch.name;
     if (allowFallback && fallbackName && fallbackName !== "Channel") return fallbackName;
     return ch?.name || cleanJid.split("@")[0];
   }
 
-  if (cleanJid.endsWith("@g.us")) {
+  if (isGroupJid(cleanJid)) {
     const chat = store.chats.get(cleanJid);
     if (chat?.name && chat.name !== phoneDigits(cleanJid)) return chat.name;
     if (allowFallback && fallbackName) return fallbackName;
@@ -278,9 +377,8 @@ function displayNameForJid(jid, fallbackName = "", { allowFallback = true } = {}
   const savedPhoneName = lookupPhonebookName(cleanJid);
   if (savedPhoneName) return savedPhoneName;
 
-  const contact = store.contacts.get(cleanJid) || store.contacts.get(jid);
+  const contact = store.contacts.get(cleanJid) || store.contacts.get(stripDevice(jid));
   if (contact?.name && !isOwnNameCandidate(contact.name)) return contact.name;
-
   if (contact?.notify && !isOwnNameCandidate(contact.notify)) return contact.notify;
 
   const chat = store.chats.get(cleanJid);
@@ -301,14 +399,14 @@ function extForMime(mimetype, mediaType) {
   if (mime.includes("png")) return "png";
   if (mime.includes("jpeg") || mime.includes("jpg")) return "jpg";
   if (mime.includes("gif")) return "gif";
-  if (mime.includes("mp4")) return mediaType === "audio" ? "m4a" : "mp4";
-  if (mime.includes("webm")) return mediaType === "audio" ? "webm" : "webm";
   if (mime.includes("ogg") || mime.includes("opus")) return "ogg";
+  if (mime.includes("mp4")) return mediaType === "audio" || mediaType === "voice" ? "m4a" : "mp4";
+  if (mime.includes("webm")) return "webm";
   if (mime.includes("mpeg") || mime.includes("mp3")) return "mp3";
   if (mime.includes("pdf")) return "pdf";
   return mediaType === "image" ? "jpg"
     : mediaType === "video" ? "mp4"
-    : mediaType === "audio" ? "ogg"
+    : mediaType === "voice" || mediaType === "audio" ? "ogg"
     : "bin";
 }
 
@@ -334,6 +432,7 @@ function extractMediaAndText(message) {
     message.viewOnceMessage?.message ||
     message.viewOnceMessageV2?.message ||
     message.viewOnceMessageV2Extension?.message ||
+    message.documentWithCaptionMessage?.message ||
     message;
 
   if (inner.conversation) {
@@ -391,8 +490,8 @@ function extractMediaAndText(message) {
       sha256: inner.stickerMessage.fileSha256 ? Buffer.from(inner.stickerMessage.fileSha256).toString("hex") : null,
     };
   }
-  if (inner.documentMessage || inner.documentWithCaptionMessage?.message?.documentMessage) {
-    const doc = inner.documentMessage || inner.documentWithCaptionMessage.message.documentMessage;
+  if (inner.documentMessage) {
+    const doc = inner.documentMessage;
     return {
       text: doc.caption || doc.fileName || "Document",
       mediaType: "document",
@@ -438,47 +537,6 @@ function extractContextReply(message) {
   };
 }
 
-async function cacheStickerMessage(msg, parsed, timestamp) {
-  if (!msg || parsed.mediaType !== "sticker") return null;
-  const stickerKey = parsed.sha256 ? `stk_${parsed.sha256.slice(0, 24)}` : `stk_${safeId(msg.key?.id)}`;
-  const existing = store.stickers.get(stickerKey);
-  if (existing && store.mediaFiles.has(stickerKey)) return existing;
-
-  try {
-    const buffer = await downloadMediaMessage(
-      msg,
-      "buffer",
-      {},
-      { logger, reuploadRequest: sock?.updateMediaMessage },
-    );
-    if (!buffer || buffer.length === 0) return null;
-    const filePath = path.join(STICKER_DIR, `${stickerKey}.webp`);
-    fs.writeFileSync(filePath, buffer);
-    const meta = { path: filePath, mimetype: parsed.mimetype || "image/webp" };
-    store.mediaFiles.set(stickerKey, meta);
-    const entry = {
-      id: stickerKey,
-      url: `/api/media/${encodeURIComponent(stickerKey)}`,
-      mimetype: meta.mimetype,
-      timestamp,
-      fromMe: Boolean(msg.key?.fromMe),
-    };
-    store.stickers.set(stickerKey, entry);
-    if (store.stickers.size > MAX_STICKERS) {
-      const sorted = Array.from(store.stickers.values()).sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
-      while (store.stickers.size > MAX_STICKERS && sorted.length > 0) {
-        const drop = sorted.shift();
-        store.stickers.delete(drop.id);
-      }
-    }
-    scheduleSave();
-    broadcast("sticker_added", entry);
-    return entry;
-  } catch {
-    return null;
-  }
-}
-
 async function saveBufferMedia(id, buffer, mimetype, mediaType) {
   const ext = extForMime(mimetype, mediaType);
   const targetDir = mediaType === "sticker" ? STICKER_DIR : MEDIA_DIR;
@@ -507,62 +565,112 @@ async function ensureMediaFile(mediaId, jidHint) {
       { logger, reuploadRequest: sock.updateMediaMessage },
     );
     if (!buffer || buffer.length === 0) return null;
-    const saveId = parsed.mediaType === "sticker" && parsed.sha256
-      ? `stk_${parsed.sha256.slice(0, 24)}`
-      : mediaId;
-    const info = await saveBufferMedia(saveId, buffer, parsed.mimetype, parsed.mediaType);
-    if (saveId !== mediaId) {
-      store.mediaFiles.set(mediaId, info);
-    }
+    const info = await saveBufferMedia(mediaId, buffer, parsed.mimetype, parsed.mediaType);
     return info;
   } catch {
     return null;
   }
 }
 
-async function hydrateChannelMetadata(jid) {
-  if (!sock || !jid || !jid.endsWith("@newsletter")) return store.channels.get(jid) || null;
-  if (typeof sock.newsletterMetadata !== "function") return store.channels.get(jid) || null;
-  try {
-    const meta = await sock.newsletterMetadata("jid", jid);
-    if (!meta) return store.channels.get(jid) || null;
-    const prev = store.channels.get(jid) || {
-      jid,
-      name: jid.split("@")[0],
-      description: "",
-      subscribers: 0,
-      following: true,
-      lastPost: "",
-      lastPostAt: 0,
-      avatarUrl: avatarEndpoint(jid),
-      role: "SUBSCRIBER",
-      isAdmin: false,
-    };
-    const metaName = meta.thread_metadata?.name?.text || meta.name || prev.name;
-    const metaDesc = meta.thread_metadata?.description?.text || meta.description || prev.description;
-    const subs = Number(meta.thread_metadata?.subscribers_count ?? meta.subscribers ?? prev.subscribers ?? 0);
-    const role = String(meta.viewer_metadata?.role || meta.role || prev.role || "SUBSCRIBER").toUpperCase();
-    const isAdmin = role === "ADMIN" || role === "OWNER";
-    const picUrl = meta.thread_metadata?.picture?.url || meta.thread_metadata?.preview?.url || null;
-    if (picUrl) {
-      avatarCache.set(jid, { url: picUrl, expiresAt: Date.now() + 60 * 60 * 1000 });
-    }
-    const updated = {
-      ...prev,
-      name: metaName && metaName.trim() ? metaName.trim() : prev.name,
-      description: metaDesc || "",
-      subscribers: Number.isFinite(subs) ? subs : prev.subscribers,
-      role,
-      isAdmin,
-      avatarUrl: avatarEndpoint(jid),
-    };
-    store.channels.set(jid, updated);
-    scheduleSave();
-    broadcast("channel_update", updated);
-    return updated;
-  } catch {
-    return store.channels.get(jid) || null;
+function buildPictureUrl(picObj) {
+  if (!picObj) return null;
+  if (typeof picObj === "string" && picObj.startsWith("http")) return picObj;
+  if (typeof picObj.url === "string" && picObj.url.startsWith("http")) return picObj.url;
+  if (typeof picObj.direct_path === "string" && picObj.direct_path.startsWith("/")) {
+    return `https://pps.whatsapp.net${picObj.direct_path}`;
   }
+  return null;
+}
+
+async function hydrateChannelMetadata(jid) {
+  if (!sock || !isChannelJid(jid)) return store.channels.get(jid) || null;
+  if (typeof sock.newsletterMetadata !== "function") return store.channels.get(jid) || null;
+  let meta = null;
+  try {
+    meta = await sock.newsletterMetadata("jid", jid);
+  } catch {
+    try {
+      meta = await sock.newsletterMetadata("direct", jid);
+    } catch {
+      meta = null;
+    }
+  }
+  if (!meta) return store.channels.get(jid) || null;
+  const prev = store.channels.get(jid) || {
+    jid,
+    name: jid.split("@")[0],
+    description: "",
+    subscribers: 0,
+    following: true,
+    lastPost: "",
+    lastPostAt: 0,
+    avatarUrl: avatarEndpoint(jid),
+    role: "SUBSCRIBER",
+    isAdmin: false,
+  };
+  const metaName = meta.thread_metadata?.name?.text || meta.name || prev.name;
+  const metaDesc = meta.thread_metadata?.description?.text || meta.description || prev.description;
+  const subs = Number(meta.thread_metadata?.subscribers_count ?? meta.subscribers ?? prev.subscribers ?? 0);
+  const role = String(meta.viewer_metadata?.role || meta.role || prev.role || "SUBSCRIBER").toUpperCase();
+  const isAdmin = role === "ADMIN" || role === "OWNER";
+  const picUrl = buildPictureUrl(meta.thread_metadata?.picture) || buildPictureUrl(meta.thread_metadata?.preview);
+  if (picUrl) {
+    avatarCache.set(jid, { url: picUrl, expiresAt: Date.now() + 60 * 60 * 1000 });
+  }
+  const updated = {
+    ...prev,
+    name: metaName && String(metaName).trim() ? String(metaName).trim() : prev.name,
+    description: metaDesc || "",
+    subscribers: Number.isFinite(subs) ? subs : prev.subscribers,
+    role,
+    isAdmin,
+    avatarUrl: avatarEndpoint(jid),
+  };
+  store.channels.set(jid, updated);
+  scheduleSave();
+  broadcast("channel_update", updated);
+  return updated;
+}
+
+async function fetchChannelHistory(jid, count = 80) {
+  if (!sock || connectionState !== "connected" || !isChannelJid(jid)) return [];
+  if (typeof sock.newsletterFetchMessages !== "function") return [];
+  let raw = null;
+  try {
+    raw = await sock.newsletterFetchMessages(jid, count);
+  } catch {
+    try {
+      raw = await sock.newsletterFetchMessages("jid", jid, count);
+    } catch {
+      return [];
+    }
+  }
+  const list = Array.isArray(raw)
+    ? raw
+    : Array.isArray(raw?.messages)
+      ? raw.messages
+      : Array.isArray(raw?.newsletter_messages)
+        ? raw.newsletter_messages
+        : [];
+  const saved = [];
+  for (const item of list) {
+    const normalizedMsg = item?.key
+      ? item
+      : {
+        key: {
+          remoteJid: jid,
+          id: String(item?.server_id || item?.id || `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
+          fromMe: false,
+        },
+        message: item?.message || item?.content || null,
+        messageTimestamp: item?.timestamp || item?.creation_time || item?.t || Date.now(),
+      };
+    if (normalizedMsg.message) {
+      const rec = recordMessage(normalizedMsg, { isHistory: true });
+      if (rec) saved.push(rec);
+    }
+  }
+  return saved;
 }
 
 async function hydrateAllGroupsAndChannels() {
@@ -571,7 +679,7 @@ async function hydrateAllGroupsAndChannels() {
     if (typeof sock.groupFetchAllParticipating === "function") {
       const groups = await sock.groupFetchAllParticipating();
       for (const [jid, meta] of Object.entries(groups || {})) {
-        if (!jid.endsWith("@g.us")) continue;
+        if (!isGroupJid(jid)) continue;
         const prev = store.chats.get(jid) || {
           jid,
           name: meta.subject || "WhatsApp Group",
@@ -593,7 +701,7 @@ async function hydrateAllGroupsAndChannels() {
         store.chats.set(jid, prev);
       }
       scheduleSave();
-      broadcast("chats_synced", Array.from(store.chats.values()));
+      broadcast("chats_synced", buildDeduplicatedChats());
     }
   } catch (err) {
     console.warn("Group metadata sync skipped:", err?.message || err);
@@ -601,10 +709,98 @@ async function hydrateAllGroupsAndChannels() {
 
   for (const jid of Array.from(store.channels.keys())) {
     await hydrateChannelMetadata(jid);
+    await fetchChannelHistory(jid, 40);
   }
 }
 
+function buildDeduplicatedChats() {
+  const now = Date.now();
+  const merged = new Map();
+  for (const chat of store.chats.values()) {
+    const canonJid = resolveCanonicalJid(chat.jid);
+    if (!canonJid || isLidJid(canonJid) || isChannelJid(canonJid) || canonJid === "status@broadcast") {
+      continue;
+    }
+    const key = isGroupJid(canonJid) ? canonJid : canonicalDigits(phoneDigits(canonJid));
+    if (!key) continue;
+    const resolvedName = isGroupJid(canonJid)
+      ? chat.name
+      : displayNameForJid(canonJid, "", { allowFallback: false });
+    const existing = merged.get(key);
+    const normalized = {
+      ...chat,
+      jid: canonJid,
+      phone: isGroupJid(canonJid) ? phoneDigits(canonJid) : key,
+      name: resolvedName,
+      avatarUrl: avatarEndpoint(canonJid),
+      typing: now - (store.typing.get(canonJid) || 0) < 12000,
+    };
+    if (!existing) {
+      merged.set(key, normalized);
+    } else {
+      merged.set(key, {
+        ...existing,
+        unreadCount: Math.max(existing.unreadCount || 0, normalized.unreadCount || 0),
+        pinned: Boolean(existing.pinned || normalized.pinned),
+        archived: Boolean(existing.archived && normalized.archived),
+        muted: Boolean(existing.muted || normalized.muted),
+        typing: Boolean(existing.typing || normalized.typing),
+        lastMessage: (normalized.lastMessageAt || 0) >= (existing.lastMessageAt || 0) ? normalized.lastMessage : existing.lastMessage,
+        lastSenderName: (normalized.lastMessageAt || 0) >= (existing.lastMessageAt || 0) ? normalized.lastSenderName : existing.lastSenderName,
+        lastFromMe: (normalized.lastMessageAt || 0) >= (existing.lastMessageAt || 0) ? normalized.lastFromMe : existing.lastFromMe,
+        lastMessageAt: Math.max(existing.lastMessageAt || 0, normalized.lastMessageAt || 0),
+        name: existing.name !== existing.phone ? existing.name : normalized.name,
+      });
+    }
+  }
+  return Array.from(merged.values()).sort((a, b) => {
+    if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+    return (b.lastMessageAt || 0) - (a.lastMessageAt || 0);
+  });
+}
+
+function buildDeduplicatedContacts() {
+  const byDigits = new Map();
+  for (const [rawJid, c] of store.contacts.entries()) {
+    const canonJid = resolveCanonicalJid(rawJid);
+    if (!canonJid || isLidJid(canonJid) || isGroupJid(canonJid) || isChannelJid(canonJid) || canonJid === "status@broadcast") {
+      continue;
+    }
+    const digits = canonicalDigits(phoneDigits(canonJid));
+    if (!digits || digits.length < 7) continue;
+    const savedName = lookupPhonebookName(canonJid);
+    const waName = c?.name && !isOwnNameCandidate(c.name) ? c.name : "";
+    const waNotify = c?.notify && !isOwnNameCandidate(c.notify) ? c.notify : "";
+    const bestName = savedName || waName || waNotify || digits;
+    const isSaved = Boolean(savedName || waName);
+    const prev = byDigits.get(digits);
+    if (!prev || (isSaved && !prev.saved) || (prev.name === digits && bestName !== digits)) {
+      byDigits.set(digits, {
+        jid: `${digits}@s.whatsapp.net`,
+        phone: digits,
+        name: bestName,
+        saved: isSaved,
+        avatarUrl: avatarEndpoint(`${digits}@s.whatsapp.net`),
+      });
+    }
+  }
+  for (const [rawDigits, name] of store.phonebookNames.entries()) {
+    const digits = canonicalDigits(rawDigits);
+    if (!digits || digits.length < 7 || !name) continue;
+    const jid = `${digits}@s.whatsapp.net`;
+    byDigits.set(digits, {
+      jid,
+      phone: digits,
+      name,
+      saved: true,
+      avatarUrl: avatarEndpoint(jid),
+    });
+  }
+  return Array.from(byDigits.values()).sort((a, b) => a.name.localeCompare(b.name));
+}
+
 function refreshAllResolvedNames() {
+  pruneUnmappedLidData();
   for (const [jid, chat] of store.chats.entries()) {
     if (!chat.isGroup) {
       chat.name = displayNameForJid(jid, "", { allowFallback: false });
@@ -614,30 +810,59 @@ function refreshAllResolvedNames() {
   }
   for (const call of store.calls) {
     if (call.jid) {
-      call.name = displayNameForJid(call.jid, "", { allowFallback: false });
+      const canon = resolveCanonicalJid(call.jid);
+      call.jid = canon;
+      call.name = displayNameForJid(canon, "", { allowFallback: false });
+      call.avatarUrl = avatarEndpoint(canon);
     }
   }
   for (const [id, st] of store.statuses.entries()) {
     if (!st.fromMe && st.senderJid) {
-      st.senderName = displayNameForJid(st.senderJid, "", { allowFallback: false });
+      const canon = resolveCanonicalJid(st.senderJid);
+      st.senderJid = canon;
+      st.senderName = displayNameForJid(canon, "", { allowFallback: false });
+      st.avatarUrl = avatarEndpoint(canon);
       store.statuses.set(id, st);
     }
   }
   scheduleSave();
-  broadcast("chats_synced", Array.from(store.chats.values()));
+  broadcast("chats_synced", buildDeduplicatedChats());
+}
+
+function recordContactObject(c) {
+  if (!c?.id) return;
+  const rawId = stripDevice(c.id);
+  const rawLid = c.lid ? stripDevice(c.lid) : (isLidJid(rawId) ? rawId : "");
+  const rawPhone = c.phoneNumber
+    ? (String(c.phoneNumber).includes("@") ? stripDevice(c.phoneNumber) : `${canonicalDigits(c.phoneNumber)}@s.whatsapp.net`)
+    : (rawId.endsWith("@s.whatsapp.net") ? rawId : "");
+  if (rawLid && rawPhone) registerLidMapping(rawLid, rawPhone);
+  const canonId = resolveCanonicalJid(rawPhone || rawId);
+  if (!canonId || isLidJid(canonId) || isGroupJid(canonId) || isChannelJid(canonId)) return;
+  const prev = store.contacts.get(canonId) || { id: canonId };
+  const merged = { ...prev, ...c, id: canonId };
+  if (isOwnNameCandidate(merged.name)) delete merged.name;
+  if (isOwnNameCandidate(merged.notify)) delete merged.notify;
+  store.contacts.set(canonId, merged);
 }
 
 function recordMessage(msg, { isHistory = false } = {}) {
   const key = msg?.key || {};
-  const jid = stripDevice(key.remoteJid || "");
-  if (!jid) return null;
+  if (key.remoteJid && key.remoteJidAlt) registerLidMapping(key.remoteJid, key.remoteJidAlt);
+  if (key.participant && key.participantAlt) registerLidMapping(key.participant, key.participantAlt);
+
+  const rawRemote = stripDevice(key.remoteJid || "");
+  if (!rawRemote) return null;
+
+  const jid = rawRemote === "status@broadcast" ? rawRemote : resolveCanonicalJid(rawRemote);
+  if (!jid || (isLidJid(jid) && jid !== "status@broadcast")) return null;
 
   if (msg.message?.reactionMessage) {
     const reactKey = msg.message.reactionMessage.key;
     const emoji = msg.message.reactionMessage.text || "";
-    const targetJid = stripDevice(reactKey?.remoteJid || jid);
+    const targetJid = resolveCanonicalJid(reactKey?.remoteJid || jid);
     const targetId = reactKey?.id;
-    const actor = key.fromMe ? (connectedUser?.id || "me") : stripDevice(key.participant || jid);
+    const actor = key.fromMe ? (connectedUser?.id || "me") : resolveCanonicalJid(key.participant || jid);
     if (targetId && store.messages.has(targetJid)) {
       const list = store.messages.get(targetJid);
       const found = list.find((m) => m.id === targetId);
@@ -657,10 +882,12 @@ function recordMessage(msg, { isHistory = false } = {}) {
 
   const timestamp = toTimestampMs(msg.messageTimestamp);
   const fromMe = Boolean(key.fromMe);
-  const senderJid = fromMe ? (connectedUser?.id || "me") : stripDevice(key.participant || jid);
+  const senderJid = fromMe
+    ? (connectedUser?.id || "me")
+    : resolveCanonicalJid(key.participant || jid);
   const incomingPushName = !fromMe && msg.pushName && !isOwnNameCandidate(msg.pushName) ? msg.pushName : "";
 
-  if (!fromMe && incomingPushName && !jid.endsWith("@g.us") && !jid.endsWith("@newsletter")) {
+  if (!fromMe && incomingPushName && senderJid.endsWith("@s.whatsapp.net")) {
     const prevContact = store.contacts.get(senderJid) || { id: senderJid };
     if (!prevContact.notify) {
       prevContact.notify = incomingPushName;
@@ -672,29 +899,25 @@ function recordMessage(msg, { isHistory = false } = {}) {
   const msgId = key.id || `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
   if (parsed.hasMedia) {
+    if (rawMessages.size > 3000) rawMessages.clear();
     rawMessages.set(msgId, msg);
     rawMessages.set(`${jid}:${msgId}`, msg);
   }
 
   const mediaUrl = parsed.hasMedia
-    ? (parsed.mediaType === "sticker" && parsed.sha256
-      ? `/api/media/${encodeURIComponent(`stk_${parsed.sha256.slice(0, 24)}`)}?jid=${encodeURIComponent(jid)}`
-      : `/api/media/${encodeURIComponent(msgId)}?jid=${encodeURIComponent(jid)}`)
+    ? `/api/media/${encodeURIComponent(msgId)}?jid=${encodeURIComponent(jid)}`
     : null;
-
-  if (parsed.mediaType === "sticker") {
-    void cacheStickerMessage(msg, parsed, timestamp);
-  }
 
   if (jid === "status@broadcast") {
     const bgInt = msg.message?.extendedTextMessage?.backgroundArgb;
     const statusItem = {
       id: msgId,
       senderJid,
-      senderName,
+      senderName: fromMe ? (connectedUser?.name || "You") : senderName,
       text: parsed.text,
       mediaType: parsed.mediaType,
       mediaUrl,
+      avatarUrl: fromMe ? (connectedUser?.id ? avatarEndpoint(connectedUser.id) : null) : avatarEndpoint(senderJid),
       backgroundColor: typeof bgInt === "number" ? `#${(bgInt >>> 0).toString(16).padStart(8, "0").slice(2)}` : "#006874",
       timestamp,
       fromMe,
@@ -733,7 +956,7 @@ function recordMessage(msg, { isHistory = false } = {}) {
     store.messages.set(jid, list.slice(-MAX_MESSAGES_PER_CHAT));
   }
 
-  if (jid.endsWith("@newsletter")) {
+  if (isChannelJid(jid)) {
     const existing = store.channels.get(jid) || {
       jid,
       name: jid.split("@")[0],
@@ -766,7 +989,7 @@ function recordMessage(msg, { isHistory = false } = {}) {
     jid,
     name: displayNameForJid(jid, incomingPushName, { allowFallback: !fromMe }),
     phone: phoneDigits(jid),
-    isGroup: jid.endsWith("@g.us"),
+    isGroup: isGroupJid(jid),
     unreadCount: 0,
     lastMessage: "",
     lastSenderName: "",
@@ -801,14 +1024,15 @@ function recordMessage(msg, { isHistory = false } = {}) {
 
 function recordCallEntry(rawCall) {
   if (!rawCall) return null;
-  const fromJid = stripDevice(rawCall.from || rawCall.chatId || "");
-  const peerJid = stripDevice(rawCall.chatId || rawCall.from || "");
+  const fromJid = resolveCanonicalJid(rawCall.from || rawCall.chatId || "");
+  const peerJid = resolveCanonicalJid(rawCall.chatId || rawCall.from || "");
   if (!peerJid && !fromJid) return null;
   const id = rawCall.id || rawCall.callId || `${peerJid}_${toTimestampMs(rawCall.date || rawCall.timestamp)}`;
   const myDigits = phoneDigits(connectedUser?.id || "");
   const fromDigits = phoneDigits(fromJid);
   const isOutgoing = Boolean(rawCall.fromMe) || (myDigits && fromDigits && myDigits === fromDigits);
   const targetJid = isOutgoing ? peerJid : fromJid;
+  if (isLidJid(targetJid)) return null;
   const statusRaw = String(rawCall.status || rawCall.result || "missed").toLowerCase();
   const status = statusRaw.includes("reject") || statusRaw.includes("timeout") || statusRaw.includes("miss") || statusRaw === "canceled"
     ? "missed"
@@ -822,7 +1046,7 @@ function recordCallEntry(rawCall) {
     direction: isOutgoing ? "outgoing" : "incoming",
     status,
     timestamp: toTimestampMs(rawCall.date || rawCall.timestamp || rawCall.startTime),
-    isGroup: Boolean(rawCall.isGroup || targetJid.endsWith("@g.us")),
+    isGroup: Boolean(rawCall.isGroup || isGroupJid(targetJid)),
     avatarUrl: avatarEndpoint(targetJid),
   };
   const existingIdx = store.calls.findIndex((c) => c.id === id);
@@ -932,6 +1156,13 @@ async function startSocket({ resetAuth = false } = {}) {
       markOnlineOnConnect: false,
       syncFullHistory: true,
       shouldSyncHistoryMessage: () => true,
+      shouldIgnoreJid: (jid) => !jid || jid === "broadcast",
+      msgRetryCounterCache,
+      getMessage: async (key) => {
+        const list = store.messages.get(resolveCanonicalJid(key?.remoteJid || "")) || [];
+        const match = list.find((m) => m.id === key?.id);
+        return match?.text ? { conversation: match.text } : undefined;
+      },
       browser: Browsers.ubuntu("Chrome"),
     });
 
@@ -970,7 +1201,7 @@ async function startSocket({ resetAuth = false } = {}) {
         broadcast("status", serverStatusPayload());
         setTimeout(() => {
           void hydrateAllGroupsAndChannels();
-        }, 1200);
+        }, 1500);
       }
 
       if (connection === "close") {
@@ -1006,42 +1237,19 @@ async function startSocket({ resetAuth = false } = {}) {
     });
 
     sock.ev.on("contacts.upsert", (contacts) => {
-      for (const c of contacts || []) {
-        const cid = stripDevice(c?.id || "");
-        if (!cid) continue;
-        const prev = store.contacts.get(cid) || { id: cid };
-        store.contacts.set(cid, { ...prev, ...c, id: cid });
-        if (store.chats.has(cid)) {
-          const chat = store.chats.get(cid);
-          if (!chat.isGroup) chat.name = displayNameForJid(cid, "", { allowFallback: false });
-          store.chats.set(cid, chat);
-        }
-      }
-      scheduleSave();
+      for (const c of contacts || []) recordContactObject(c);
+      refreshAllResolvedNames();
     });
 
     sock.ev.on("contacts.update", (updates) => {
-      for (const c of updates || []) {
-        const cid = stripDevice(c?.id || "");
-        if (!cid) continue;
-        const prev = store.contacts.get(cid) || { id: cid };
-        store.contacts.set(cid, { ...prev, ...c, id: cid });
-        if (store.chats.has(cid)) {
-          const chat = store.chats.get(cid);
-          if (!chat.isGroup) {
-            chat.name = displayNameForJid(cid, "", { allowFallback: false });
-            store.chats.set(cid, chat);
-            broadcast("chat_update", chat);
-          }
-        }
-      }
-      scheduleSave();
+      for (const c of updates || []) recordContactObject(c);
+      refreshAllResolvedNames();
     });
 
     sock.ev.on("groups.upsert", (groups) => {
       for (const g of groups || []) {
         const jid = stripDevice(g?.id || "");
-        if (!jid.endsWith("@g.us")) continue;
+        if (!isGroupJid(jid)) continue;
         const prev = store.chats.get(jid) || {
           jid,
           name: g.subject || "WhatsApp Group",
@@ -1060,9 +1268,9 @@ async function startSocket({ resetAuth = false } = {}) {
         if (g.subject) prev.name = g.subject;
         prev.isGroup = true;
         store.chats.set(jid, prev);
-        broadcast("chat_update", prev);
       }
       scheduleSave();
+      broadcast("chats_synced", buildDeduplicatedChats());
     });
 
     sock.ev.on("groups.update", (updates) => {
@@ -1079,9 +1287,10 @@ async function startSocket({ resetAuth = false } = {}) {
 
     sock.ev.on("chats.upsert", (chats) => {
       for (const ch of chats || []) {
-        const jid = stripDevice(ch?.id || "");
-        if (!jid || jid === "status@broadcast") continue;
-        if (jid.endsWith("@newsletter")) {
+        if (ch?.lidJid && ch?.pnJid) registerLidMapping(ch.lidJid, ch.pnJid);
+        const jid = resolveCanonicalJid(ch?.id || "");
+        if (!jid || jid === "status@broadcast" || isLidJid(jid)) continue;
+        if (isChannelJid(jid)) {
           const prev = store.channels.get(jid) || {
             jid,
             name: ch.name || jid.split("@")[0],
@@ -1103,7 +1312,7 @@ async function startSocket({ resetAuth = false } = {}) {
           jid,
           name: displayNameForJid(jid, ch.name || "", { allowFallback: true }),
           phone: phoneDigits(jid),
-          isGroup: jid.endsWith("@g.us"),
+          isGroup: isGroupJid(jid),
           unreadCount: 0,
           lastMessage: "",
           lastSenderName: "",
@@ -1114,8 +1323,8 @@ async function startSocket({ resetAuth = false } = {}) {
           muted: false,
           avatarUrl: avatarEndpoint(jid),
         };
-        if (jid.endsWith("@g.us") && ch.name) prev.name = ch.name;
-        else if (!jid.endsWith("@g.us")) prev.name = displayNameForJid(jid, ch.name || "", { allowFallback: true });
+        if (isGroupJid(jid) && ch.name) prev.name = ch.name;
+        else if (!isGroupJid(jid)) prev.name = displayNameForJid(jid, ch.name || "", { allowFallback: true });
         prev.unreadCount = typeof ch.unreadCount === "number" ? Math.max(0, ch.unreadCount) : prev.unreadCount;
         prev.archived = Boolean(ch.archived ?? prev.archived);
         prev.pinned = Boolean(ch.pinned || prev.pinned);
@@ -1126,13 +1335,13 @@ async function startSocket({ resetAuth = false } = {}) {
         store.chats.set(jid, prev);
       }
       scheduleSave();
-      broadcast("chats_synced", Array.from(store.chats.values()));
+      broadcast("chats_synced", buildDeduplicatedChats());
     });
 
     sock.ev.on("chats.update", (updates) => {
       for (const ch of updates || []) {
-        const jid = stripDevice(ch?.id || "");
-        if (!jid || !store.chats.has(jid)) continue;
+        const jid = resolveCanonicalJid(ch?.id || "");
+        if (!jid || isLidJid(jid) || !store.chats.has(jid)) continue;
         const prev = store.chats.get(jid);
         if (typeof ch.unreadCount === "number") prev.unreadCount = Math.max(0, ch.unreadCount);
         if (typeof ch.archived === "boolean") prev.archived = ch.archived;
@@ -1149,16 +1358,12 @@ async function startSocket({ resetAuth = false } = {}) {
 
     sock.ev.on("messaging-history.set", ({ chats, contacts, messages, callLogRecords }) => {
       console.log(`History sync received: chats=${chats?.length || 0}, contacts=${contacts?.length || 0}, messages=${messages?.length || 0}, calls=${callLogRecords?.length || 0}`);
-      for (const c of contacts || []) {
-        const cid = stripDevice(c?.id || "");
-        if (!cid) continue;
-        const prev = store.contacts.get(cid) || { id: cid };
-        store.contacts.set(cid, { ...prev, ...c, id: cid });
-      }
+      for (const c of contacts || []) recordContactObject(c);
       for (const ch of chats || []) {
-        const jid = stripDevice(ch?.id || "");
-        if (!jid || jid === "status@broadcast") continue;
-        if (jid.endsWith("@newsletter")) {
+        if (ch?.lidJid && ch?.pnJid) registerLidMapping(ch.lidJid, ch.pnJid);
+        const jid = resolveCanonicalJid(ch?.id || "");
+        if (!jid || jid === "status@broadcast" || isLidJid(jid)) continue;
+        if (isChannelJid(jid)) {
           const prev = store.channels.get(jid) || {
             jid,
             name: ch.name || jid.split("@")[0],
@@ -1177,14 +1382,14 @@ async function startSocket({ resetAuth = false } = {}) {
           continue;
         }
         const prev = store.chats.get(jid);
-        const name = jid.endsWith("@g.us")
+        const name = isGroupJid(jid)
           ? (ch.name || prev?.name || "WhatsApp Group")
           : displayNameForJid(jid, ch.name || "", { allowFallback: true });
         store.chats.set(jid, {
           jid,
           name,
           phone: phoneDigits(jid),
-          isGroup: jid.endsWith("@g.us"),
+          isGroup: isGroupJid(jid),
           unreadCount: Math.max(0, Number(ch.unreadCount ?? prev?.unreadCount ?? 0)),
           lastMessage: prev?.lastMessage || "",
           lastSenderName: prev?.lastSenderName || "",
@@ -1211,15 +1416,17 @@ async function startSocket({ resetAuth = false } = {}) {
           isGroup: Boolean(rec.groupJid),
         });
       }
+      pruneUnmappedLidData();
       scheduleSave();
-      broadcast("chats_synced", Array.from(store.chats.values()));
+      broadcast("chats_synced", buildDeduplicatedChats());
     });
 
     sock.ev.on("messages.upsert", ({ messages, type }) => {
       for (const m of messages || []) {
         const saved = recordMessage(m, { isHistory: false });
-        const jid = stripDevice(m.key?.remoteJid || "");
-        if (saved && type === "notify" && !m.key?.fromMe && jid && jid !== "status@broadcast" && !jid.endsWith("@newsletter")) {
+        const rawJid = stripDevice(m.key?.remoteJid || "");
+        const jid = rawJid === "status@broadcast" ? rawJid : resolveCanonicalJid(rawJid);
+        if (saved && type === "notify" && !m.key?.fromMe && jid && jid !== "status@broadcast" && !isChannelJid(jid) && !isLidJid(jid)) {
           const chat = store.chats.get(jid);
           if (chat) {
             chat.unreadCount = (chat.unreadCount || 0) + 1;
@@ -1232,7 +1439,7 @@ async function startSocket({ resetAuth = false } = {}) {
 
     sock.ev.on("messages.update", (updates) => {
       for (const item of updates || []) {
-        const jid = stripDevice(item.key?.remoteJid || "");
+        const jid = resolveCanonicalJid(item.key?.remoteJid || "");
         const id = item.key?.id;
         if (!jid || !id || !store.messages.has(jid)) continue;
         const list = store.messages.get(jid);
@@ -1246,7 +1453,8 @@ async function startSocket({ resetAuth = false } = {}) {
     });
 
     sock.ev.on("presence.update", ({ id, presences }) => {
-      const cleanId = stripDevice(id);
+      const cleanId = resolveCanonicalJid(id);
+      if (isLidJid(cleanId)) return;
       const anyTyping = Object.values(presences || {}).some(
         (p) => p?.lastKnownPresence === "composing" || p?.lastKnownPresence === "recording",
       );
@@ -1343,7 +1551,7 @@ app.post("/api/session/logout", requireAuth, async (_req, res) => {
   store.statuses.clear();
   store.channels.clear();
   store.calls = [];
-  store.stickers.clear();
+  store.lidToPhone.clear();
   store.mediaFiles.clear();
   store.typing.clear();
   avatarCache.clear();
@@ -1358,13 +1566,18 @@ app.post("/api/session/logout", requireAuth, async (_req, res) => {
 });
 
 app.get("/api/avatar/:jid", requireAuth, async (req, res) => {
-  const jid = stripDevice(decodeURIComponent(req.params.jid));
+  const jid = resolveCanonicalJid(decodeURIComponent(req.params.jid));
   const cached = avatarCache.get(jid);
   if (cached && cached.expiresAt > Date.now()) {
     if (!cached.url) return res.status(404).end();
     return res.redirect(302, cached.url);
   }
   if (!sock || connectionState !== "connected") return res.status(404).end();
+  if (isChannelJid(jid)) {
+    await hydrateChannelMetadata(jid);
+    const chCached = avatarCache.get(jid);
+    if (chCached?.url) return res.redirect(302, chCached.url);
+  }
   try {
     const url = await sock.profilePictureUrl(jid, "image");
     if (url) {
@@ -1379,7 +1592,7 @@ app.get("/api/avatar/:jid", requireAuth, async (req, res) => {
 
 app.get("/api/media/:id", requireAuth, async (req, res) => {
   const id = decodeURIComponent(req.params.id);
-  const jidHint = req.query.jid ? stripDevice(String(req.query.jid)) : null;
+  const jidHint = req.query.jid ? resolveCanonicalJid(String(req.query.jid)) : null;
   const info = await ensureMediaFile(id, jidHint);
   if (!info?.path || !fs.existsSync(info.path)) {
     return res.status(404).json({ error: "Media unavailable." });
@@ -1391,6 +1604,7 @@ app.get("/api/media/:id", requireAuth, async (req, res) => {
 
 app.get("/api/stickers", requireAuth, (_req, res) => {
   const list = Array.from(store.stickers.values())
+    .filter((s) => s.savedByUser)
     .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
   res.json({ stickers: list });
 });
@@ -1409,6 +1623,7 @@ app.post("/api/stickers", requireAuth, async (req, res) => {
       mimetype: info.mimetype,
       timestamp: Date.now(),
       fromMe: true,
+      savedByUser: true,
     };
     store.stickers.set(id, entry);
     scheduleSave();
@@ -1419,39 +1634,15 @@ app.post("/api/stickers", requireAuth, async (req, res) => {
   }
 });
 
+app.delete("/api/stickers/:id", requireAuth, (req, res) => {
+  const id = decodeURIComponent(req.params.id);
+  store.stickers.delete(id);
+  scheduleSave();
+  res.json({ ok: true });
+});
+
 app.get("/api/contacts", requireAuth, (_req, res) => {
-  const merged = new Map();
-  for (const [jid, c] of store.contacts.entries()) {
-    if (!jid || jid.endsWith("@g.us") || jid.endsWith("@newsletter") || jid === "status@broadcast") continue;
-    const digits = phoneDigits(jid);
-    if (!digits) continue;
-    merged.set(digits, {
-      jid: stripDevice(jid),
-      phone: digits,
-      name: displayNameForJid(jid, c?.notify || "", { allowFallback: true }),
-      saved: Boolean(lookupPhonebookName(jid) || c?.name),
-      avatarUrl: avatarEndpoint(stripDevice(jid)),
-    });
-  }
-  for (const [digits, name] of store.phonebookNames.entries()) {
-    if (digits.startsWith("0")) continue;
-    if (!merged.has(digits)) {
-      const jid = `${digits}@s.whatsapp.net`;
-      merged.set(digits, {
-        jid,
-        phone: digits,
-        name,
-        saved: true,
-        avatarUrl: avatarEndpoint(jid),
-      });
-    } else {
-      const item = merged.get(digits);
-      item.name = name;
-      item.saved = true;
-    }
-  }
-  const list = Array.from(merged.values()).sort((a, b) => a.name.localeCompare(b.name));
-  res.json({ contacts: list });
+  res.json({ contacts: buildDeduplicatedContacts() });
 });
 
 app.post("/api/contacts/sync", requireAuth, (req, res) => {
@@ -1471,19 +1662,7 @@ app.post("/api/contacts/sync", requireAuth, (req, res) => {
 });
 
 app.get("/api/chats", requireAuth, (_req, res) => {
-  const now = Date.now();
-  const list = Array.from(store.chats.values())
-    .map((chat) => ({
-      ...chat,
-      name: chat.isGroup ? chat.name : displayNameForJid(chat.jid, "", { allowFallback: false }),
-      avatarUrl: avatarEndpoint(chat.jid),
-      typing: now - (store.typing.get(chat.jid) || 0) < 12000,
-    }))
-    .sort((a, b) => {
-      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
-      return (b.lastMessageAt || 0) - (a.lastMessageAt || 0);
-    });
-  res.json({ chats: list });
+  res.json({ chats: buildDeduplicatedChats() });
 });
 
 app.post("/api/chats/start", requireAuth, async (req, res) => {
@@ -1500,7 +1679,7 @@ app.post("/api/chats/start", requireAuth, async (req, res) => {
     try {
       const checked = await sock.onWhatsApp(digits);
       if (Array.isArray(checked) && checked[0]?.exists && checked[0]?.jid) {
-        jid = stripDevice(checked[0].jid);
+        jid = resolveCanonicalJid(checked[0].jid);
       }
     } catch {
     }
@@ -1530,16 +1709,10 @@ app.post("/api/chats/start", requireAuth, async (req, res) => {
 });
 
 app.get("/api/chats/:jid/messages", requireAuth, async (req, res) => {
-  const jid = stripDevice(decodeURIComponent(req.params.jid));
+  const jid = resolveCanonicalJid(decodeURIComponent(req.params.jid));
   const limit = Math.min(Math.max(Number(req.query.limit || 200), 1), MAX_MESSAGES_PER_CHAT);
-  if (jid.endsWith("@newsletter") && sock && connectionState === "connected" && typeof sock.newsletterFetchMessages === "function") {
-    try {
-      const fetched = await sock.newsletterFetchMessages("jid", jid, 80);
-      for (const m of fetched || []) {
-        recordMessage(m, { isHistory: true });
-      }
-    } catch {
-    }
+  if (isChannelJid(jid)) {
+    await fetchChannelHistory(jid, 80);
   }
   const list = (store.messages.get(jid) || []).slice(-limit);
   res.json({ messages: list });
@@ -1549,8 +1722,8 @@ app.post("/api/chats/:jid/messages", requireAuth, async (req, res) => {
   if (!sock || connectionState !== "connected") {
     return res.status(503).json({ error: "WhatsApp device is not linked." });
   }
-  const jid = stripDevice(decodeURIComponent(req.params.jid));
-  if (jid.endsWith("@newsletter")) {
+  const jid = resolveCanonicalJid(decodeURIComponent(req.params.jid));
+  if (isChannelJid(jid)) {
     const ch = store.channels.get(jid) || (await hydrateChannelMetadata(jid));
     if (!ch?.isAdmin) {
       return res.status(403).json({ error: "Only channel admins can send messages to this channel." });
@@ -1585,8 +1758,8 @@ app.post("/api/chats/:jid/media", requireAuth, async (req, res) => {
   if (!sock || connectionState !== "connected") {
     return res.status(503).json({ error: "WhatsApp device is not linked." });
   }
-  const jid = stripDevice(decodeURIComponent(req.params.jid));
-  if (jid.endsWith("@newsletter")) {
+  const jid = resolveCanonicalJid(decodeURIComponent(req.params.jid));
+  if (isChannelJid(jid)) {
     const ch = store.channels.get(jid) || (await hydrateChannelMetadata(jid));
     if (!ch?.isAdmin) {
       return res.status(403).json({ error: "Only channel admins can send media to this channel." });
@@ -1595,10 +1768,10 @@ app.post("/api/chats/:jid/media", requireAuth, async (req, res) => {
   const mediaType = String(req.body?.mediaType || "").toLowerCase();
   const base64 = String(req.body?.base64 || "").trim();
   const stickerId = req.body?.stickerId ? String(req.body.stickerId) : null;
-  const mimetype = String(req.body?.mimetype || "").trim();
+  const rawMime = String(req.body?.mimetype || "").trim().toLowerCase();
   const caption = String(req.body?.caption || "").trim().slice(0, 1024);
   const fileName = String(req.body?.fileName || "file").trim().slice(0, 120);
-  const ptt = Boolean(req.body?.ptt);
+  const requestedPtt = Boolean(req.body?.ptt);
   const replyToId = req.body?.replyToId ? String(req.body.replyToId) : null;
 
   let buffer = null;
@@ -1628,21 +1801,33 @@ app.post("/api/chats/:jid/media", requireAuth, async (req, res) => {
       }
     }
     let content;
+    let savedMime = rawMime;
     if (mediaType === "image") {
-      content = { image: buffer, caption: caption || undefined, mimetype: mimetype || "image/jpeg" };
+      savedMime = rawMime || "image/jpeg";
+      content = { image: buffer, caption: caption || undefined, mimetype: savedMime };
     } else if (mediaType === "video") {
-      content = { video: buffer, caption: caption || undefined, mimetype: mimetype || "video/mp4" };
+      savedMime = rawMime || "video/mp4";
+      content = { video: buffer, caption: caption || undefined, mimetype: savedMime };
     } else if (mediaType === "voice" || mediaType === "audio") {
-      content = { audio: buffer, ptt: mediaType === "voice" || ptt, mimetype: mimetype || (ptt || mediaType === "voice" ? "audio/ogg; codecs=opus" : "audio/mp4") };
+      const isOggOpus = rawMime.includes("ogg") || rawMime.includes("opus");
+      if (mediaType === "voice" && isOggOpus) {
+        savedMime = "audio/ogg; codecs=opus";
+        content = { audio: buffer, ptt: true, mimetype: savedMime };
+      } else {
+        savedMime = rawMime || "audio/mp4";
+        content = { audio: buffer, ptt: requestedPtt && isOggOpus, mimetype: savedMime };
+      }
     } else if (mediaType === "sticker") {
-      content = { sticker: buffer, mimetype: mimetype || "image/webp" };
+      savedMime = "image/webp";
+      content = { sticker: buffer, mimetype: savedMime };
     } else {
-      content = { document: buffer, mimetype: mimetype || "application/octet-stream", fileName, caption: caption || undefined };
+      savedMime = rawMime || "application/octet-stream";
+      content = { document: buffer, mimetype: savedMime, fileName, caption: caption || undefined };
     }
     const sent = await sock.sendMessage(jid, content, options);
     const saved = recordMessage(sent);
     if (saved?.id) {
-      await saveBufferMedia(saved.id, buffer, mimetype || content.mimetype, mediaType);
+      await saveBufferMedia(saved.id, buffer, savedMime, mediaType);
     }
     res.json({ ok: true, message: saved });
   } catch (err) {
@@ -1651,7 +1836,7 @@ app.post("/api/chats/:jid/media", requireAuth, async (req, res) => {
 });
 
 app.post("/api/chats/:jid/read", requireAuth, async (req, res) => {
-  const jid = stripDevice(decodeURIComponent(req.params.jid));
+  const jid = resolveCanonicalJid(decodeURIComponent(req.params.jid));
   const chat = store.chats.get(jid);
   if (chat) {
     chat.unreadCount = 0;
@@ -1675,7 +1860,7 @@ app.post("/api/chats/:jid/read", requireAuth, async (req, res) => {
 });
 
 app.post("/api/chats/:jid/typing", requireAuth, async (req, res) => {
-  const jid = stripDevice(decodeURIComponent(req.params.jid));
+  const jid = resolveCanonicalJid(decodeURIComponent(req.params.jid));
   if (sock && connectionState === "connected") {
     try {
       await sock.sendPresenceUpdate(req.body?.typing ? "composing" : "paused", jid);
@@ -1686,7 +1871,7 @@ app.post("/api/chats/:jid/typing", requireAuth, async (req, res) => {
 });
 
 app.patch("/api/chats/:jid", requireAuth, async (req, res) => {
-  const jid = stripDevice(decodeURIComponent(req.params.jid));
+  const jid = resolveCanonicalJid(decodeURIComponent(req.params.jid));
   const chat = store.chats.get(jid);
   if (!chat) return res.status(404).json({ error: "Chat not found." });
   if (typeof req.body?.pinned === "boolean") chat.pinned = req.body.pinned;
@@ -1713,7 +1898,7 @@ app.post("/api/messages/:id/react", requireAuth, async (req, res) => {
     return res.status(503).json({ error: "WhatsApp device is not linked." });
   }
   const messageId = decodeURIComponent(req.params.id);
-  const jid = stripDevice(String(req.body?.jid || ""));
+  const jid = resolveCanonicalJid(String(req.body?.jid || ""));
   const emoji = String(req.body?.emoji || "").slice(0, 16);
   const list = store.messages.get(jid) || [];
   const target = list.find((m) => m.id === messageId);
@@ -1743,7 +1928,7 @@ app.delete("/api/messages/:id", requireAuth, async (req, res) => {
     return res.status(503).json({ error: "WhatsApp device is not linked." });
   }
   const messageId = decodeURIComponent(req.params.id);
-  const jid = stripDevice(String(req.query?.jid || req.body?.jid || ""));
+  const jid = resolveCanonicalJid(String(req.query?.jid || req.body?.jid || ""));
   const list = store.messages.get(jid) || [];
   const idx = list.findIndex((m) => m.id === messageId);
   if (idx < 0) return res.status(404).json({ error: "Message not found." });
@@ -1763,9 +1948,18 @@ app.delete("/api/messages/:id", requireAuth, async (req, res) => {
 });
 
 app.get("/api/statuses", requireAuth, (_req, res) => {
-  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+  const cutoff = Date.now() - 48 * 60 * 60 * 1000;
   const list = Array.from(store.statuses.values())
     .filter((s) => (s.timestamp || 0) >= cutoff)
+    .map((s) => {
+      const canon = s.senderJid ? resolveCanonicalJid(s.senderJid) : s.senderJid;
+      return {
+        ...s,
+        senderJid: canon,
+        senderName: s.fromMe ? (connectedUser?.name || "You") : displayNameForJid(canon, s.senderName || "", { allowFallback: true }),
+        avatarUrl: canon && !isLidJid(canon) ? avatarEndpoint(canon) : null,
+      };
+    })
     .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
   res.json({ statuses: list });
 });
@@ -1800,22 +1994,15 @@ app.get("/api/channels", requireAuth, async (_req, res) => {
     }
   }
   const list = Array.from(store.channels.values())
+    .map((ch) => ({ ...ch, avatarUrl: avatarEndpoint(ch.jid) }))
     .sort((a, b) => (b.lastPostAt || 0) - (a.lastPostAt || 0));
   res.json({ channels: list });
 });
 
 app.get("/api/channels/:jid/messages", requireAuth, async (req, res) => {
-  const jid = stripDevice(decodeURIComponent(req.params.jid));
+  const jid = resolveCanonicalJid(decodeURIComponent(req.params.jid));
   const channel = await hydrateChannelMetadata(jid);
-  if (sock && connectionState === "connected" && typeof sock.newsletterFetchMessages === "function") {
-    try {
-      const fetched = await sock.newsletterFetchMessages("jid", jid, 100);
-      for (const m of fetched || []) {
-        recordMessage(m, { isHistory: true });
-      }
-    } catch {
-    }
-  }
+  await fetchChannelHistory(jid, 100);
   const messages = (store.messages.get(jid) || []).slice(-MAX_MESSAGES_PER_CHAT);
   res.json({ channel, messages });
 });
@@ -1824,7 +2011,7 @@ app.post("/api/channels/:jid/follow", requireAuth, async (req, res) => {
   if (!sock || connectionState !== "connected") {
     return res.status(503).json({ error: "WhatsApp device is not linked." });
   }
-  const jid = stripDevice(decodeURIComponent(req.params.jid));
+  const jid = resolveCanonicalJid(decodeURIComponent(req.params.jid));
   const follow = Boolean(req.body?.follow);
   try {
     if (follow && typeof sock.newsletterFollow === "function") {
@@ -1846,11 +2033,17 @@ app.post("/api/channels/:jid/follow", requireAuth, async (req, res) => {
 });
 
 app.get("/api/calls", requireAuth, (_req, res) => {
-  const calls = store.calls.map((c) => ({
-    ...c,
-    name: c.jid ? displayNameForJid(c.jid, "", { allowFallback: false }) : c.name,
-    avatarUrl: c.jid ? avatarEndpoint(c.jid) : null,
-  }));
+  const calls = store.calls
+    .filter((c) => !isLidJid(c.jid))
+    .map((c) => {
+      const canon = resolveCanonicalJid(c.jid);
+      return {
+        ...c,
+        jid: canon,
+        name: canon ? displayNameForJid(canon, "", { allowFallback: false }) : c.name,
+        avatarUrl: canon ? avatarEndpoint(canon) : null,
+      };
+    });
   res.json({ calls });
 });
 

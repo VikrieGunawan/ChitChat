@@ -42,12 +42,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
 import com.example.R
 import com.example.bridge.BridgeConnectionState
 import com.example.bridge.WaChannel
@@ -162,7 +164,12 @@ fun UpdatesScreen(
       textContentColor = Color.White,
       title = {
         Row(verticalAlignment = Alignment.CenterVertically) {
-          UserAvatar(name = viewing.senderName, photoUrl = null, size = 38.dp, cornerRadius = 14.dp)
+          UserAvatar(
+            name = viewing.senderName,
+            photoUrl = resolveMediaUrl(viewing.avatarUrl),
+            size = 38.dp,
+            cornerRadius = 14.dp,
+          )
           Spacer(modifier = Modifier.width(10.dp))
           Column {
             Text(text = viewing.senderName, style = MaterialTheme.typography.titleMedium)
@@ -175,18 +182,40 @@ fun UpdatesScreen(
         }
       },
       text = {
-        Box(
+        val statusMediaUrl = resolveMediaUrl(viewing.mediaUrl)
+        Column(
           modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 24.dp),
-          contentAlignment = Alignment.Center,
+            .padding(vertical = 12.dp),
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-          Text(
-            text = viewing.text,
-            style = MaterialTheme.typography.headlineSmall,
-            color = Color.White,
-            textAlign = TextAlign.Center,
-          )
+          if (viewing.mediaType == "image" && !statusMediaUrl.isNullOrBlank()) {
+            AsyncImage(
+              model = statusMediaUrl,
+              contentDescription = viewing.senderName,
+              contentScale = ContentScale.Fit,
+              modifier = Modifier
+                .fillMaxWidth()
+                .height(260.dp)
+                .clip(RoundedCornerShape(16.dp)),
+            )
+          }
+          if (viewing.text.isNotBlank()) {
+            Text(
+              text = viewing.text,
+              style = if (viewing.mediaType == "image") MaterialTheme.typography.bodyLarge else MaterialTheme.typography.headlineSmall,
+              color = Color.White,
+              textAlign = TextAlign.Center,
+            )
+          } else if (viewing.mediaType != "image") {
+            Text(
+              text = viewing.mediaType.replaceFirstChar { it.uppercase() },
+              style = MaterialTheme.typography.titleMedium,
+              color = Color.White,
+              textAlign = TextAlign.Center,
+            )
+          }
         }
       },
       confirmButton = {
@@ -282,7 +311,12 @@ fun UpdatesScreen(
               shape = RoundedCornerShape(20.dp),
               border = if (myLatestStatus != null) BorderStroke(2.5.dp, parseStatusColor(myLatestStatus.backgroundColor)) else null,
             ) {
-              UserAvatar(name = ownDisplayName.ifBlank { "You" }, photoUrl = null, size = 54.dp, cornerRadius = 18.dp)
+              UserAvatar(
+                name = ownDisplayName.ifBlank { "You" },
+                photoUrl = resolveMediaUrl(myLatestStatus?.avatarUrl),
+                size = 54.dp,
+                cornerRadius = 18.dp,
+              )
             }
             Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp)) {
               Box(contentAlignment = Alignment.Center) {
@@ -342,7 +376,12 @@ fun UpdatesScreen(
               shape = RoundedCornerShape(20.dp),
               border = BorderStroke(2.5.dp, parseStatusColor(status.backgroundColor)),
             ) {
-              UserAvatar(name = status.senderName, photoUrl = null, size = 48.dp, cornerRadius = 18.dp)
+              UserAvatar(
+                name = status.senderName,
+                photoUrl = resolveMediaUrl(status.avatarUrl),
+                size = 48.dp,
+                cornerRadius = 18.dp,
+              )
             }
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {

@@ -7,10 +7,6 @@ import android.content.Context
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -30,7 +26,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.automirrored.rounded.Reply
-import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DoneAll
@@ -70,7 +65,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.ChatPreferences
@@ -86,8 +80,6 @@ fun SettingsScreen(
   keyFingerprint: String,
   bridgeStatus: com.example.bridge.BridgeSessionStatus,
   preferences: ChatPreferences,
-  isOwner: Boolean,
-  isAdmin: Boolean,
   isBusy: Boolean,
   onOpenLinkedDevice: () -> Unit,
   onSaveProfile: (String, String, String) -> Unit,
@@ -103,8 +95,6 @@ fun SettingsScreen(
   onDirectReplyEnabledChange: (Boolean) -> Unit,
   onShowNotificationPreviewChange: (Boolean) -> Unit,
   onVibrateOnMessageChange: (Boolean) -> Unit,
-  onToggleAdminPanel: (Boolean) -> Unit,
-  onOpenAdminPanel: () -> Unit,
   onSignOut: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -112,7 +102,6 @@ fun SettingsScreen(
   var displayName by remember { mutableStateOf("") }
   var handle by remember { mutableStateOf("") }
   var statusText by remember { mutableStateOf("") }
-  val adminPanelEnabled = isAdmin && (privateProfile?.adminPanelEnabled == true)
 
   val notificationPermissionLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.RequestPermission(),
@@ -199,27 +188,11 @@ fun SettingsScreen(
         )
         Spacer(modifier = Modifier.width(14.dp))
         Column(modifier = Modifier.weight(1f)) {
-          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-              text = directory?.displayName ?: "Member",
-              style = MaterialTheme.typography.titleLarge,
-              color = MaterialTheme.colorScheme.onSurface,
-            )
-            if (isOwner || isAdmin) {
-              Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = if (isOwner) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer,
-              ) {
-                Text(
-                  text = stringResource(if (isOwner) R.string.admin_owner_badge else R.string.admin_role_badge),
-                  style = MaterialTheme.typography.labelSmall,
-                  fontWeight = FontWeight.SemiBold,
-                  color = if (isOwner) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSecondaryContainer,
-                  modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                )
-              }
-            }
-          }
+          Text(
+            text = directory?.displayName ?: "Member",
+            style = MaterialTheme.typography.titleLarge,
+            color = MaterialTheme.colorScheme.onSurface,
+          )
           if (!privateProfile?.email.isNullOrBlank()) {
             Text(
               text = privateProfile?.email.orEmpty(),
@@ -456,54 +429,6 @@ fun SettingsScreen(
         onCheckedChange = onDynamicColorChange,
         testTag = "dynamic_color_switch",
       )
-    }
-
-    if (isAdmin) {
-      SettingsCard(title = stringResource(R.string.admin_title)) {
-        SettingsToggleRow(
-          icon = Icons.Rounded.AdminPanelSettings,
-          title = stringResource(R.string.settings_admin_toggle),
-          subtitle = stringResource(R.string.settings_admin_toggle_desc),
-          checked = adminPanelEnabled,
-          onCheckedChange = onToggleAdminPanel,
-          testTag = "admin_panel_toggle_switch",
-        )
-        AnimatedVisibility(
-          visible = adminPanelEnabled,
-          enter = expandVertically() + fadeIn(),
-          exit = shrinkVertically(),
-        ) {
-          Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = MaterialTheme.colorScheme.primaryContainer,
-            modifier = Modifier
-              .fillMaxWidth()
-              .padding(top = 12.dp)
-              .clip(RoundedCornerShape(16.dp))
-              .clickable(onClick = onOpenAdminPanel)
-              .testTag("open_admin_panel_button"),
-          ) {
-            Row(
-              modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-              Text(
-                text = stringResource(R.string.settings_open_admin),
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onPrimaryContainer,
-              )
-              Icon(
-                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-              )
-            }
-          }
-        }
-      }
     }
 
     SettingsCard(title = stringResource(R.string.settings_about_section)) {

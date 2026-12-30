@@ -1,6 +1,8 @@
 package com.example.ui.components
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.Mood
 import androidx.compose.material.icons.rounded.StickyNote2
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -30,6 +33,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -65,6 +69,7 @@ private val emojiPalette = listOf(
   "🚀", "✈️", "🚗", "🏠", "📱", "💻", "📷", "🎧",
 )
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun EmojiStickerPanel(
   stickers: List<WaSticker>,
@@ -72,9 +77,35 @@ fun EmojiStickerPanel(
   onEmojiPicked: (String) -> Unit,
   onStickerPicked: (WaSticker) -> Unit,
   onAddStickerClick: () -> Unit,
+  onDeleteSticker: ((WaSticker) -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   var selectedTab by remember { mutableIntStateOf(0) }
+  var stickerToDelete by remember { mutableStateOf<WaSticker?>(null) }
+
+  val pending = stickerToDelete
+  if (pending != null && onDeleteSticker != null) {
+    AlertDialog(
+      onDismissRequest = { stickerToDelete = null },
+      title = { Text("Remove sticker") },
+      text = { Text("Remove this saved sticker from your phone collection?") },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            onDeleteSticker(pending)
+            stickerToDelete = null
+          },
+        ) {
+          Text("Remove", color = MaterialTheme.colorScheme.error)
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { stickerToDelete = null }) {
+          Text("Cancel")
+        }
+      },
+    )
+  }
 
   Surface(
     color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -118,7 +149,7 @@ fun EmojiStickerPanel(
 
       if (selectedTab == 0) {
         LazyVerticalGrid(
-          columns = GridCells.Adaptive(minSize = 42.dp),
+          columns = GridCells.Adaptive(minSize = 48.dp),
           contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
           modifier = Modifier
             .fillMaxWidth()
@@ -128,7 +159,7 @@ fun EmojiStickerPanel(
             Box(
               contentAlignment = Alignment.Center,
               modifier = Modifier
-                .size(44.dp)
+                .size(48.dp)
                 .clip(RoundedCornerShape(10.dp))
                 .clickable { onEmojiPicked(emoji) },
             ) {
@@ -146,7 +177,7 @@ fun EmojiStickerPanel(
               .padding(horizontal = 24.dp),
           ) {
             Text(
-              text = "No WhatsApp stickers synced yet. Sync chats with stickers or add a .webp sticker above.",
+              text = "No stickers saved from your phone yet. Tap .webp above to add static or animated stickers.",
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
               textAlign = TextAlign.Center,
@@ -170,7 +201,10 @@ fun EmojiStickerPanel(
                 modifier = Modifier
                   .aspectRatio(1f)
                   .clip(RoundedCornerShape(12.dp))
-                  .clickable { onStickerPicked(sticker) }
+                  .combinedClickable(
+                    onClick = { onStickerPicked(sticker) },
+                    onLongClick = { if (onDeleteSticker != null) stickerToDelete = sticker },
+                  )
                   .testTag("sticker_item_${sticker.id}"),
               ) {
                 if (!fullUrl.isNullOrBlank()) {

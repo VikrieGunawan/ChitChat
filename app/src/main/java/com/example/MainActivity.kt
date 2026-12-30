@@ -8,6 +8,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.Coil
+import coil.ImageLoader
+import coil.decode.ImageDecoderDecoder
 import com.example.notifications.ChatNotificationManager
 import com.example.ui.ChitChatRoot
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -17,6 +20,12 @@ class MainActivity : ComponentActivity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    Coil.setImageLoader(
+      ImageLoader.Builder(this)
+        .components { add(ImageDecoderDecoder.Factory()) }
+        .crossfade(false)
+        .build(),
+    )
     enableEdgeToEdge()
     ChatNotificationManager.ensureChannel(this)
     handleNotificationIntent(intent)

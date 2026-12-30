@@ -16,14 +16,12 @@ import com.example.bridge.WaMessage
 import com.example.bridge.WaStatus
 import com.example.bridge.WaSticker
 import com.example.bridge.PhoneContactsHelper
-import com.example.data.AdminMember
 import com.example.data.AppConfig
 import com.example.data.CallFilter
 import com.example.data.ChatFilter
 import com.example.data.ChatPreferences
 import com.example.data.ChitChatRepository
 import com.example.data.ConversationFlag
-import com.example.data.UiState
 import com.example.data.UserDirectory
 import com.example.data.UserPreferences
 import com.example.data.UserPrivate
@@ -32,7 +30,6 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -42,13 +39,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalCoroutinesApi::class)
 class ChatViewModel(
   private val repository: ChitChatRepository,
   private val bridgeClient: BridgeClient,
@@ -56,12 +49,6 @@ class ChatViewModel(
   private val appContext: Context,
   val currentUserId: String,
 ) : ViewModel() {
-
-  private val _isOwner = MutableStateFlow(repository.isOwnerUser())
-  val isOwner: StateFlow<Boolean> = _isOwner.asStateFlow()
-
-  private val _isAdmin = MutableStateFlow(repository.isOwnerUser())
-  val isAdmin: StateFlow<Boolean> = _isAdmin.asStateFlow()
 
   private val _actionError = MutableStateFlow<String?>(null)
   val actionError: StateFlow<String?> = _actionError.asStateFlow()
@@ -175,43 +162,11 @@ class ChatViewModel(
     }
   }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
 
-  val adminsState: StateFlow<UiState<List<AdminMember>>> = isAdmin
-    .flatMapLatest { allowed ->
-      if (!allowed) {
-        flowOf(UiState.Success(emptyList()))
-      } else {
-        repository.observeAdmins(currentUserId)
-          .map<List<AdminMember>, UiState<List<AdminMember>>> { UiState.Success(it) }
-          .catch { error ->
-            val root = unwrapFirestoreError(error) ?: throw error
-            emit(UiState.Error(root.message ?: "Failed to load admins"))
-          }
-      }
-    }
-    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
-
-  val adminUsersState: StateFlow<UiState<List<UserPrivate>>> = isAdmin
-    .flatMapLatest { allowed ->
-      if (!allowed) {
-        flowOf(UiState.Success(emptyList()))
-      } else {
-        repository.observeAllPrivateUsers(currentUserId)
-          .map<List<UserPrivate>, UiState<List<UserPrivate>>> { UiState.Success(it) }
-          .catch { error ->
-            val root = unwrapFirestoreError(error) ?: throw error
-            emit(UiState.Error(root.message ?: "Failed to load accounts"))
-          }
-      }
-    }
-    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
-
   init {
     viewModelScope.launch {
       val user = Firebase.auth.currentUser ?: return@launch
       repository.ensureUserProvisioned(user)
         .onFailure { _actionError.value = it.localizedMessage ?: "Failed to set up profile." }
-      _isOwner.value = repository.isOwnerUser(user)
-      _isAdmin.value = repository.checkAdminStatus(currentUserId)
       if (chatPreferences.value.showOnlineStatus) {
         repository.setPresence(true)
       }
@@ -633,6 +588,19 @@ class ChatViewModel(
     }
   }
 
+  fun deleteSticker(sticker: WaSticker) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) return
+    viewModelScope.launch {
+      bridgeClient.deleteSticker(cfg, sticker.id)
+        .onSuccess {
+          _waStickers.value = _waStickers.value.filterNot { it.id == sticker.id }
+          _actionNotice.value = "Sticker removed"
+        }
+        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to remove sticker." }
+    }
+  }
+
   fun toggleReaction(jid: String, message: WaMessage, emoji: String) {
     val cfg = bridgeConfig.value
     if (!cfg.isConfigured) return
@@ -805,56 +773,6 @@ class ChatViewModel(
     }
   }
 
-  fun toggleAdminPanel(enabled: Boolean) {
-    if (!isAdmin.value) return
-    viewModelScope.launch {
-      repository.setAdminPanelEnabled(enabled)
-        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to update setting." }
-    }
-  }
-
-  fun addAdmin(target: UserPrivate) {
-    if (!isOwner.value) return
-    viewModelScope.launch {
-      _isBusy.value = true
-      repository.addAdmin(target)
-        .onSuccess { _actionNotice.value = "${target.displayName} is now an Admin" }
-        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to promote admin." }
-      _isBusy.value = false
-    }
-  }
-
-  fun removeAdmin(targetUid: String, displayName: String) {
-    if (!isOwner.value) return
-    viewModelScope.launch {
-      _isBusy.value = true
-      repository.removeAdmin(targetUid)
-        .onSuccess { _actionNotice.value = "$displayName removed from Admin" }
-        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to remove admin." }
-      _isBusy.value = false
-    }
-  }
-
-  fun toggleUserSuspended(targetUid: String, suspended: Boolean) {
-    if (!isAdmin.value || targetUid == currentUserId) return
-    viewModelScope.launch {
-      repository.setUserSuspended(targetUid, suspended)
-        .onSuccess { _actionNotice.value = if (suspended) "Account suspended" else "Account restored" }
-        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to update account." }
-    }
-  }
-
-  fun saveAppConfig(announcement: String, maintenanceMode: Boolean) {
-    if (!isAdmin.value) return
-    viewModelScope.launch {
-      _isBusy.value = true
-      repository.updateAppConfig(announcement, maintenanceMode)
-        .onSuccess { _actionNotice.value = "App configuration saved" }
-        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to save configuration." }
-      _isBusy.value = false
-    }
-  }
-
   fun updatePresenceOnLifecycle(online: Boolean) {
     if (chatPreferences.value.showOnlineStatus) {
       viewModelScope.launch { repository.setPresence(online) }
@@ -866,14 +784,6 @@ class ChatViewModel(
       .filterIsInstance<FirebaseFirestoreException>()
       .firstOrNull()
     return firestoreError == null && error is CancellationException
-  }
-
-  private fun unwrapFirestoreError(error: Throwable): Throwable? {
-    val firestoreError = generateSequence(error) { it.cause }
-      .filterIsInstance<FirebaseFirestoreException>()
-      .firstOrNull()
-    if (firestoreError == null && error is CancellationException) return null
-    return firestoreError ?: error
   }
 
   private companion object {

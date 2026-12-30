@@ -156,6 +156,7 @@ fun ConversationScreen(
   onSendMessage: (String, WaMessage?) -> Unit,
   onSendMedia: (mediaType: String, base64: String?, stickerId: String?, mimeType: String?, caption: String?, fileName: String?, ptt: Boolean, replyTo: WaMessage?) -> Unit,
   onUploadAndSendSticker: (base64: String, replyTo: WaMessage?) -> Unit,
+  onDeleteSticker: ((WaSticker) -> Unit)? = null,
   onDeleteMessage: (String) -> Unit,
   onReact: (WaMessage, String) -> Unit,
   onToggleStar: (String) -> Unit,
@@ -569,6 +570,7 @@ fun ConversationScreen(
               onAddStickerClick = {
                 stickerPicker.launch(arrayOf("image/webp", "image/*"))
               },
+              onDeleteSticker = onDeleteSticker,
             )
           }
 
@@ -650,11 +652,21 @@ fun ConversationScreen(
             onSendVoiceRecord = {
               isRecording = false
               val result = recorder.stopAndGetFile() ?: return@WaComposerBar
-              val (file, _) = result
+              val (file, _, mimeType) = result
+              val isOpusOgg = mimeType.contains("ogg", ignoreCase = true)
               scope.launch {
                 val base64 = MediaIoHelper.encodeFileBase64(file)
                 file.delete()
-                onSendMedia("voice", base64, null, "audio/mp4", null, file.name, true, replyTarget)
+                onSendMedia(
+                  if (isOpusOgg) "voice" else "audio",
+                  base64,
+                  null,
+                  mimeType,
+                  null,
+                  file.name,
+                  isOpusOgg,
+                  replyTarget,
+                )
                 replyTarget = null
               }
             },

@@ -67,12 +67,19 @@ object MediaIoHelper {
 class VoiceNoteRecorder(private val context: Context) {
   private var recorder: MediaRecorder? = null
   private var outputFile: File? = null
+  private var currentMimeType: String = "audio/ogg; codecs=opus"
   private var startedAt: Long = 0L
 
   fun start(): Boolean {
     stopAndDiscard()
+    return tryStart(useOpus = true) || tryStart(useOpus = false)
+  }
+
+  private fun tryStart(useOpus: Boolean): Boolean {
+    val ext = if (useOpus) "ogg" else "m4a"
+    val mime = if (useOpus) "audio/ogg; codecs=opus" else "audio/mp4"
+    val file = File(context.cacheDir, "vn_${System.currentTimeMillis()}.$ext")
     return try {
-      val file = File(context.cacheDir, "vn_${System.currentTimeMillis()}.m4a")
       val instance = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         MediaRecorder(context)
       } else {
@@ -80,32 +87,45 @@ class VoiceNoteRecorder(private val context: Context) {
         MediaRecorder()
       }
       instance.setAudioSource(MediaRecorder.AudioSource.MIC)
-      instance.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-      instance.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-      instance.setAudioEncodingBitRate(64_000)
-      instance.setAudioSamplingRate(24_000)
+      if (useOpus) {
+        instance.setOutputFormat(MediaRecorder.OutputFormat.OGG)
+        instance.setAudioEncoder(MediaRecorder.AudioEncoder.OPUS)
+        instance.setAudioEncodingBitRate(32_000)
+        instance.setAudioSamplingRate(48_000)
+      } else {
+        instance.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+        instance.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+        instance.setAudioEncodingBitRate(64_000)
+        instance.setAudioSamplingRate(24_000)
+      }
       instance.setOutputFile(file.absolutePath)
       instance.prepare()
       instance.start()
       recorder = instance
       outputFile = file
+      currentMimeType = mime
       startedAt = System.currentTimeMillis()
       true
     } catch (_: Exception) {
       stopAndDiscard()
+      try {
+        file.delete()
+      } catch (_: Exception) {
+      }
       false
     }
   }
 
-  fun stopAndGetFile(): Pair<File, Int>? {
+  fun stopAndGetFile(): Triple<File, Int, String>? {
     val file = outputFile ?: return null
+    val mime = currentMimeType
     val elapsedSec = ((System.currentTimeMillis() - startedAt) / 1000L).toInt().coerceAtLeast(1)
     return try {
       recorder?.stop()
       recorder?.release()
       recorder = null
       outputFile = null
-      if (file.exists() && file.length() > 512) file to elapsedSec else null
+      if (file.exists() && file.length() > 256) Triple(file, elapsedSec, mime) else null
     } catch (_: Exception) {
       stopAndDiscard()
       null

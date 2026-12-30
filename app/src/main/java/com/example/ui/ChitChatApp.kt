@@ -87,7 +87,6 @@ import com.example.crypto.E2eeCryptoManager
 import com.example.data.ChatPreferences
 import com.example.data.ChitChatRepository
 import com.example.data.UserPreferences
-import com.example.ui.screens.AdminPanelScreen
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.CallsScreen
 import com.example.ui.screens.ChatsScreen
@@ -106,7 +105,6 @@ private const val ROUTE_HOME = "home"
 private const val ROUTE_CONVERSATION = "conversation/{chatJid}"
 private const val ROUTE_CONTACTS = "contacts"
 private const val ROUTE_LINKED_DEVICE = "linked_device"
-private const val ROUTE_ADMIN = "admin"
 
 private enum class HomeTab(
   val labelRes: Int,
@@ -214,10 +212,6 @@ private fun AuthenticatedApp(
   val waContacts by vm.waContacts.collectAsStateWithLifecycle()
   val waStickers by vm.waStickers.collectAsStateWithLifecycle()
   val callFilter by vm.callFilter.collectAsStateWithLifecycle()
-  val isOwner by vm.isOwner.collectAsStateWithLifecycle()
-  val isAdmin by vm.isAdmin.collectAsStateWithLifecycle()
-  val adminsState by vm.adminsState.collectAsStateWithLifecycle()
-  val adminUsersState by vm.adminUsersState.collectAsStateWithLifecycle()
   val isBusy by vm.isBusy.collectAsStateWithLifecycle()
   val actionError by vm.actionError.collectAsStateWithLifecycle()
   val actionNotice by vm.actionNotice.collectAsStateWithLifecycle()
@@ -455,8 +449,6 @@ private fun AuthenticatedApp(
                   keyFingerprint = vm.localKeyFingerprint,
                   bridgeStatus = bridgeStatus,
                   preferences = chatPreferences,
-                  isOwner = isOwner,
-                  isAdmin = isAdmin,
                   isBusy = isBusy,
                   onOpenLinkedDevice = { navController.navigate(ROUTE_LINKED_DEVICE) },
                   onSaveProfile = vm::saveProfile,
@@ -472,12 +464,6 @@ private fun AuthenticatedApp(
                   onDirectReplyEnabledChange = vm::setDirectReplyEnabled,
                   onShowNotificationPreviewChange = vm::setShowNotificationPreview,
                   onVibrateOnMessageChange = vm::setVibrateOnMessage,
-                  onToggleAdminPanel = vm::toggleAdminPanel,
-                  onOpenAdminPanel = {
-                    if (isAdmin && ownPrivate?.adminPanelEnabled == true) {
-                      navController.navigate(ROUTE_ADMIN)
-                    }
-                  },
                   onSignOut = {
                     vm.updatePresenceOnLifecycle(false)
                     signOut(credentialManager = credentialManager, scope = scope)
@@ -538,6 +524,7 @@ private fun AuthenticatedApp(
         onUploadAndSendSticker = { base64, replyTo ->
           if (chatJid.isNotBlank()) vm.uploadAndSendSticker(chatJid, base64, replyTo)
         },
+        onDeleteSticker = vm::deleteSticker,
         onDeleteMessage = { messageId ->
           if (chatJid.isNotBlank()) vm.deleteMessage(chatJid, messageId)
         },
@@ -588,26 +575,6 @@ private fun AuthenticatedApp(
         onSyncNow = vm::syncAllNow,
         onUnlink = vm::unlinkWhatsAppDevice,
       )
-    }
-
-    composable(ROUTE_ADMIN) {
-      if (isAdmin) {
-        AdminPanelScreen(
-          currentUserId = currentUserId,
-          isOwner = isOwner,
-          adminsState = adminsState,
-          usersState = adminUsersState,
-          appConfig = appConfig,
-          isBusy = isBusy,
-          onBack = { navController.popBackStack() },
-          onSaveConfig = vm::saveAppConfig,
-          onToggleUserSuspended = vm::toggleUserSuspended,
-          onAddAdmin = vm::addAdmin,
-          onRemoveAdmin = vm::removeAdmin,
-        )
-      } else {
-        LaunchedEffect(Unit) { navController.popBackStack() }
-      }
     }
   }
 }

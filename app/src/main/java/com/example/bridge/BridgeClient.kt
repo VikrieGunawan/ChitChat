@@ -122,6 +122,15 @@ class BridgeClient {
     body = JSONObject().put("base64", base64),
   ).mapCatching { json -> json.optJSONObject("sticker")?.let { parseSticker(it) } }
 
+  suspend fun deleteSticker(
+    config: BridgeConfig,
+    stickerId: String,
+  ): Result<Unit> = requestJson(
+    config = config,
+    method = "DELETE",
+    path = "/api/stickers/${encodeSegment(stickerId)}",
+  ).map { Unit }
+
   suspend fun startChatByPhone(
     config: BridgeConfig,
     phoneNumber: String,
@@ -530,6 +539,7 @@ class BridgeClient {
     text = json.optString("text"),
     mediaType = json.optString("mediaType", "text"),
     mediaUrl = json.optString("mediaUrl").takeIf { it.isNotBlank() && it != "null" },
+    avatarUrl = json.optString("avatarUrl").takeIf { it.isNotBlank() && it != "null" },
     backgroundColor = json.optString("backgroundColor", "#006874"),
     timestamp = json.optLong("timestamp"),
     fromMe = json.optBoolean("fromMe"),
