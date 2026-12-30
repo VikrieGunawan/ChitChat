@@ -91,6 +91,7 @@ import com.example.ui.screens.AdminPanelScreen
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.CallsScreen
 import com.example.ui.screens.ChatsScreen
+import com.example.ui.screens.ContactsPickerScreen
 import com.example.ui.screens.ConversationScreen
 import com.example.ui.screens.LinkedDeviceScreen
 import com.example.ui.screens.SettingsScreen
@@ -103,6 +104,7 @@ import com.google.firebase.firestore.FirebaseFirestore
 
 private const val ROUTE_HOME = "home"
 private const val ROUTE_CONVERSATION = "conversation/{chatJid}"
+private const val ROUTE_CONTACTS = "contacts"
 private const val ROUTE_LINKED_DEVICE = "linked_device"
 private const val ROUTE_ADMIN = "admin"
 
@@ -209,6 +211,8 @@ private fun AuthenticatedApp(
   val waStatuses by vm.waStatuses.collectAsStateWithLifecycle()
   val waChannels by vm.waChannels.collectAsStateWithLifecycle()
   val filteredCalls by vm.filteredCalls.collectAsStateWithLifecycle()
+  val waContacts by vm.waContacts.collectAsStateWithLifecycle()
+  val waStickers by vm.waStickers.collectAsStateWithLifecycle()
   val callFilter by vm.callFilter.collectAsStateWithLifecycle()
   val isOwner by vm.isOwner.collectAsStateWithLifecycle()
   val isAdmin by vm.isAdmin.collectAsStateWithLifecycle()
@@ -221,48 +225,6 @@ private fun AuthenticatedApp(
   val snackbarHostState = remember { SnackbarHostState() }
   val navController = rememberNavController()
   var activeTab by remember { mutableStateOf(HomeTab.CHATS) }
-  var showNewChatDialog by remember { mutableStateOf(false) }
-
-  if (showNewChatDialog) {
-    var phoneInput by remember { mutableStateOf("") }
-    AlertDialog(
-      onDismissRequest = { showNewChatDialog = false },
-      title = { Text(stringResource(R.string.action_new_chat)) },
-      text = {
-        OutlinedTextField(
-          value = phoneInput,
-          onValueChange = { phoneInput = it },
-          label = { Text(stringResource(R.string.bridge_phone_label)) },
-          placeholder = { Text("6281234567890") },
-          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-          singleLine = true,
-          shape = RoundedCornerShape(16.dp),
-          modifier = Modifier
-            .fillMaxWidth()
-            .testTag("new_chat_phone_input"),
-        )
-      },
-      confirmButton = {
-        Button(
-          onClick = {
-            showNewChatDialog = false
-            vm.startChatWithPhone(phoneInput) { jid ->
-              navController.navigate("conversation/${Uri.encode(jid)}")
-            }
-          },
-          enabled = phoneInput.count { it.isDigit() } >= 7,
-          modifier = Modifier.testTag("start_new_chat_button"),
-        ) {
-          Text(stringResource(R.string.action_new_chat))
-        }
-      },
-      dismissButton = {
-        TextButton(onClick = { showNewChatDialog = false }) {
-          Text(stringResource(R.string.action_cancel))
-        }
-      },
-    )
-  }
 
   DisposableEffect(lifecycleOwner, vm) {
     val observer = LifecycleEventObserver { _, event ->
@@ -361,7 +323,7 @@ private fun AuthenticatedApp(
             if (activeTab == HomeTab.CHATS) {
               FloatingActionButton(
                 onClick = {
-                  if (bridgeStatus.state == BridgeConnectionState.CONNECTED) showNewChatDialog = true
+                  if (bridgeStatus.state == BridgeConnectionState.CONNECTED) navController.navigate(ROUTE_CONTACTS)
                   else navController.navigate(ROUTE_LINKED_DEVICE)
                 },
                 shape = RoundedCornerShape(20.dp),
@@ -455,6 +417,7 @@ private fun AuthenticatedApp(
                   onOpenLinkedDevice = { navController.navigate(ROUTE_LINKED_DEVICE) },
                   onToggleFlag = vm::toggleConversationFlag,
                   onMarkRead = vm::markChatRead,
+                  resolveMediaUrl = vm::resolveMediaUrl,
                 )
                 HomeTab.UPDATES -> UpdatesScreen(
                   statuses = waStatuses,
@@ -467,7 +430,12 @@ private fun AuthenticatedApp(
                     navController.navigate("conversation/${Uri.encode(status.senderJid)}")
                   },
                   onToggleFollowChannel = vm::toggleChannelFollow,
+                  onOpenChannel = { channel ->
+                    vm.selectChat(channel.jid)
+                    navController.navigate("conversation/${Uri.encode(channel.jid)}")
+                  },
                   onOpenLinkedDevice = { navController.navigate(ROUTE_LINKED_DEVICE) },
+                  resolveMediaUrl = vm::resolveMediaUrl,
                 )
                 HomeTab.CALLS -> CallsScreen(
                   calls = filteredCalls,
@@ -479,6 +447,7 @@ private fun AuthenticatedApp(
                     navController.navigate("conversation/${Uri.encode(call.jid)}")
                   },
                   onOpenLinkedDevice = { navController.navigate(ROUTE_LINKED_DEVICE) },
+                  resolveMediaUrl = vm::resolveMediaUrl,
                 )
                 HomeTab.SETTINGS -> SettingsScreen(
                   directory = ownDirectory,
@@ -533,19 +502,25 @@ private fun AuthenticatedApp(
         if (chatJid.isNotBlank()) vm.selectChat(chatJid)
       }
 
+      val activeChannel = waChannels.firstOrNull { it.jid == chatJid }
       ConversationScreen(
         chatJid = chatJid,
         chat = activeChat,
+        channel = activeChannel,
+        stickers = waStickers,
         myLinkedId = bridgeStatus.user?.id ?: "me",
         messages = activeMessages,
         isLoading = messagesLoading,
         isConnected = bridgeStatus.state == BridgeConnectionState.CONNECTED,
         preferences = chatPreferences,
         initialDraft = savedDraft,
+        resolveMediaUrl = vm::resolveMediaUrl,
         onDraftChanged = { text ->
           if (chatJid.isNotBlank()) {
             vm.saveDraft(chatJid, text)
-            vm.onComposerTyping(chatJid, text.isNotBlank())
+            if (!chatJid.endsWith("@newsletter")) {
+              vm.onComposerTyping(chatJid, text.isNotBlank())
+            }
           }
         },
         onBack = {
@@ -554,6 +529,14 @@ private fun AuthenticatedApp(
         },
         onSendMessage = { text, replyTo ->
           if (chatJid.isNotBlank()) vm.sendMessage(chatJid, text, replyTo)
+        },
+        onSendMedia = { mediaType, base64, stickerId, mimeType, caption, fileName, ptt, replyTo ->
+          if (chatJid.isNotBlank()) {
+            vm.sendMedia(chatJid, mediaType, base64, stickerId, mimeType, caption, fileName, ptt, replyTo)
+          }
+        },
+        onUploadAndSendSticker = { base64, replyTo ->
+          if (chatJid.isNotBlank()) vm.uploadAndSendSticker(chatJid, base64, replyTo)
         },
         onDeleteMessage = { messageId ->
           if (chatJid.isNotBlank()) vm.deleteMessage(chatJid, messageId)
@@ -566,6 +549,29 @@ private fun AuthenticatedApp(
         },
         onToggleFlag = { flag, enabled ->
           if (chatJid.isNotBlank()) vm.toggleConversationFlag(chatJid, flag, enabled)
+        },
+        onToggleFollowChannel = vm::toggleChannelFollow,
+      )
+    }
+
+    composable(ROUTE_CONTACTS) {
+      ContactsPickerScreen(
+        contacts = waContacts,
+        resolveMediaUrl = vm::resolveMediaUrl,
+        isBusy = isBusy,
+        onBack = { navController.popBackStack() },
+        onSyncPhoneContacts = vm::syncPhonebookContacts,
+        onPickContact = { contact ->
+          vm.startChatWithPhone(contact.phone, contact.name) { jid ->
+            navController.popBackStack()
+            navController.navigate("conversation/${Uri.encode(jid)}")
+          }
+        },
+        onStartByManualPhone = { phone ->
+          vm.startChatWithPhone(phone) { jid ->
+            navController.popBackStack()
+            navController.navigate("conversation/${Uri.encode(jid)}")
+          }
         },
       )
     }

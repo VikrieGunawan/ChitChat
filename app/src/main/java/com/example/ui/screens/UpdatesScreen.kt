@@ -81,12 +81,13 @@ fun UpdatesScreen(
   onPostStatus: (String, String) -> Unit,
   onReplyToStatus: (WaStatus) -> Unit,
   onToggleFollowChannel: (WaChannel) -> Unit,
+  onOpenChannel: (WaChannel) -> Unit,
   onOpenLinkedDevice: () -> Unit,
+  resolveMediaUrl: (String?) -> String? = { it },
   modifier: Modifier = Modifier,
 ) {
   var showComposeDialog by remember { mutableStateOf(false) }
   var viewingStatus by remember { mutableStateOf<WaStatus?>(null) }
-  var viewingChannel by remember { mutableStateOf<WaChannel?>(null) }
 
   val myLatestStatus = statuses.firstOrNull { it.fromMe }
   val recentStatuses = statuses.filterNot { it.fromMe }
@@ -205,64 +206,6 @@ fun UpdatesScreen(
       dismissButton = {
         TextButton(onClick = { viewingStatus = null }) {
           Text(text = stringResource(R.string.action_close), color = Color.White.copy(alpha = 0.85f))
-        }
-      },
-    )
-  }
-
-  val chViewing = viewingChannel
-  if (chViewing != null) {
-    AlertDialog(
-      onDismissRequest = { viewingChannel = null },
-      title = {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-          UserAvatar(name = chViewing.name, photoUrl = chViewing.avatarUrl, size = 40.dp, cornerRadius = 14.dp)
-          Spacer(modifier = Modifier.width(10.dp))
-          Column {
-            Text(text = chViewing.name, style = MaterialTheme.typography.titleMedium)
-            if (chViewing.subscribers > 0) {
-              Text(
-                text = "${chViewing.subscribers} followers",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-            }
-          }
-        }
-      },
-      text = {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-          if (chViewing.description.isNotBlank()) {
-            Text(chViewing.description, style = MaterialTheme.typography.bodyMedium)
-          }
-          if (chViewing.lastPost.isNotBlank()) {
-            Surface(
-              shape = RoundedCornerShape(12.dp),
-              color = MaterialTheme.colorScheme.surfaceContainerHighest,
-              modifier = Modifier.fillMaxWidth(),
-            ) {
-              Text(
-                text = chViewing.lastPost,
-                style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.padding(12.dp),
-              )
-            }
-          }
-        }
-      },
-      confirmButton = {
-        Button(
-          onClick = {
-            onToggleFollowChannel(chViewing)
-            viewingChannel = null
-          },
-        ) {
-          Text(stringResource(if (chViewing.following) R.string.channel_unfollow else R.string.channel_follow))
-        }
-      },
-      dismissButton = {
-        TextButton(onClick = { viewingChannel = null }) {
-          Text(stringResource(R.string.action_close))
         }
       },
     )
@@ -456,7 +399,7 @@ fun UpdatesScreen(
           modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(20.dp))
-            .clickable { viewingChannel = channel }
+            .clickable { onOpenChannel(channel) }
             .testTag("channel_row_${channel.jid}"),
         ) {
           Row(
@@ -465,10 +408,28 @@ fun UpdatesScreen(
               .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
           ) {
-            UserAvatar(name = channel.name, photoUrl = channel.avatarUrl, size = 48.dp, cornerRadius = 18.dp)
+            UserAvatar(name = channel.name, photoUrl = resolveMediaUrl(channel.avatarUrl), size = 48.dp, cornerRadius = 18.dp)
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
-              Text(channel.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+              Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                  text = channel.name,
+                  style = MaterialTheme.typography.titleMedium,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                  modifier = Modifier.weight(1f, fill = false),
+                )
+                if (channel.isAdmin) {
+                  Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.primaryContainer) {
+                    Text(
+                      text = stringResource(R.string.channel_admin_badge),
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onPrimaryContainer,
+                      modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                  }
+                }
+              }
               Text(
                 text = channel.lastPost.ifBlank { channel.description.ifBlank { "${channel.subscribers} followers" } },
                 style = MaterialTheme.typography.bodySmall,

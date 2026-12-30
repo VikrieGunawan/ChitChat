@@ -53,6 +53,7 @@ fun CallsScreen(
   onFilterChange: (CallFilter) -> Unit,
   onOpenChat: (WaCallLog) -> Unit,
   onOpenLinkedDevice: () -> Unit,
+  resolveMediaUrl: (String?) -> String? = { it },
   modifier: Modifier = Modifier,
 ) {
   Column(modifier = modifier.fillMaxSize()) {
@@ -129,7 +130,7 @@ fun CallsScreen(
             ) {
               UserAvatar(
                 name = call.name,
-                photoUrl = null,
+                photoUrl = resolveMediaUrl(call.avatarUrl),
                 size = 48.dp,
                 cornerRadius = 18.dp,
               )

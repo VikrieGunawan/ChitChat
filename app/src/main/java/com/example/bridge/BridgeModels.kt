@@ -11,6 +11,20 @@ data class BridgeConfig(
 
   val normalizedUrl: String
     get() = serverUrl.trim().trimEnd('/')
+
+  fun resolveMediaUrl(rawPath: String?): String? {
+    val value = rawPath?.trim().orEmpty()
+    if (value.isEmpty() || value == "null") return null
+    if (value.startsWith("http://", ignoreCase = true) || value.startsWith("https://", ignoreCase = true)) {
+      return value
+    }
+    if (!isConfigured) return null
+    val base = normalizedUrl
+    val full = if (value.startsWith("/")) "$base$value" else "$base/$value"
+    if (apiToken.isBlank()) return full
+    val sep = if (full.contains("?")) "&" else "?"
+    return "$full${sep}token=${java.net.URLEncoder.encode(apiToken, "UTF-8")}"
+  }
 }
 
 enum class BridgeConnectionState {
@@ -38,6 +52,8 @@ data class BridgeSessionStatus(
   val statusesCount: Int = 0,
   val channelsCount: Int = 0,
   val callsCount: Int = 0,
+  val contactsCount: Int = 0,
+  val stickersCount: Int = 0,
 )
 
 data class WaChat(
@@ -65,6 +81,10 @@ data class WaMessage(
   val senderName: String,
   val text: String,
   val mediaType: String = "text",
+  val mediaUrl: String? = null,
+  val mimeType: String? = null,
+  val fileName: String? = null,
+  val durationSeconds: Int = 0,
   val timestamp: Long = 0L,
   val status: String = "sent",
   val replyToId: String? = null,
@@ -79,6 +99,7 @@ data class WaStatus(
   val senderName: String,
   val text: String,
   val mediaType: String = "text",
+  val mediaUrl: String? = null,
   val backgroundColor: String = "#006874",
   val timestamp: Long = 0L,
   val fromMe: Boolean = false,
@@ -93,6 +114,8 @@ data class WaChannel(
   val lastPost: String = "",
   val lastPostAt: Long = 0L,
   val avatarUrl: String? = null,
+  val role: String = "SUBSCRIBER",
+  val isAdmin: Boolean = false,
 )
 
 data class WaCallLog(
@@ -105,6 +128,23 @@ data class WaCallLog(
   val status: String = "missed",
   val timestamp: Long = 0L,
   val isGroup: Boolean = false,
+  val avatarUrl: String? = null,
+)
+
+data class WaContact(
+  val jid: String,
+  val phone: String,
+  val name: String,
+  val saved: Boolean = false,
+  val avatarUrl: String? = null,
+)
+
+data class WaSticker(
+  val id: String,
+  val url: String,
+  val mimeType: String = "image/webp",
+  val timestamp: Long = 0L,
+  val fromMe: Boolean = false,
 )
 
 sealed interface BridgeEvent {
@@ -118,4 +158,5 @@ sealed interface BridgeEvent {
   data class ChannelUpdated(val channel: WaChannel) : BridgeEvent
   data class CallLogged(val call: WaCallLog) : BridgeEvent
   data class TypingChanged(val jid: String, val typing: Boolean) : BridgeEvent
+  data class StickerAdded(val sticker: WaSticker) : BridgeEvent
 }

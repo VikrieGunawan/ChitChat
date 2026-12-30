@@ -87,6 +87,7 @@ fun ChatsScreen(
   onOpenLinkedDevice: () -> Unit,
   onToggleFlag: (String, ConversationFlag, Boolean) -> Unit,
   onMarkRead: (String) -> Unit,
+  resolveMediaUrl: (String?) -> String? = { it },
   modifier: Modifier = Modifier,
 ) {
   var actionTarget by remember { mutableStateOf<WaChat?>(null) }
@@ -294,6 +295,7 @@ fun ChatsScreen(
           items(items = chats, key = { it.jid }) { chat ->
             WaChatRow(
               chat = chat,
+              avatarUrl = resolveMediaUrl(chat.avatarUrl),
               onClick = { onOpenChat(chat) },
               onLongClick = { actionTarget = chat },
               modifier = Modifier.animateItem(),
@@ -309,6 +311,7 @@ fun ChatsScreen(
 @Composable
 private fun WaChatRow(
   chat: WaChat,
+  avatarUrl: String?,
   onClick: () -> Unit,
   onLongClick: () -> Unit,
   modifier: Modifier = Modifier,
@@ -336,7 +339,7 @@ private fun WaChatRow(
     ) {
       UserAvatar(
         name = chat.name,
-        photoUrl = chat.avatarUrl,
+        photoUrl = avatarUrl,
         size = 52.dp,
         cornerRadius = 20.dp,
       )

@@ -22,4 +22,5 @@ public/assets/aistudio/
 whatsapp-bridge/node_modules/
 whatsapp-bridge/auth_info/
 whatsapp-bridge/bridge-store.json
+whatsapp-bridge/media/
 whatsapp-bridge/.env

@@ -21,8 +21,8 @@ class BridgeClient {
   private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
   private val httpClient = OkHttpClient.Builder()
     .connectTimeout(15, TimeUnit.SECONDS)
-    .readTimeout(25, TimeUnit.SECONDS)
-    .writeTimeout(20, TimeUnit.SECONDS)
+    .readTimeout(45, TimeUnit.SECONDS)
+    .writeTimeout(45, TimeUnit.SECONDS)
     .pingInterval(20, TimeUnit.SECONDS)
     .build()
 
@@ -69,17 +69,77 @@ class BridgeClient {
     }
   }
 
-  suspend fun startChatByPhone(config: BridgeConfig, phoneNumber: String): Result<WaChat> = requestJson(
+  suspend fun fetchContacts(config: BridgeConfig): Result<List<WaContact>> = requestJson(
+    config = config,
+    method = "GET",
+    path = "/api/contacts",
+  ).mapCatching { json ->
+    val arr = json.optJSONArray("contacts") ?: JSONArray()
+    buildList {
+      for (i in 0 until arr.length()) {
+        add(parseContact(arr.getJSONObject(i)))
+      }
+    }
+  }
+
+  suspend fun syncPhonebookContacts(
+    config: BridgeConfig,
+    contacts: List<Pair<String, String>>,
+  ): Result<Int> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/contacts/sync",
+    body = JSONObject().put(
+      "contacts",
+      JSONArray().apply {
+        contacts.forEach { (name, phone) ->
+          put(JSONObject().put("name", name).put("phoneNumber", phone))
+        }
+      },
+    ),
+  ).mapCatching { it.optInt("synced", contacts.size) }
+
+  suspend fun fetchStickers(config: BridgeConfig): Result<List<WaSticker>> = requestJson(
+    config = config,
+    method = "GET",
+    path = "/api/stickers",
+  ).mapCatching { json ->
+    val arr = json.optJSONArray("stickers") ?: JSONArray()
+    buildList {
+      for (i in 0 until arr.length()) {
+        add(parseSticker(arr.getJSONObject(i)))
+      }
+    }
+  }
+
+  suspend fun uploadSticker(
+    config: BridgeConfig,
+    base64: String,
+  ): Result<WaSticker?> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/stickers",
+    body = JSONObject().put("base64", base64),
+  ).mapCatching { json -> json.optJSONObject("sticker")?.let { parseSticker(it) } }
+
+  suspend fun startChatByPhone(
+    config: BridgeConfig,
+    phoneNumber: String,
+    displayName: String? = null,
+  ): Result<WaChat> = requestJson(
     config = config,
     method = "POST",
     path = "/api/chats/start",
-    body = JSONObject().put("phoneNumber", phoneNumber),
+    body = JSONObject().apply {
+      put("phoneNumber", phoneNumber)
+      if (!displayName.isNullOrBlank()) put("name", displayName)
+    },
   ).mapCatching { parseChat(it.getJSONObject("chat")) }
 
   suspend fun fetchMessages(
     config: BridgeConfig,
     jid: String,
-    limit: Int = 100,
+    limit: Int = 300,
   ): Result<List<WaMessage>> = requestJson(
     config = config,
     method = "GET",
@@ -93,6 +153,24 @@ class BridgeClient {
     }
   }
 
+  suspend fun fetchChannelMessages(
+    config: BridgeConfig,
+    jid: String,
+  ): Result<Pair<WaChannel?, List<WaMessage>>> = requestJson(
+    config = config,
+    method = "GET",
+    path = "/api/channels/${encodeSegment(jid)}/messages",
+  ).mapCatching { json ->
+    val ch = json.optJSONObject("channel")?.let { parseChannel(it) }
+    val arr = json.optJSONArray("messages") ?: JSONArray()
+    val messages = buildList {
+      for (i in 0 until arr.length()) {
+        add(parseMessage(arr.getJSONObject(i)))
+      }
+    }
+    ch to messages
+  }
+
   suspend fun sendMessage(
     config: BridgeConfig,
     jid: String,
@@ -104,6 +182,35 @@ class BridgeClient {
     path = "/api/chats/${encodeSegment(jid)}/messages",
     body = JSONObject().apply {
       put("text", text)
+      if (!replyToId.isNullOrBlank()) put("replyToId", replyToId)
+    },
+  ).mapCatching { json ->
+    json.optJSONObject("message")?.let { parseMessage(it) }
+  }
+
+  suspend fun sendMedia(
+    config: BridgeConfig,
+    jid: String,
+    mediaType: String,
+    base64: String? = null,
+    stickerId: String? = null,
+    mimeType: String? = null,
+    caption: String? = null,
+    fileName: String? = null,
+    ptt: Boolean = false,
+    replyToId: String? = null,
+  ): Result<WaMessage?> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/chats/${encodeSegment(jid)}/media",
+    body = JSONObject().apply {
+      put("mediaType", mediaType)
+      if (!base64.isNullOrBlank()) put("base64", base64)
+      if (!stickerId.isNullOrBlank()) put("stickerId", stickerId)
+      if (!mimeType.isNullOrBlank()) put("mimetype", mimeType)
+      if (!caption.isNullOrBlank()) put("caption", caption)
+      if (!fileName.isNullOrBlank()) put("fileName", fileName)
+      put("ptt", ptt)
       if (!replyToId.isNullOrBlank()) put("replyToId", replyToId)
     },
   ).mapCatching { json ->
@@ -323,6 +430,7 @@ class BridgeClient {
       "status_item" -> BridgeEvent.StatusItem(parseStatusItem(root.getJSONObject("data")))
       "channel_update" -> BridgeEvent.ChannelUpdated(parseChannel(root.getJSONObject("data")))
       "call" -> BridgeEvent.CallLogged(parseCall(root.getJSONObject("data")))
+      "sticker_added" -> BridgeEvent.StickerAdded(parseSticker(root.getJSONObject("data")))
       "typing" -> {
         val data = root.getJSONObject("data")
         BridgeEvent.TypingChanged(data.optString("jid"), data.optBoolean("typing"))
@@ -360,6 +468,8 @@ class BridgeClient {
       statusesCount = json.optInt("statusesCount"),
       channelsCount = json.optInt("channelsCount"),
       callsCount = json.optInt("callsCount"),
+      contactsCount = json.optInt("contactsCount"),
+      stickersCount = json.optInt("stickersCount"),
     )
   }
 
@@ -400,6 +510,10 @@ class BridgeClient {
       senderName = json.optString("senderName"),
       text = json.optString("text"),
       mediaType = json.optString("mediaType", "text"),
+      mediaUrl = json.optString("mediaUrl").takeIf { it.isNotBlank() && it != "null" },
+      mimeType = json.optString("mimeType").takeIf { it.isNotBlank() && it != "null" },
+      fileName = json.optString("fileName").takeIf { it.isNotBlank() && it != "null" },
+      durationSeconds = json.optInt("durationSeconds", 0),
       timestamp = json.optLong("timestamp"),
       status = json.optString("status", "sent"),
       replyToId = json.optString("replyToId").takeIf { it.isNotBlank() && it != "null" },
@@ -415,6 +529,7 @@ class BridgeClient {
     senderName = json.optString("senderName").ifBlank { "Contact" },
     text = json.optString("text"),
     mediaType = json.optString("mediaType", "text"),
+    mediaUrl = json.optString("mediaUrl").takeIf { it.isNotBlank() && it != "null" },
     backgroundColor = json.optString("backgroundColor", "#006874"),
     timestamp = json.optLong("timestamp"),
     fromMe = json.optBoolean("fromMe"),
@@ -422,13 +537,15 @@ class BridgeClient {
 
   private fun parseChannel(json: JSONObject): WaChannel = WaChannel(
     jid = json.optString("jid"),
-    name = json.optString("name").ifBlank { "Channel" },
+    name = json.optString("name").ifBlank { json.optString("jid").substringBefore("@") },
     description = json.optString("description"),
     subscribers = json.optLong("subscribers"),
     following = json.optBoolean("following", true),
     lastPost = json.optString("lastPost"),
     lastPostAt = json.optLong("lastPostAt"),
     avatarUrl = json.optString("avatarUrl").takeIf { it.isNotBlank() && it != "null" },
+    role = json.optString("role", "SUBSCRIBER"),
+    isAdmin = json.optBoolean("isAdmin", false),
   )
 
   private fun parseCall(json: JSONObject): WaCallLog = WaCallLog(
@@ -441,6 +558,23 @@ class BridgeClient {
     status = json.optString("status", "missed"),
     timestamp = json.optLong("timestamp"),
     isGroup = json.optBoolean("isGroup"),
+    avatarUrl = json.optString("avatarUrl").takeIf { it.isNotBlank() && it != "null" },
+  )
+
+  private fun parseContact(json: JSONObject): WaContact = WaContact(
+    jid = json.optString("jid"),
+    phone = json.optString("phone"),
+    name = json.optString("name").ifBlank { json.optString("phone", "Contact") },
+    saved = json.optBoolean("saved", false),
+    avatarUrl = json.optString("avatarUrl").takeIf { it.isNotBlank() && it != "null" },
+  )
+
+  private fun parseSticker(json: JSONObject): WaSticker = WaSticker(
+    id = json.optString("id"),
+    url = json.optString("url"),
+    mimeType = json.optString("mimetype", "image/webp"),
+    timestamp = json.optLong("timestamp"),
+    fromMe = json.optBoolean("fromMe"),
   )
 
   private fun encodeSegment(value: String): String = URLEncoder.encode(value, "UTF-8")

@@ -11,8 +11,11 @@ import com.example.bridge.BridgeSessionStatus
 import com.example.bridge.WaCallLog
 import com.example.bridge.WaChannel
 import com.example.bridge.WaChat
+import com.example.bridge.WaContact
 import com.example.bridge.WaMessage
 import com.example.bridge.WaStatus
+import com.example.bridge.WaSticker
+import com.example.bridge.PhoneContactsHelper
 import com.example.data.AdminMember
 import com.example.data.AppConfig
 import com.example.data.CallFilter
@@ -102,6 +105,12 @@ class ChatViewModel(
 
   private val _waCalls = MutableStateFlow<List<WaCallLog>>(emptyList())
   val waCalls: StateFlow<List<WaCallLog>> = _waCalls.asStateFlow()
+
+  private val _waContacts = MutableStateFlow<List<WaContact>>(emptyList())
+  val waContacts: StateFlow<List<WaContact>> = _waContacts.asStateFlow()
+
+  private val _waStickers = MutableStateFlow<List<WaSticker>>(emptyList())
+  val waStickers: StateFlow<List<WaSticker>> = _waStickers.asStateFlow()
 
   private var wsJob: Job? = null
   private var pollJob: Job? = null
@@ -223,6 +232,8 @@ class ChatViewModel(
       _waStatuses.value = emptyList()
       _waChannels.value = emptyList()
       _waCalls.value = emptyList()
+      _waContacts.value = emptyList()
+      _waStickers.value = emptyList()
       _chatsLoaded.value = true
       return
     }
@@ -330,6 +341,13 @@ class ChatViewModel(
         if (idx >= 0) current[idx] = event.call else current.add(0, event.call)
         _waCalls.value = current.sortedByDescending { it.timestamp }
       }
+      is BridgeEvent.StickerAdded -> {
+        val current = _waStickers.value.toMutableList()
+        if (current.none { it.id == event.sticker.id }) {
+          current.add(0, event.sticker)
+          _waStickers.value = current
+        }
+      }
       is BridgeEvent.TypingChanged -> {
         _waChats.value = _waChats.value.map { chat ->
           if (chat.jid == event.jid) chat.copy(typing = event.typing) else chat
@@ -409,6 +427,8 @@ class ChatViewModel(
           _waStatuses.value = emptyList()
           _waChannels.value = emptyList()
           _waCalls.value = emptyList()
+          _waContacts.value = emptyList()
+          _waStickers.value = emptyList()
           _messagesByJid.value = emptyMap()
           _actionNotice.value = "Device unlinked"
         }
@@ -443,9 +463,33 @@ class ChatViewModel(
     bridgeClient.fetchStatuses(config).onSuccess { _waStatuses.value = it }
     bridgeClient.fetchChannels(config).onSuccess { _waChannels.value = it }
     bridgeClient.fetchCalls(config).onSuccess { _waCalls.value = it }
+    bridgeClient.fetchContacts(config).onSuccess { _waContacts.value = it }
+    bridgeClient.fetchStickers(config).onSuccess { _waStickers.value = it }
   }
 
-  fun startChatWithPhone(phoneNumber: String, onReady: (String) -> Unit) {
+  fun resolveMediaUrl(rawPath: String?): String? = bridgeConfig.value.resolveMediaUrl(rawPath)
+
+  fun syncPhonebookContacts() {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) return
+    viewModelScope.launch {
+      _isBusy.value = true
+      val saved = PhoneContactsHelper.readSavedContacts(appContext)
+      if (saved.isNotEmpty()) {
+        bridgeClient.syncPhonebookContacts(cfg, saved)
+          .onSuccess { count ->
+            _actionNotice.value = "Synced $count contacts"
+            refreshBridgeAll(cfg, silent = true)
+          }
+          .onFailure { _actionError.value = it.localizedMessage ?: "Failed to sync contacts." }
+      } else {
+        bridgeClient.fetchContacts(cfg).onSuccess { _waContacts.value = it }
+      }
+      _isBusy.value = false
+    }
+  }
+
+  fun startChatWithPhone(phoneNumber: String, displayName: String? = null, onReady: (String) -> Unit) {
     val cfg = bridgeConfig.value
     if (!cfg.isConfigured) {
       _actionError.value = "Link a WhatsApp bridge server first."
@@ -453,10 +497,11 @@ class ChatViewModel(
     }
     viewModelScope.launch {
       _isBusy.value = true
-      bridgeClient.startChatByPhone(cfg, phoneNumber)
+      bridgeClient.startChatByPhone(cfg, phoneNumber, displayName)
         .onSuccess { chat ->
           val current = _waChats.value.toMutableList()
-          if (current.none { it.jid == chat.jid }) current.add(0, chat)
+          val idx = current.indexOfFirst { it.jid == chat.jid }
+          if (idx >= 0) current[idx] = chat else current.add(0, chat)
           _waChats.value = current
           selectChat(chat.jid)
           onReady(chat.jid)
@@ -477,16 +522,25 @@ class ChatViewModel(
       ChatNotificationManager.cancelConversation(appContext, jid)
       viewModelScope.launch {
         _messagesLoading.value = true
-        bridgeClient.fetchMessages(cfg, jid).onSuccess { list ->
-          val map = _messagesByJid.value.toMutableMap()
-          map[jid] = list
-          _messagesByJid.value = map
+        if (jid.endsWith("@newsletter")) {
+          bridgeClient.fetchChannelMessages(cfg, jid).onSuccess { (channel, list) ->
+            if (channel != null) handleBridgeEvent(BridgeEvent.ChannelUpdated(channel))
+            val map = _messagesByJid.value.toMutableMap()
+            map[jid] = list
+            _messagesByJid.value = map
+          }
+        } else {
+          bridgeClient.fetchMessages(cfg, jid).onSuccess { list ->
+            val map = _messagesByJid.value.toMutableMap()
+            map[jid] = list
+            _messagesByJid.value = map
+          }
+          if (chatPreferences.value.readReceipts) {
+            bridgeClient.markChatRead(cfg, jid)
+          }
+          _waChats.value = _waChats.value.map { if (it.jid == jid) it.copy(unreadCount = 0) else it }
         }
         _messagesLoading.value = false
-        if (chatPreferences.value.readReceipts) {
-          bridgeClient.markChatRead(cfg, jid)
-        }
-        _waChats.value = _waChats.value.map { if (it.jid == jid) it.copy(unreadCount = 0) else it }
       }
     }
   }
@@ -521,6 +575,61 @@ class ChatViewModel(
           }
         }
         .onFailure { _actionError.value = it.localizedMessage ?: "Failed to send WhatsApp message." }
+    }
+  }
+
+  fun sendMedia(
+    jid: String,
+    mediaType: String,
+    base64: String? = null,
+    stickerId: String? = null,
+    mimeType: String? = null,
+    caption: String? = null,
+    fileName: String? = null,
+    ptt: Boolean = false,
+    replyTo: WaMessage? = null,
+  ) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) {
+      _actionError.value = "WhatsApp bridge is not configured."
+      return
+    }
+    viewModelScope.launch {
+      _isBusy.value = true
+      bridgeClient.sendMedia(
+        config = cfg,
+        jid = jid,
+        mediaType = mediaType,
+        base64 = base64,
+        stickerId = stickerId,
+        mimeType = mimeType,
+        caption = caption,
+        fileName = fileName,
+        ptt = ptt,
+        replyToId = replyTo?.id,
+      )
+        .onSuccess { msg ->
+          if (msg != null) handleBridgeEvent(BridgeEvent.MessageReceived(msg))
+        }
+        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to send media." }
+      _isBusy.value = false
+    }
+  }
+
+  fun uploadAndSendSticker(jid: String, base64: String, replyTo: WaMessage? = null) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) return
+    viewModelScope.launch {
+      bridgeClient.uploadSticker(cfg, base64).onSuccess { sticker ->
+        if (sticker != null) handleBridgeEvent(BridgeEvent.StickerAdded(sticker))
+      }
+      sendMedia(
+        jid = jid,
+        mediaType = "sticker",
+        base64 = base64,
+        mimeType = "image/webp",
+        replyTo = replyTo,
+      )
     }
   }
 

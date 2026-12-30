@@ -172,4 +172,11 @@
     <string name="calls_not_linked_body">Link your WhatsApp bridge server to view synced call logs.</string>
     <string name="empty_calls_title">No calls yet</string>
     <string name="empty_calls_body">Recent WhatsApp voice and video call logs will appear here.</string>
+    <string name="contacts_picker_title">Select contact</string>
+    <string name="contacts_permission_banner">Allow Contacts access to show your saved names.</string>
+    <string name="channel_readonly_banner">Only channel admins can send messages.</string>
+    <string name="channel_admin_badge">Admin</string>
+    <string name="action_attach_media">Attach media</string>
+    <string name="action_record_voice">Record voice note</string>
+    <string name="action_stop_send_voice">Send voice note</string>
 </resources>
