@@ -15,7 +15,6 @@ import makeWASocket, {
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
   getContentType,
-  makeCacheableSignalKeyStore,
   normalizeMessageContent,
   useMultiFileAuthState,
 } from "@whiskeysockets/baileys";
@@ -1242,18 +1241,27 @@ function waitForSocketReady(timeoutMs = 15000) {
 }
 
 async function resolveWaVersion() {
-  try {
-    if (typeof fetchLatestWaWebVersion === "function") {
-      const live = await fetchLatestWaWebVersion({});
+  if (process.env.USE_LIVE_WA_VERSION === "1" && typeof fetchLatestWaWebVersion === "function") {
+    try {
+      const live = await withTimeout(fetchLatestWaWebVersion({}), 8000, "fetchLatestWaWebVersion");
       if (Array.isArray(live?.version) && live.version.length === 3) {
         return { version: live.version, source: "wa-web" };
       }
+    } catch (err) {
+      console.warn("fetchLatestWaWebVersion failed, falling back:", err?.message || err);
+    }
+  }
+  try {
+    if (typeof fetchLatestBaileysVersion === "function") {
+      const info = await withTimeout(fetchLatestBaileysVersion(), 8000, "fetchLatestBaileysVersion");
+      if (Array.isArray(info?.version) && info.version.length === 3) {
+        return { version: info.version, source: "baileys" };
+      }
     }
   } catch (err) {
-    console.warn("fetchLatestWaWebVersion failed, falling back:", err?.message || err);
+    console.warn("fetchLatestBaileysVersion failed, using bundled version:", err?.message || err);
   }
-  const fallback = await fetchLatestBaileysVersion();
-  return { version: fallback.version, source: "baileys" };
+  return { version: null, source: "bundled" };
 }
 
 function closeCurrentSocket() {
@@ -1286,24 +1294,23 @@ async function startSocket({ resetAuth = false } = {}) {
     fs.mkdirSync(AUTH_DIR, { recursive: true });
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
     const { version, source } = await resolveWaVersion();
-    console.log(`Starting WhatsApp socket with WA v${version.join(".")} (${source})`);
+    console.log(
+      version
+        ? `Starting WhatsApp socket with WA v${version.join(".")} (${source})`
+        : "Starting WhatsApp socket with bundled WA version",
+    );
 
     connectionState = "connecting";
     lastError = "";
     broadcast("status", serverStatusPayload());
 
-    const cachedKeys = typeof makeCacheableSignalKeyStore === "function"
-      ? makeCacheableSignalKeyStore(state.keys, logger)
-      : state.keys;
-
     sock = makeWASocket({
-      version,
+      ...(version ? { version } : {}),
       auth: {
         creds: state.creds,
-        keys: cachedKeys,
+        keys: state.keys,
       },
       logger,
-      printQRInTerminal: false,
       markOnlineOnConnect: false,
       syncFullHistory: false,
       shouldSyncHistoryMessage: (msg) => msg?.syncType !== 4,
@@ -1317,9 +1324,13 @@ async function startSocket({ resetAuth = false } = {}) {
       getMessage: async (key) => {
         const msgId = key?.id;
         if (!msgId) return undefined;
-        const raw = rawMessages.get(msgId) || rawMessages.get(`${resolveCanonicalJid(key?.remoteJid || "")}:${msgId}`);
-        if (raw?.message) return raw.message;
-        return undefined;
+        const canonJid = resolveCanonicalJid(key?.remoteJid || "");
+        const raw = rawMessages.get(`${canonJid}:${msgId}`) || rawMessages.get(msgId);
+        if (!raw?.message) return undefined;
+        if (typeof key?.fromMe === "boolean" && typeof raw.key?.fromMe === "boolean" && key.fromMe !== raw.key.fromMe) {
+          return undefined;
+        }
+        return raw.message;
       },
       browser: Browsers.ubuntu("Chrome"),
     });
@@ -1610,6 +1621,22 @@ async function startSocket({ resetAuth = false } = {}) {
       }
     });
 
+    sock.ev.on("message-receipt.update", (updates) => {
+      for (const item of updates || []) {
+        const jid = resolveCanonicalJid(item.key?.remoteJid || "");
+        const id = item.key?.id;
+        if (!jid || !id || !store.messages.has(jid)) continue;
+        const list = store.messages.get(jid);
+        const found = list.find((m) => m.id === id);
+        if (!found) continue;
+        const receipt = item.receipt || {};
+        if (receipt.readTimestamp || receipt.playedTimestamp) found.status = "read";
+        else if (receipt.receiptTimestamp && found.status !== "read") found.status = "delivered";
+        scheduleSave();
+        broadcast("message_update", found);
+      }
+    });
+
     sock.ev.on("presence.update", ({ id, presences }) => {
       const cleanId = resolveCanonicalJid(id);
       if (isLidJid(cleanId)) return;
@@ -1875,6 +1902,56 @@ app.get("/api/chats/:jid/messages", requireAuth, async (req, res) => {
   res.json({ messages: list });
 });
 
+function isBadRequestError(err) {
+  const code = err?.output?.statusCode ?? err?.data;
+  const msg = String(err?.message || "").toLowerCase();
+  return code === 400 || code === 406 || msg.includes("bad-request") || msg.includes("not-acceptable");
+}
+
+function formatSendError(err) {
+  const status = err?.output?.statusCode;
+  const data = err?.data;
+  const msg = err?.message || String(err || "Unknown error");
+  const details = [];
+  if (status) details.push(`status=${status}`);
+  if (data !== undefined && data !== null && typeof data !== "object") details.push(`data=${data}`);
+  return details.length ? `${msg} (${details.join(", ")})` : msg;
+}
+
+function logSendFailure(stage, jid, err) {
+  const stackLine = String(err?.stack || "").split("\n").slice(0, 3).join(" | ");
+  console.warn(`sendMessage [${stage}] failed for ${jid}: ${formatSendError(err)}${stackLine ? ` :: ${stackLine}` : ""}`);
+}
+
+function findMappedLidForPhone(phoneJid) {
+  const target = stripDevice(phoneJid);
+  if (!target || isLidJid(target)) return null;
+  for (const [lid, phone] of store.lidToPhone.entries()) {
+    if (stripDevice(phone) === target && isLidJid(lid)) {
+      return lid;
+    }
+  }
+  return null;
+}
+
+function clearPeerSessionFiles(jid) {
+  const digits = phoneDigits(jid);
+  if (!digits || digits.length < 5) return 0;
+  let removed = 0;
+  try {
+    const pattern = new RegExp(`^session-${digits}([._:-].*)?\\.json$`);
+    const files = fs.readdirSync(AUTH_DIR);
+    for (const file of files) {
+      if (pattern.test(file)) {
+        fs.rmSync(path.join(AUTH_DIR, file), { force: true });
+        removed += 1;
+      }
+    }
+  } catch {
+  }
+  return removed;
+}
+
 async function resolveSendJid(jid) {
   let target = resolveCanonicalJid(jid);
   if (!isGroupJid(target) && !isChannelJid(target) && target !== "status@broadcast" && sock && typeof sock.onWhatsApp === "function") {
@@ -1893,15 +1970,55 @@ async function sendMessageSafe(jid, content, options = {}) {
   try {
     return await withTimeout(sock.sendMessage(jid, content, options), 20_000, "sendMessage");
   } catch (err) {
-    const code = err?.output?.statusCode || err?.data;
-    const msg = String(err?.message || "").toLowerCase();
-    const isBadReq = code === 400 || code === 406 || msg.includes("bad-request") || msg.includes("not-acceptable");
-    if (!isBadReq) throw err;
-    console.warn(`sendMessage bad-request for ${jid}, retrying cleanly without quote...`);
+    if (!isBadRequestError(err)) throw err;
+    logSendFailure("initial", jid, err);
+
     const retryJid = await resolveSendJid(jid);
-    const retryOpts = { ...options };
-    delete retryOpts.quoted;
-    return await withTimeout(sock.sendMessage(retryJid, content, retryOpts), 20_000, "sendMessage retry");
+    const cleanOpts = { ...options };
+    delete cleanOpts.quoted;
+
+    try {
+      console.warn(`sendMessage bad-request for ${jid}, retrying cleanly without quote -> ${retryJid}...`);
+      return await withTimeout(sock.sendMessage(retryJid, content, cleanOpts), 20_000, "sendMessage retry");
+    } catch (retryErr) {
+      if (!isBadRequestError(retryErr)) throw retryErr;
+      logSendFailure("clean-retry", retryJid, retryErr);
+
+      const isDirect = !isGroupJid(retryJid) && !isChannelJid(retryJid) && retryJid !== "status@broadcast";
+      if (!isDirect) throw retryErr;
+
+      const removed = clearPeerSessionFiles(retryJid);
+      console.warn(`Cleared ${removed} stale session file(s) for ${retryJid}, asserting fresh session...`);
+      if (typeof sock.assertSessions === "function") {
+        try {
+          await withTimeout(sock.assertSessions([retryJid], true), 10_000, "assertSessions");
+        } catch (sessErr) {
+          console.warn(`assertSessions failed for ${retryJid}:`, sessErr?.message || sessErr);
+        }
+      }
+
+      try {
+        return await withTimeout(sock.sendMessage(retryJid, content, cleanOpts), 20_000, "sendMessage fresh-session retry");
+      } catch (freshErr) {
+        if (!isBadRequestError(freshErr)) throw freshErr;
+        logSendFailure("fresh-session-retry", retryJid, freshErr);
+
+        const mappedLid = findMappedLidForPhone(retryJid);
+        if (!mappedLid) {
+          throw new Error(`WhatsApp rejected send (${formatSendError(freshErr)}). Try unlinking and re-pairing in Termux if this happens for all contacts.`);
+        }
+
+        clearPeerSessionFiles(mappedLid);
+        if (typeof sock.assertSessions === "function") {
+          try {
+            await withTimeout(sock.assertSessions([mappedLid], true), 10_000, "assertSessions lid");
+          } catch {
+          }
+        }
+        console.warn(`Retrying send via mapped LID ${mappedLid} for ${retryJid}...`);
+        return await withTimeout(sock.sendMessage(mappedLid, content, cleanOpts), 20_000, "sendMessage lid retry");
+      }
+    }
   }
 }
 
