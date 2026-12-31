@@ -104,6 +104,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -135,6 +136,8 @@ import com.example.ui.components.WaMediaContent
 import com.example.ui.components.formatDuration
 import com.example.ui.components.formatLastSeenMillis
 import com.example.ui.components.formatMillisMessageTime
+import com.example.ui.theme.ReadTickOnDarkBubble
+import com.example.ui.theme.ReadTickOnLightBubble
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -171,6 +174,8 @@ fun ConversationScreen(
   onOpenContactInfo: () -> Unit,
   downloadingMediaIds: Set<String> = emptySet(),
   onDownloadMedia: (WaMessage) -> Unit = {},
+  onDownloadHdMedia: (WaMessage) -> Unit = {},
+  initialUnreadCount: Int = 0,
   onRetryPending: (WaMessage) -> Unit = {},
 ) {
   val context = LocalContext.current
@@ -274,6 +279,31 @@ fun ConversationScreen(
     filtered.distinctBy { it.localKey.ifBlank { it.id } }
   }
   val reversedMessages = remember(visibleMessages) { visibleMessages.asReversed() }
+  var unreadAnchorKey by remember(chatJid) { mutableStateOf<String?>(null) }
+  var unreadAnchorCount by remember(chatJid) { mutableIntStateOf(0) }
+  var didInitialScroll by remember(chatJid) { mutableStateOf(false) }
+
+  LaunchedEffect(chatJid, visibleMessages.size, initialUnreadCount, searchQuery) {
+    if (searchQuery.isNotBlank() || visibleMessages.isEmpty()) return@LaunchedEffect
+    if (!didInitialScroll) {
+      if (initialUnreadCount > 0) {
+        val incomingIndices = visibleMessages.indices.filter { !visibleMessages[it].fromMe }
+        val targetOriginalIdx = if (incomingIndices.isNotEmpty()) {
+          val pickFrom = (incomingIndices.size - initialUnreadCount).coerceAtLeast(0)
+          incomingIndices[pickFrom]
+        } else {
+          (visibleMessages.size - initialUnreadCount).coerceIn(0, visibleMessages.lastIndex)
+        }
+        val targetMsg = visibleMessages[targetOriginalIdx]
+        unreadAnchorKey = targetMsg.localKey.ifBlank { targetMsg.id }
+        unreadAnchorCount = initialUnreadCount
+        val revIdx = (visibleMessages.lastIndex - targetOriginalIdx).coerceIn(0, reversedMessages.lastIndex)
+        listState.scrollToItem(revIdx)
+      }
+      didInitialScroll = true
+    }
+  }
+
   val showScrollDown by remember {
     derivedStateOf {
       listState.firstVisibleItemIndex > 1
@@ -307,7 +337,7 @@ fun ConversationScreen(
   }
   val prevCount = remember(chatJid) { mutableIntStateOf(messages.size) }
   LaunchedEffect(messages.size) {
-    if (messages.size > prevCount.intValue && listState.firstVisibleItemIndex <= 1 && searchQuery.isBlank()) {
+    if (didInitialScroll && messages.size > prevCount.intValue && listState.firstVisibleItemIndex <= 1 && searchQuery.isBlank()) {
       listState.animateScrollToItem(0)
     }
     prevCount.intValue = messages.size
@@ -748,6 +778,8 @@ fun ConversationScreen(
                 val currentDay = dayLabelMillis(message.timestamp)
                 val showDateHeader = currentDay.isNotEmpty() && currentDay != dayLabelMillis(prev?.timestamp ?: 0L)
                 val isStarred = "$chatJid:${message.id}" in preferences.starredMessageIds || message.starred
+                val msgKey = message.localKey.ifBlank { message.id }
+                val showUnreadDivider = searchQuery.isBlank() && unreadAnchorKey != null && unreadAnchorKey == msgKey
 
                 Column {
                   if (showDateHeader) {
@@ -767,18 +799,59 @@ fun ConversationScreen(
                       }
                     }
                   }
+                  if (showUnreadDivider) {
+                    Row(
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 8.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                      Box(
+                        modifier = Modifier
+                          .weight(1f)
+                          .height(1.dp)
+                          .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                      )
+                      Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                      ) {
+                        Text(
+                          text = if (unreadAnchorCount <= 1) {
+                            stringResource(R.string.unread_divider_one)
+                          } else {
+                            stringResource(R.string.unread_divider_many, unreadAnchorCount)
+                          },
+                          style = MaterialTheme.typography.labelMedium,
+                          fontWeight = FontWeight.SemiBold,
+                          color = MaterialTheme.colorScheme.onPrimaryContainer,
+                          modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        )
+                      }
+                      Box(
+                        modifier = Modifier
+                          .weight(1f)
+                          .height(1.dp)
+                          .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                      )
+                    }
+                  }
                   WaMessageBubble(
                     message = message,
                     fullMediaUrl = resolveMediaUrl(message.mediaUrl),
+                    fullHdMediaUrl = resolveMediaUrl(message.hdMediaUrl),
                     showSenderLabel = (chat?.isGroup == true || isChannel) && !message.fromMe,
                     isStarred = isStarred,
                     isDownloading = message.id in downloadingMediaIds,
+                    isDownloadingHd = !message.hdMediaId.isNullOrBlank() && message.hdMediaId in downloadingMediaIds,
                     textSize = messageTextSize,
                     showReadTicks = preferences.readReceipts,
                     audioPlayer = audioPlayer,
                     playingUrl = playingAudioUrl,
                     onPlayingUrlChange = { playingAudioUrl = it },
                     onDownloadClick = { onDownloadMedia(message) },
+                    onDownloadHdClick = { onDownloadHdMedia(message) },
                     onRetryClick = { onRetryPending(message) },
                     onLongPress = { selectedMessage = message },
                   )
@@ -813,15 +886,18 @@ fun ConversationScreen(
 private fun WaMessageBubble(
   message: WaMessage,
   fullMediaUrl: String?,
+  fullHdMediaUrl: String?,
   showSenderLabel: Boolean,
   isStarred: Boolean,
   isDownloading: Boolean,
+  isDownloadingHd: Boolean,
   textSize: androidx.compose.ui.unit.TextUnit,
   showReadTicks: Boolean,
   audioPlayer: InlineAudioPlayer,
   playingUrl: String?,
   onPlayingUrlChange: (String?) -> Unit,
   onDownloadClick: () -> Unit,
+  onDownloadHdClick: () -> Unit,
   onRetryClick: () -> Unit,
   onLongPress: () -> Unit,
 ) {
@@ -838,6 +914,11 @@ private fun WaMessageBubble(
     isStickerOnly -> MaterialTheme.colorScheme.onSurfaceVariant
     message.fromMe -> MaterialTheme.colorScheme.onPrimary
     else -> MaterialTheme.colorScheme.onSurface
+  }
+  val bubbleReadTint = if (bubbleColor.luminance() > 0.5f) {
+    ReadTickOnLightBubble
+  } else {
+    ReadTickOnDarkBubble
   }
   val shape = if (message.fromMe) {
     RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 6.dp)
@@ -911,9 +992,12 @@ private fun WaMessageBubble(
           WaMediaContent(
             message = message,
             fullMediaUrl = fullMediaUrl,
+            fullHdMediaUrl = fullHdMediaUrl,
             textColor = textColor,
             isDownloading = isDownloading,
+            isDownloadingHd = isDownloadingHd,
             onDownloadClick = onDownloadClick,
+            onDownloadHdClick = onDownloadHdClick,
             audioPlayer = audioPlayer,
             playingUrl = playingUrl,
             onPlayingUrlChange = onPlayingUrlChange,
@@ -924,7 +1008,7 @@ private fun WaMessageBubble(
                   isStarred = isStarred,
                   showReadTicks = showReadTicks,
                   tint = Color.White,
-                  readTint = MaterialTheme.colorScheme.primaryContainer,
+                  readTint = ReadTickOnDarkBubble,
                 )
               }
             } else null,
@@ -958,7 +1042,7 @@ private fun WaMessageBubble(
                 isStarred = isStarred,
                 showReadTicks = showReadTicks,
                 tint = textColor.copy(alpha = 0.72f),
-                readTint = MaterialTheme.colorScheme.tertiaryContainer,
+                readTint = bubbleReadTint,
               )
             }
           }
@@ -974,7 +1058,7 @@ private fun WaMessageBubble(
               isStarred = isStarred,
               showReadTicks = showReadTicks,
               tint = MaterialTheme.colorScheme.onSurfaceVariant,
-              readTint = MaterialTheme.colorScheme.primary,
+              readTint = ReadTickOnDarkBubble,
             )
           }
         }

@@ -27,6 +27,8 @@ import com.example.data.ConversationFlag
 import com.example.data.UserDirectory
 import com.example.data.UserPreferences
 import com.example.data.UserPrivate
+import com.example.notifications.ActiveChatTracker
+import com.example.notifications.BridgeForegroundService
 import com.example.notifications.ChatNotificationManager
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
@@ -234,6 +236,17 @@ class ChatViewModel(
       }
     }
     viewModelScope.launch {
+      combine(preferences.bridgeConfig, chatPreferences) { cfg, prefs ->
+        cfg to prefs.notificationsEnabled
+      }.collect { (cfg, notificationsEnabled) ->
+        if (cfg.isConfigured && notificationsEnabled) {
+          BridgeForegroundService.start(appContext)
+        } else {
+          BridgeForegroundService.stop(appContext)
+        }
+      }
+    }
+    viewModelScope.launch {
       preferences.bridgeConfig.collect { cfg ->
         restartBridgeConnection(cfg)
       }
@@ -333,18 +346,30 @@ class ChatViewModel(
             viewModelScope.launch { bridgeClient.markChatRead(cfg, msg.jid) }
           }
         }
-        if (!msg.fromMe && !isViewing && !isMuted && prefs.notificationsEnabled) {
+        if (!msg.fromMe && !isViewing && !isMuted && prefs.notificationsEnabled &&
+          ActiveChatTracker.shouldNotifyMessage(msg.jid, msg.id)
+        ) {
+          val isGroup = msg.jid.endsWith("@g.us")
+          val isChannel = msg.jid.endsWith("@newsletter")
+          val matchedChannel = if (isChannel) _waChannels.value.firstOrNull { it.jid == msg.jid } else null
           ChatNotificationManager.showMessageNotification(
             context = appContext,
             conversationId = msg.jid,
             peerUid = msg.jid,
-            peerName = chat?.name ?: msg.senderName,
+            peerName = chat?.name ?: matchedChannel?.name ?: msg.senderName,
+            senderName = msg.senderName,
             messageText = msg.text,
             showPreview = prefs.showNotificationPreview,
-            enableDirectReply = prefs.directReplyEnabled,
+            enableDirectReply = prefs.directReplyEnabled && !isChannel,
             vibrate = prefs.vibrateOnMessage,
             timestampMillis = msg.timestamp,
+            avatarUrl = resolveMediaUrl(chat?.avatarUrl ?: matchedChannel?.avatarUrl),
+            isGroup = isGroup,
+            isChannel = isChannel,
+            isMuted = isMuted,
           )
+        } else if (!msg.fromMe) {
+          ActiveChatTracker.markMessageSeen(msg.jid, msg.id)
         }
       }
       is BridgeEvent.MessageUpdated -> {
@@ -607,6 +632,7 @@ class ChatViewModel(
       viewModelScope.launch { bridgeClient.sendTyping(cfg, prev, false) }
     }
     _activeChatJid.value = jid
+    ActiveChatTracker.activeChatJid = jid
     if (!jid.isNullOrBlank() && cfg.isConfigured) {
       ChatNotificationManager.cancelConversation(appContext, jid)
       viewModelScope.launch {
@@ -912,6 +938,28 @@ class ChatViewModel(
     }
   }
 
+  fun downloadHdMessageMedia(message: WaMessage) {
+    val hdId = message.hdMediaId ?: return
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) return
+    if (hdId in _downloadingMediaIds.value) return
+    viewModelScope.launch {
+      _downloadingMediaIds.value = _downloadingMediaIds.value + hdId
+      bridgeClient.downloadMedia(cfg, hdId, message.jid)
+        .onSuccess { size ->
+          val map = _messagesByJid.value.toMutableMap()
+          map[message.jid] = map[message.jid].orEmpty().map {
+            if (it.id == message.id) it.copy(hdMediaDownloaded = true, hdMediaSize = if (size > 0L) size else it.hdMediaSize) else it
+          }
+          _messagesByJid.value = map
+        }
+        .onFailure {
+          _actionError.value = it.localizedMessage ?: "Failed to download HD image."
+        }
+      _downloadingMediaIds.value = _downloadingMediaIds.value - hdId
+    }
+  }
+
   fun downloadStatusMedia(status: WaStatus, onResult: (Boolean) -> Unit = {}) {
     val cfg = bridgeConfig.value
     if (!cfg.isConfigured) {
@@ -1059,6 +1107,28 @@ class ChatViewModel(
           onSent()
         }
         .onFailure { _actionError.value = it.localizedMessage ?: "Failed to reply to status." }
+    }
+  }
+
+  fun toggleStatusLove(status: WaStatus) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) {
+      _actionError.value = "Link a WhatsApp bridge server first."
+      return
+    }
+    val nextLiked = !status.likedByMe
+    val emoji = if (nextLiked) "❤️" else ""
+    _waStatuses.value = _waStatuses.value.map {
+      if (it.id == status.id) it.copy(likedByMe = nextLiked) else it
+    }
+    viewModelScope.launch {
+      bridgeClient.reactToStatus(cfg, status.id, emoji)
+        .onFailure { err ->
+          _waStatuses.value = _waStatuses.value.map {
+            if (it.id == status.id) it.copy(likedByMe = status.likedByMe) else it
+          }
+          _actionError.value = err.localizedMessage ?: "Failed to react to status."
+        }
     }
   }
 

@@ -69,3 +69,7 @@ val ErrorDark = Color(0xFFFFB4AB)
 val OnErrorDark = Color(0xFF690005)
 val ErrorContainerDark = Color(0xFF93000A)
 val OnErrorContainerDark = Color(0xFFFFDAD6)
+
+val ReadTickOnDarkBubble = Color(0xFF53BDEB)
+val ReadTickOnLightBubble = Color(0xFF0057B8)
+val StatusLoveRed = Color(0xFFFF4D6D)

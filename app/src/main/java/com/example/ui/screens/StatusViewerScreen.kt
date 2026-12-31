@@ -35,6 +35,8 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BrokenImage
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Pause
@@ -58,6 +60,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -90,6 +93,7 @@ import com.example.ui.components.CachedVideoTexturePlayer
 import com.example.ui.components.UserAvatar
 import com.example.ui.components.formatDuration
 import com.example.ui.components.formatMillisRelativeTime
+import com.example.ui.theme.StatusLoveRed
 import kotlinx.coroutines.delay
 
 internal fun statusTextFontSize(length: Int): TextUnit = when {
@@ -113,6 +117,7 @@ fun StatusViewerScreen(
   onDeleteStatus: (String, () -> Unit) -> Unit = { _, _ -> },
   onDownloadStatusMedia: (WaStatus, (Boolean) -> Unit) -> Unit = { _, _ -> },
   onReply: (WaStatus, String, () -> Unit) -> Unit,
+  onToggleLove: (WaStatus) -> Unit = {},
   onAddMoreStatus: () -> Unit,
   onBack: () -> Unit,
 ) {
@@ -409,26 +414,28 @@ fun StatusViewerScreen(
             } else {
               mediaUrl
             }
-            CachedVideoTexturePlayer(
-              url = playUrl,
-              paused = isPaused || isTypingReply || replyText.isNotBlank() || showDeleteDialog,
-              looping = false,
-              onDownloadProgress = { videoDownloadProgress = it },
-              onPrepared = { durationMs ->
-                isVideoBuffering = false
-                if (durationMs > 1000L) mediaDurationMs = durationMs
-              },
-              onBufferingChanged = { isVideoBuffering = it },
-              onError = { reason ->
-                isVideoBuffering = false
-                videoErrorDetail = reason
-                videoError = true
-              },
-              onCompleted = {
-                if (safeIndex < items.lastIndex) currentIndex = safeIndex + 1 else safeExit()
-              },
-              modifier = Modifier.fillMaxSize(),
-            )
+            key(status.id, retryNonce) {
+              CachedVideoTexturePlayer(
+                url = playUrl,
+                paused = isPaused || isTypingReply || replyText.isNotBlank() || showDeleteDialog,
+                looping = false,
+                onDownloadProgress = { videoDownloadProgress = it },
+                onPrepared = { durationMs ->
+                  isVideoBuffering = false
+                  if (durationMs > 1000L) mediaDurationMs = durationMs
+                },
+                onBufferingChanged = { isVideoBuffering = it },
+                onError = { reason ->
+                  isVideoBuffering = false
+                  videoErrorDetail = reason
+                  videoError = true
+                },
+                onCompleted = {
+                  if (safeIndex < items.lastIndex) currentIndex = safeIndex + 1 else safeExit()
+                },
+                modifier = Modifier.fillMaxSize(),
+              )
+            }
             if (isVideoBuffering) {
               Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -694,6 +701,21 @@ fun StatusViewerScreen(
               .weight(1f)
               .testTag("status_reply_input"),
           )
+          FilledIconButton(
+            onClick = { onToggleLove(status) },
+            colors = IconButtonDefaults.filledIconButtonColors(
+              containerColor = Color.Black.copy(alpha = 0.45f),
+              contentColor = if (status.likedByMe) StatusLoveRed else Color.White,
+            ),
+            modifier = Modifier
+              .size(50.dp)
+              .testTag("status_love_button"),
+          ) {
+            Icon(
+              imageVector = if (status.likedByMe) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+              contentDescription = stringResource(R.string.status_react_love),
+            )
+          }
           FilledIconButton(
             onClick = {
               val outgoing = replyText.trim()

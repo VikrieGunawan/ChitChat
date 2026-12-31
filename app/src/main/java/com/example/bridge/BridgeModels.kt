@@ -100,6 +100,11 @@ data class WaMessage(
   val replyToSender: String? = null,
   val reactions: Map<String, String> = emptyMap(),
   val localKey: String = "",
+  val hasHd: Boolean = false,
+  val hdMediaId: String? = null,
+  val hdMediaUrl: String? = null,
+  val hdMediaSize: Long = 0L,
+  val hdMediaDownloaded: Boolean = false,
 )
 
 data class WaStatus(
@@ -120,6 +125,7 @@ data class WaStatus(
   val viewed: Boolean = false,
   val timestamp: Long = 0L,
   val fromMe: Boolean = false,
+  val likedByMe: Boolean = false,
 )
 
 data class WaStatusGroup(

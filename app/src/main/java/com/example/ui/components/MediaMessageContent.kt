@@ -74,15 +74,23 @@ fun WaMediaContent(
   playingUrl: String?,
   onPlayingUrlChange: (String?) -> Unit,
   fullBleedOverlay: (@Composable () -> Unit)? = null,
+  fullHdMediaUrl: String? = null,
+  isDownloadingHd: Boolean = false,
+  onDownloadHdClick: () -> Unit = {},
 ) {
   var openImageViewer by remember { mutableStateOf(false) }
   var openVideoViewer by remember { mutableStateOf(false) }
   val needsDownload = !message.mediaDownloaded && !message.fromMe
   val isPendingUpload = message.fromMe && message.status == "pending"
+  val activeImageUrl = if (message.hasHd && message.hdMediaDownloaded && !fullHdMediaUrl.isNullOrBlank()) {
+    fullHdMediaUrl
+  } else {
+    fullMediaUrl
+  }
 
-  if (openImageViewer && !fullMediaUrl.isNullOrBlank()) {
+  if (openImageViewer && !activeImageUrl.isNullOrBlank()) {
     FullscreenImageViewerDialog(
-      imageUrl = fullMediaUrl,
+      imageUrl = activeImageUrl,
       contentDescription = message.text.ifBlank { "Image" },
       onDismiss = { openImageViewer = false },
     )
@@ -309,9 +317,9 @@ fun WaMediaContent(
             isDownloading = isDownloading,
             isVideo = false,
           )
-        } else if (!fullMediaUrl.isNullOrBlank()) {
+        } else if (!activeImageUrl.isNullOrBlank()) {
           SubcomposeAsyncImage(
-            model = fullMediaUrl,
+            model = activeImageUrl,
             contentDescription = message.text,
             contentScale = ContentScale.Crop,
             loading = {
@@ -329,6 +337,49 @@ fun WaMediaContent(
             },
             modifier = Modifier.fillMaxSize(),
           )
+        }
+        if (message.hasHd && !fullHdMediaUrl.isNullOrBlank() && !needsDownload) {
+          Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = Color.Black.copy(alpha = if (message.hdMediaDownloaded) 0.55f else 0.72f),
+            modifier = Modifier
+              .align(Alignment.TopStart)
+              .padding(8.dp)
+              .minimumInteractiveComponentSize()
+              .clip(RoundedCornerShape(10.dp))
+              .clickable(enabled = !message.hdMediaDownloaded && !isDownloadingHd, onClick = onDownloadHdClick),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              when {
+                isDownloadingHd -> CircularProgressIndicator(
+                  color = Color.White,
+                  trackColor = Color.Transparent,
+                  strokeWidth = 1.8.dp,
+                  modifier = Modifier.size(12.dp),
+                )
+                !message.hdMediaDownloaded -> Icon(
+                  imageVector = Icons.Rounded.Download,
+                  contentDescription = stringResource(R.string.media_hd_download),
+                  tint = Color.White,
+                  modifier = Modifier.size(13.dp),
+                )
+              }
+              Text(
+                text = if (!message.hdMediaDownloaded && message.hdMediaSize > 0L) {
+                  "${stringResource(R.string.media_hd_badge)} · ${formatMediaSize(message.hdMediaSize, "")}"
+                } else {
+                  stringResource(R.string.media_hd_badge)
+                },
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+              )
+            }
+          }
         }
         if (isPendingUpload) {
           Box(

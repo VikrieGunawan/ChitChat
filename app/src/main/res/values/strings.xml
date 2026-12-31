@@ -231,4 +231,18 @@
     <string name="contact_info_business_website">Website</string>
     <string name="contact_info_business_email">Email</string>
     <string name="contact_info_business_address">Address</string>
+    <string name="media_hd_badge">HD</string>
+    <string name="media_hd_download">Download HD</string>
+    <string name="status_react_love">Love status</string>
+    <string name="unread_divider_one">1 unread message</string>
+    <string name="unread_divider_many">%1$d unread messages</string>
+    <string name="notification_service_channel_name">Background sync</string>
+    <string name="notification_service_channel_desc">Keeps message notifications active in the background</string>
+    <string name="notification_service_title">ChitChat</string>
+    <string name="notification_service_text">Listening for incoming messages</string>
+    <string name="notification_summary_title">ChitChat</string>
+    <string name="notification_summary_many">%1$d new messages from %2$d chats</string>
+    <string name="notification_summary_one">%1$d new message</string>
+    <string name="notification_group_label">Group</string>
+    <string name="notification_channel_label">Channel</string>
 </resources>

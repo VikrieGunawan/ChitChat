@@ -30,6 +30,10 @@ class ReplyReceiver : BroadcastReceiver() {
             client.markChatRead(bridgeConfig, chatJid)
             ChatNotificationManager.cancelConversation(appContext, chatJid)
           }
+          ChatNotificationManager.ACTION_MUTE -> {
+            client.updateChatFlag(bridgeConfig, chatJid, muted = true)
+            ChatNotificationManager.cancelConversation(appContext, chatJid)
+          }
           ChatNotificationManager.ACTION_REPLY -> {
             val replyText = RemoteInput.getResultsFromIntent(intent)
               ?.getCharSequence(ChatNotificationManager.KEY_TEXT_REPLY)

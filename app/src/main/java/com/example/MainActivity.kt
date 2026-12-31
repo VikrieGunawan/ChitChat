@@ -11,6 +11,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.Coil
 import coil.ImageLoader
 import coil.decode.ImageDecoderDecoder
+import com.example.notifications.ActiveChatTracker
 import com.example.notifications.ChatNotificationManager
 import com.example.ui.ChitChatRoot
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -43,6 +44,16 @@ class MainActivity : ComponentActivity() {
         },
       )
     }
+  }
+
+  override fun onResume() {
+    super.onResume()
+    ActiveChatTracker.isAppInForeground = true
+  }
+
+  override fun onPause() {
+    ActiveChatTracker.isAppInForeground = false
+    super.onPause()
   }
 
   override fun onNewIntent(intent: Intent) {

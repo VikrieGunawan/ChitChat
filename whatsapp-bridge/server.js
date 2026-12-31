@@ -209,9 +209,13 @@ function storeRawMessage(msgId, jid, msg, isSticker = false) {
     if (stickerRawMessages.size > 2000) {
       let removed = 0;
       for (const k of stickerRawMessages.keys()) {
-        stickerRawMessages.delete(k);
-        removed += 1;
-        if (removed >= 300) break;
+        const bareId = k.includes(":") ? k.slice(k.lastIndexOf(":") + 1) : k;
+        const sk = k.includes(":") ? k : `${jid || ""}:${bareId}`;
+        if (!store.starredMessageIds.has(sk) && !store.starredStickers.has(bareId)) {
+          stickerRawMessages.delete(k);
+          removed += 1;
+          if (removed >= 300) break;
+        }
       }
     }
   }
@@ -526,6 +530,7 @@ const store = {
   lidToPhone: new Map(),
   stickers: new Map(),
   stickerMeta: new Map(),
+  starredStickers: new Map(),
   mediaFiles: new Map(),
   typing: new Map(),
   presence: new Map(),
@@ -655,6 +660,9 @@ function loadStore() {
     for (const [id, meta] of Object.entries(raw.stickerMeta || {})) {
       if (id && meta?.stickerMessage?.mediaKey) store.stickerMeta.set(id, meta);
     }
+    for (const item of raw.starredStickers || []) {
+      if (item?.id && item?.jid) store.starredStickers.set(item.id, item);
+    }
     for (const [id, info] of Object.entries(raw.mediaFiles || {})) {
       if (id && info?.path && fs.existsSync(info.path)) store.mediaFiles.set(id, info);
     }
@@ -715,6 +723,7 @@ function scheduleSave() {
           .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
           .slice(0, MAX_STICKERS),
         stickerMeta: stickerMetaObj,
+        starredStickers: Array.from(store.starredStickers.values()).slice(-1000),
         mediaFiles: mediaObj,
         starredMessageIds: Array.from(store.starredMessageIds),
         statusRecipients: statusRecipientsObj,
@@ -920,6 +929,9 @@ function extractMediaAndText(message) {
     return { text: inner.extendedTextMessage.text, mediaType: "text", mimetype: null, fileName: null, ptt: false, seconds: 0, hasMedia: false, sha256: null };
   }
   if (inner.imageMessage) {
+    const imgW = Number(inner.imageMessage.width || 0);
+    const imgH = Number(inner.imageMessage.height || 0);
+    const imgLen = Number(inner.imageMessage.fileLength || 0);
     return {
       text: inner.imageMessage.caption || "Photo",
       mediaType: "image",
@@ -927,10 +939,11 @@ function extractMediaAndText(message) {
       fileName: null,
       ptt: false,
       seconds: 0,
-      width: Number(inner.imageMessage.width || 0),
-      height: Number(inner.imageMessage.height || 0),
-      fileSize: Number(inner.imageMessage.fileLength || 0),
+      width: imgW,
+      height: imgH,
+      fileSize: imgLen,
       hasMedia: true,
+      isHd: imgW >= 1600 || imgH >= 1600 || imgLen >= 1_200_000,
       sha256: inner.imageMessage.fileSha256 ? Buffer.from(inner.imageMessage.fileSha256).toString("hex") : null,
     };
   }
@@ -1137,7 +1150,16 @@ async function ensureMediaFile(mediaId, jidHint, { force = false } = {}) {
         if (m) {
           m.mediaDownloaded = true;
           m.mediaSize = info.size;
+          scheduleSave();
           broadcast("message_update", m);
+        } else {
+          const parent = list.find((item) => item.hdMediaId === mediaId);
+          if (parent) {
+            parent.hdMediaDownloaded = true;
+            parent.hdMediaSize = info.size;
+            scheduleSave();
+            broadcast("message_update", parent);
+          }
         }
       }
       return info;
@@ -1658,8 +1680,19 @@ function recordMessage(msg, { isHistory = false } = {}) {
 
   if (parsed.hasMedia) {
     storeRawMessage(msgId, jid, msg, parsed.mediaType === "sticker");
-    if (parsed.mediaType === "sticker" && jid !== "status@broadcast" && isStarred) {
-      void cacheStickerFromMessage(msgId, jid, msg, parsed, fromMe);
+    if (parsed.mediaType === "sticker" && jid !== "status@broadcast") {
+      if (isStarred) {
+        store.starredStickers.set(msgId, {
+          id: msgId,
+          jid,
+          senderId: senderJid,
+          fromMe,
+          timestamp,
+          sha256: parsed.sha256 || null,
+        });
+        console.log(`Sticker captured (starred): jid=${jid} id=${msgId} fromMe=${fromMe}`);
+        void cacheStickerFromMessage(msgId, jid, msg, parsed, fromMe);
+      }
     }
   }
 
@@ -1691,6 +1724,7 @@ function recordMessage(msg, { isHistory = false } = {}) {
       mediaDownloaded: cachedNow,
       mediaSize: cachedSize,
       viewed: fromMe ? true : Boolean(prevStatus?.viewed),
+      likedByMe: Boolean(prevStatus?.likedByMe),
     };
     store.statuses.set(msgId, statusItem);
     scheduleSave();
@@ -1741,7 +1775,61 @@ function recordMessage(msg, { isHistory = false } = {}) {
       Math.abs((m.timestamp || 0) - normalized.timestamp) < 12_000,
     ),
   );
-  const isDuplicate = Boolean(existingById || isMediaEcho);
+  let mergedIntoHdPair = false;
+  if (!existingById && !isMediaEcho && parsed.mediaType === "image") {
+    const newRatio = normalized.width > 0 && normalized.height > 0 ? normalized.width / normalized.height : 0;
+    const newCap = (normalized.text || "").trim().toLowerCase();
+    const pair = list.find((m) => {
+      if (m.mediaType !== "image" || m.fromMe !== normalized.fromMe || m.senderId !== normalized.senderId) return false;
+      if (Math.abs((m.timestamp || 0) - normalized.timestamp) > 20_000) return false;
+      const existingCap = (m.text || "").trim().toLowerCase();
+      if (newCap !== existingCap && !(newCap === "photo" || existingCap === "photo")) return false;
+      if (m.sha256 && normalized.sha256 && m.sha256 === normalized.sha256) return false;
+      const oldRatio = m.width > 0 && m.height > 0 ? m.width / m.height : 0;
+      if (newRatio > 0 && oldRatio > 0 && Math.abs(newRatio - oldRatio) > 0.08) return false;
+      const oldArea = (m.width || 0) * (m.height || 0);
+      const newArea = (normalized.width || 0) * (normalized.height || 0);
+      const oldSize = m.mediaSize || 0;
+      const newSize = normalized.mediaSize || 0;
+      const sizeDiffers = (oldSize > 0 && newSize > 0 && Math.abs(oldSize - newSize) > 20_000) ||
+        (oldArea > 0 && newArea > 0 && Math.abs(oldArea - newArea) > 100_000);
+      return sizeDiffers;
+    });
+    if (pair) {
+      mergedIntoHdPair = true;
+      const oldScore = (pair.width || 0) * (pair.height || 0) || pair.mediaSize || 0;
+      const newScore = (normalized.width || 0) * (normalized.height || 0) || normalized.mediaSize || 0;
+      const hdVersion = newScore >= oldScore ? normalized : pair;
+      const stdVersion = newScore >= oldScore ? pair : normalized;
+      const hdId = hdVersion.hdMediaId || hdVersion.id;
+      const hdUrl = hdVersion.hdMediaUrl || hdVersion.mediaUrl;
+      const hdSize = hdVersion.hdMediaSize || hdVersion.mediaSize || 0;
+      const hdDownloaded = Boolean(hdVersion.hdMediaDownloaded || isMediaCached(hdId));
+      const hdW = hdVersion.width || 0;
+      const hdH = hdVersion.height || 0;
+      pair.id = stdVersion.id;
+      pair.mediaUrl = stdVersion.mediaUrl;
+      pair.mediaSize = stdVersion.mediaSize;
+      pair.width = stdVersion.width;
+      pair.height = stdVersion.height;
+      pair.mediaDownloaded = stdVersion.mediaDownloaded;
+      pair.sha256 = stdVersion.sha256;
+      pair.hasHd = true;
+      pair.hdMediaId = hdId;
+      pair.hdMediaUrl = hdUrl;
+      pair.hdMediaSize = hdSize;
+      pair.hdMediaDownloaded = hdDownloaded;
+      pair.hdWidth = hdW;
+      pair.hdHeight = hdH;
+      if (pair.text === "Photo" && normalized.text && normalized.text !== "Photo") {
+        pair.text = normalized.text;
+      }
+      scheduleSave();
+      broadcast("message_update", pair);
+      console.log(`Merged HD/non-HD image pair in ${jid}: std=${pair.id} (${pair.width}x${pair.height}) hd=${pair.hdMediaId} (${pair.hdWidth}x${pair.hdHeight})`);
+    }
+  }
+  const isDuplicate = Boolean(existingById || isMediaEcho || mergedIntoHdPair);
   const seenKey = `${jid}:${normalized.id}`;
   const wasAlreadySeen = isDuplicate || seenMessageIds.has(seenKey);
   if (!isDuplicate) {
@@ -2733,6 +2821,8 @@ app.post("/api/stickers/sync", requireAuth, async (_req, res) => {
   const missingRefetches = [];
   const refetchChats = new Set();
 
+  const seenStarredIds = new Set();
+
   for (const [jid, list] of store.messages.entries()) {
     for (const msg of list) {
       totalMessages += 1;
@@ -2742,6 +2832,15 @@ app.post("/api/stickers/sync", requireAuth, async (_req, res) => {
       const sk = `${jid}:${msg.id}`;
       const isStarred = Boolean(msg.starred || store.starredMessageIds.has(sk));
       if (msg.mediaType === "sticker" && isStarred) {
+        seenStarredIds.add(msg.id);
+        store.starredStickers.set(msg.id, {
+          id: msg.id,
+          jid,
+          senderId: msg.senderId || null,
+          fromMe: Boolean(msg.fromMe),
+          timestamp: msg.timestamp || 0,
+          sha256: msg.sha256 || null,
+        });
         starredFound += 1;
         const raw = findRawMessage(msg.id, jid);
         const cached = isMediaCached(msg.id);
@@ -2752,13 +2851,30 @@ app.post("/api/stickers/sync", requireAuth, async (_req, res) => {
           const parsed = raw ? extractMediaAndText(raw.message) : { sha256: msg.sha256 || null };
           tasks.push(() => cacheStickerFromMessage(msg.id, jid, raw || { messageTimestamp: msg.timestamp }, parsed, msg.fromMe));
         } else {
-          console.warn(`Starred sticker missing raw meta: jid=${jid} id=${msg.id} fromMe=${Boolean(msg.fromMe)} ts=${msg.timestamp}`);
+          console.warn(`Starred sticker missing raw meta: jid=${jid} id=${msg.id} fromMe=${Boolean(msg.fromMe)} sender=${msg.senderId || "unknown"} ts=${msg.timestamp}`);
           if (!refetchChats.has(jid)) {
             refetchChats.add(jid);
-            missingRefetches.push({ jid, id: msg.id, fromMe: Boolean(msg.fromMe), timestamp: msg.timestamp });
+            missingRefetches.push({ jid, id: msg.id, fromMe: Boolean(msg.fromMe), senderId: msg.senderId || null, timestamp: msg.timestamp });
           }
         }
       }
+    }
+  }
+
+  for (const item of store.starredStickers.values()) {
+    if (!item?.id || !item?.jid || seenStarredIds.has(item.id)) continue;
+    starredFound += 1;
+    const raw = findRawMessage(item.id, item.jid);
+    const cached = isMediaCached(item.id);
+    if (raw) rawAvailable += 1;
+    if (cached) cachedStickersOnDisk += 1;
+    if (raw || cached) {
+      queued += 1;
+      const parsed = raw ? extractMediaAndText(raw.message) : { sha256: item.sha256 || null };
+      tasks.push(() => cacheStickerFromMessage(item.id, item.jid, raw || { messageTimestamp: item.timestamp }, parsed, Boolean(item.fromMe)));
+    } else if (!refetchChats.has(item.jid)) {
+      refetchChats.add(item.jid);
+      missingRefetches.push({ jid: item.jid, id: item.id, fromMe: Boolean(item.fromMe), senderId: item.senderId || null, timestamp: item.timestamp });
     }
   }
 
@@ -2772,19 +2888,23 @@ app.post("/api/stickers/sync", requireAuth, async (_req, res) => {
   }
 
   if (missingRefetches.length > 0 && sock && connectionState === "connected" && typeof sock.fetchMessageHistory === "function") {
-    for (const reqItem of missingRefetches.slice(0, 5)) {
+    for (const reqItem of missingRefetches.slice(0, 12)) {
       try {
+        const key = { remoteJid: reqItem.jid, id: reqItem.id, fromMe: reqItem.fromMe };
+        if (isGroupJid(reqItem.jid) && reqItem.senderId && !reqItem.fromMe) {
+          key.participant = reqItem.senderId;
+        }
         await withTimeout(
           sock.fetchMessageHistory(
-            25,
-            { remoteJid: reqItem.jid, id: reqItem.id, fromMe: reqItem.fromMe },
+            50,
+            key,
             Math.floor(toTimestampMs(reqItem.timestamp, Date.now())),
           ),
-          5000,
+          6000,
           "fetchMessageHistory",
         );
         refetchRequested += 1;
-        console.log(`Requested WA history refetch for missing sticker: jid=${reqItem.jid} id=${reqItem.id}`);
+        console.log(`Requested WA history refetch for missing sticker: jid=${reqItem.jid} id=${reqItem.id} participant=${key.participant || "none"}`);
       } catch (err) {
         console.warn(`fetchMessageHistory failed for ${reqItem.jid}:${reqItem.id}:`, err?.message || err);
       }
@@ -2792,7 +2912,7 @@ app.post("/api/stickers/sync", requireAuth, async (_req, res) => {
   }
 
   console.log(
-    `Starred sticker sync: totalMessages=${totalMessages}, totalStickers=${totalStickersInHistory}, stickerMeta=${store.stickerMeta.size}, starredSet=${store.starredMessageIds.size}, starredStickers=${starredFound}, rawAvailable=${rawAvailable}, cached=${cachedStickersOnDisk}, queued=${queued}, downloaded=${downloaded}, errors=${downloadErrors}, refetchRequested=${refetchRequested}`,
+    `Starred sticker sync: totalMessages=${totalMessages}, totalStickers=${totalStickersInHistory}, stickerMeta=${store.stickerMeta.size}, starredArchive=${store.starredStickers.size}, starredSet=${store.starredMessageIds.size}, starredStickers=${starredFound}, rawAvailable=${rawAvailable}, cached=${cachedStickersOnDisk}, queued=${queued}, downloaded=${downloaded}, errors=${downloadErrors}, refetchRequested=${refetchRequested}`,
   );
   const stickers = Array.from(store.stickers.values())
     .filter((s) => s.savedByUser)
@@ -3693,6 +3813,40 @@ app.post("/api/statuses/:id/reply", requireAuth, async (req, res) => {
   } catch (err) {
     console.error("Failed to reply to status:", err?.message || err);
     res.status(500).json({ error: err?.message || "Failed to reply to status." });
+  }
+});
+
+app.post("/api/statuses/:id/react", requireAuth, async (req, res) => {
+  if (!sock || connectionState !== "connected") {
+    return res.status(503).json({ error: "WhatsApp device is not linked." });
+  }
+  const statusId = decodeURIComponent(req.params.id);
+  const emoji = String(req.body?.emoji ?? "").trim();
+  const status = store.statuses.get(statusId);
+  if (!status || !status.senderJid) {
+    return res.status(404).json({ error: "Status not found." });
+  }
+  const targetJid = resolveCanonicalJid(status.senderJid);
+  const key = {
+    remoteJid: "status@broadcast",
+    participant: targetJid,
+    id: statusId,
+    fromMe: false,
+  };
+  try {
+    await sendMessageSafe(
+      "status@broadcast",
+      { react: { text: emoji, key } },
+      { statusJidList: [targetJid] },
+    );
+    status.likedByMe = Boolean(emoji);
+    store.statuses.set(statusId, status);
+    scheduleSave();
+    broadcast("status_item", status);
+    res.json({ ok: true, id: statusId, emoji, likedByMe: status.likedByMe });
+  } catch (err) {
+    console.error("Failed to react to status:", err?.message || err);
+    res.status(500).json({ error: err?.message || "Failed to react to status." });
   }
 });
 

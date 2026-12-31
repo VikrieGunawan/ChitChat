@@ -507,6 +507,9 @@ private fun AuthenticatedApp(
       val savedDraft by remember(chatJid) { vm.draftFor(chatJid) }
         .collectAsStateWithLifecycle(initialValue = "")
 
+      val initialUnreadCount = remember(chatJid) {
+        allChats.firstOrNull { it.jid == chatJid }?.unreadCount ?: 0
+      }
       LaunchedEffect(chatJid) {
         if (chatJid.isNotBlank()) vm.selectChat(chatJid)
       }
@@ -566,6 +569,8 @@ private fun AuthenticatedApp(
         },
         downloadingMediaIds = downloadingMediaIds,
         onDownloadMedia = vm::downloadMessageMedia,
+        onDownloadHdMedia = vm::downloadHdMessageMedia,
+        initialUnreadCount = initialUnreadCount,
         onRetryPending = { msg ->
           if (chatJid.isNotBlank()) vm.retryPendingMessage(chatJid, msg)
         },
@@ -629,6 +634,7 @@ private fun AuthenticatedApp(
         onReply = { status, text, onSent ->
           vm.replyToStatus(status, text, onSent)
         },
+        onToggleLove = vm::toggleStatusLove,
         onAddMoreStatus = {
           safePopBack("status_viewer/")
           navController.navigate(ROUTE_STATUS_EDITOR) { launchSingleTop = true }

@@ -25,6 +25,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -367,46 +368,48 @@ fun CachedVideoTexturePlayer(
     }
   }
 
-  AndroidView(
-    factory = { ctx ->
-      TextureView(ctx).apply {
-        textureViewRef = this
-        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-          override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-            released = false
-            surfaceTextureReady = st
-          }
-
-          override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
-            val mp = player ?: return
-            if (!isPrepared || released) return
-            val vw = runCatching { mp.videoWidth }.getOrDefault(0)
-            val vh = runCatching { mp.videoHeight }.getOrDefault(0)
-            if (vw > 0 && vh > 0) {
-              applyVideoCenterFit(this@apply, vw, vh)
+  key(url) {
+    AndroidView(
+      factory = { ctx ->
+        TextureView(ctx).apply {
+          textureViewRef = this
+          surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+              released = false
+              surfaceTextureReady = st
             }
-          }
 
-          override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-            released = true
-            isPrepared = false
-            val mp = player
-            val sf = surfaceRef
-            player = null
-            surfaceRef = null
-            surfaceTextureReady = null
-            runCatching { if (mp != null && mp.isPlaying) mp.stop() }
-            runCatching { mp?.release() }
-            runCatching { sf?.release() }
-            return true
-          }
+            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+              val mp = player ?: return
+              if (!isPrepared || released) return
+              val vw = runCatching { mp.videoWidth }.getOrDefault(0)
+              val vh = runCatching { mp.videoHeight }.getOrDefault(0)
+              if (vw > 0 && vh > 0) {
+                applyVideoCenterFit(this@apply, vw, vh)
+              }
+            }
 
-          override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+              released = true
+              isPrepared = false
+              val mp = player
+              val sf = surfaceRef
+              player = null
+              surfaceRef = null
+              surfaceTextureReady = null
+              runCatching { if (mp != null && mp.isPlaying) mp.stop() }
+              runCatching { mp?.release() }
+              runCatching { sf?.release() }
+              return true
+            }
+
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+          }
         }
-      }
-    },
-    modifier = modifier,
-  )
+      },
+      modifier = modifier,
+    )
+  }
 }
 
 private fun applyVideoCenterFit(view: TextureView, videoWidth: Int, videoHeight: Int) {

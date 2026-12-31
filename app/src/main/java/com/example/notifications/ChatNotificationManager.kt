@@ -7,37 +7,101 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.Rect
 import android.os.Build
+import android.util.LruCache
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
 import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.IconCompat
 import com.example.MainActivity
 import com.example.R
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import okhttp3.Request
 
 object ChatNotificationManager {
   const val CHANNEL_ID = "chitchat_messages"
+  const val SERVICE_CHANNEL_ID = "chitchat_background_sync"
+  const val GROUP_KEY_MESSAGES = "com.example.chitchat.MESSAGES"
+  const val SUMMARY_NOTIFICATION_ID = 1001
+  const val SERVICE_NOTIFICATION_ID = 1002
   const val KEY_TEXT_REPLY = "key_text_reply"
   const val ACTION_REPLY = "com.example.action.NOTIFICATION_REPLY"
   const val ACTION_MARK_READ = "com.example.action.NOTIFICATION_MARK_READ"
+  const val ACTION_MUTE = "com.example.action.NOTIFICATION_MUTE"
   const val EXTRA_CONVERSATION_ID = "extra_conversation_id"
   const val EXTRA_PEER_UID = "extra_peer_uid"
   const val EXTRA_PEER_NAME = "extra_peer_name"
   const val EXTRA_NOTIFICATION_ID = "extra_notification_id"
 
+  private const val MAX_MESSAGES_PER_CONVERSATION = 5
+  private val notifyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+  private val avatarClient: OkHttpClient by lazy {
+    OkHttpClient.Builder()
+      .connectTimeout(10, TimeUnit.SECONDS)
+      .readTimeout(15, TimeUnit.SECONDS)
+      .followRedirects(true)
+      .build()
+  }
+
+  private val avatarCache = LruCache<String, Bitmap>(48)
+
+  private data class CachedLine(
+    val senderName: String,
+    val text: String,
+    val timestampMillis: Long,
+  )
+
+  private data class ActiveConversation(
+    val conversationId: String,
+    val peerName: String,
+    val isGroup: Boolean,
+    val isChannel: Boolean,
+    val isMuted: Boolean,
+    val lines: MutableList<CachedLine>,
+  )
+
+  private val historyLock = Any()
+  private val activeConversations = LinkedHashMap<String, ActiveConversation>()
+
   fun ensureChannel(context: Context, vibrate: Boolean = true) {
     val manager = context.getSystemService(NotificationManager::class.java) ?: return
-    if (manager.getNotificationChannel(CHANNEL_ID) != null) return
-    val channel = NotificationChannel(
-      CHANNEL_ID,
-      context.getString(R.string.notification_channel_name),
-      NotificationManager.IMPORTANCE_HIGH,
-    ).apply {
-      description = context.getString(R.string.notification_channel_desc)
-      enableVibration(vibrate)
+    if (manager.getNotificationChannel(CHANNEL_ID) == null) {
+      val channel = NotificationChannel(
+        CHANNEL_ID,
+        context.getString(R.string.notification_channel_name),
+        NotificationManager.IMPORTANCE_HIGH,
+      ).apply {
+        description = context.getString(R.string.notification_channel_desc)
+        enableVibration(vibrate)
+      }
+      manager.createNotificationChannel(channel)
     }
-    manager.createNotificationChannel(channel)
+    if (manager.getNotificationChannel(SERVICE_CHANNEL_ID) == null) {
+      val serviceChannel = NotificationChannel(
+        SERVICE_CHANNEL_ID,
+        context.getString(R.string.notification_service_channel_name),
+        NotificationManager.IMPORTANCE_LOW,
+      ).apply {
+        description = context.getString(R.string.notification_service_channel_desc)
+        setShowBadge(false)
+      }
+      manager.createNotificationChannel(serviceChannel)
+    }
   }
 
   fun hasNotificationPermission(context: Context): Boolean {
@@ -51,29 +115,123 @@ object ChatNotificationManager {
     }
   }
 
-  fun notificationIdFor(conversationId: String): Int = conversationId.hashCode() and 0x7fffffff
+  fun notificationIdFor(conversationId: String): Int =
+    (conversationId.hashCode() and 0x7fffffff).let { if (it < 2000) it + 2000 else it }
 
   fun showMessageNotification(
     context: Context,
     conversationId: String,
     peerUid: String,
     peerName: String,
+    senderName: String = "",
     messageText: String,
     showPreview: Boolean,
     enableDirectReply: Boolean,
     vibrate: Boolean,
     timestampMillis: Long = System.currentTimeMillis(),
+    avatarUrl: String? = null,
+    isGroup: Boolean = conversationId.endsWith("@g.us"),
+    isChannel: Boolean = conversationId.endsWith("@newsletter"),
+    isMuted: Boolean = false,
   ) {
     if (!hasNotificationPermission(context)) return
     ensureChannel(context, vibrate)
 
-    val notificationId = notificationIdFor(conversationId)
+    val appContext = context.applicationContext
+    val resolvedTitle = peerName.ifBlank { appContext.getString(R.string.app_name) }
+    val resolvedSender = when {
+      isGroup && senderName.isNotBlank() -> senderName
+      else -> resolvedTitle
+    }
     val contentBody = if (showPreview && messageText.isNotBlank()) {
       messageText
     } else {
-      context.getString(R.string.notification_new_message)
+      appContext.getString(R.string.notification_new_message)
     }
 
+    val snapshotLines: List<CachedLine>
+    synchronized(historyLock) {
+      val entry = activeConversations.getOrPut(conversationId) {
+        ActiveConversation(
+          conversationId = conversationId,
+          peerName = resolvedTitle,
+          isGroup = isGroup,
+          isChannel = isChannel,
+          isMuted = isMuted,
+          lines = mutableListOf(),
+        )
+      }
+      val updated = entry.copy(
+        peerName = resolvedTitle,
+        isGroup = isGroup,
+        isChannel = isChannel,
+        isMuted = isMuted,
+      )
+      updated.lines.add(CachedLine(resolvedSender, contentBody, timestampMillis))
+      if (updated.lines.size > MAX_MESSAGES_PER_CONVERSATION) {
+        while (updated.lines.size > MAX_MESSAGES_PER_CONVERSATION) {
+          updated.lines.removeAt(0)
+        }
+      }
+      activeConversations[conversationId] = updated
+      snapshotLines = updated.lines.toList()
+    }
+
+    val cachedAvatar = avatarUrl?.let { avatarCache.get(it) }
+    postConversationNotification(
+      context = appContext,
+      conversationId = conversationId,
+      peerUid = peerUid,
+      title = resolvedTitle,
+      lines = snapshotLines,
+      enableDirectReply = enableDirectReply && !isChannel,
+      vibrate = vibrate,
+      avatarBitmap = cachedAvatar,
+      isGroup = isGroup,
+      isChannel = isChannel,
+      isMuted = isMuted,
+    )
+    postSummaryNotification(appContext)
+
+    if (cachedAvatar == null && !avatarUrl.isNullOrBlank()) {
+      notifyScope.launch {
+        val loaded = loadCircularAvatar(avatarUrl)
+        if (loaded != null) {
+          val latestLines = synchronized(historyLock) {
+            activeConversations[conversationId]?.lines?.toList()
+          } ?: return@launch
+          postConversationNotification(
+            context = appContext,
+            conversationId = conversationId,
+            peerUid = peerUid,
+            title = resolvedTitle,
+            lines = latestLines,
+            enableDirectReply = enableDirectReply && !isChannel,
+            vibrate = false,
+            avatarBitmap = loaded,
+            isGroup = isGroup,
+            isChannel = isChannel,
+            isMuted = isMuted,
+          )
+        }
+      }
+    }
+  }
+
+  private fun postConversationNotification(
+    context: Context,
+    conversationId: String,
+    peerUid: String,
+    title: String,
+    lines: List<CachedLine>,
+    enableDirectReply: Boolean,
+    vibrate: Boolean,
+    avatarBitmap: Bitmap?,
+    isGroup: Boolean,
+    isChannel: Boolean,
+    isMuted: Boolean,
+  ) {
+    val notificationId = notificationIdFor(conversationId)
     val openIntent = Intent(context, MainActivity::class.java).apply {
       flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
       putExtra(EXTRA_CONVERSATION_ID, conversationId)
@@ -87,20 +245,35 @@ object ChatNotificationManager {
     )
 
     val selfPerson = Person.Builder().setName("You").build()
-    val peerPerson = Person.Builder().setName(peerName.ifBlank { "Member" }).build()
+    val avatarIcon = avatarBitmap?.let { IconCompat.createWithBitmap(it) }
     val style = NotificationCompat.MessagingStyle(selfPerson)
-      .addMessage(contentBody, timestampMillis, peerPerson)
+      .setConversationTitle(if (isGroup || isChannel) title else null)
+      .setGroupConversation(isGroup)
 
+    lines.forEach { line ->
+      val personBuilder = Person.Builder().setName(line.senderName.ifBlank { title })
+      if (!isGroup && avatarIcon != null) {
+        personBuilder.setIcon(avatarIcon)
+      }
+      style.addMessage(line.text, line.timestampMillis, personBuilder.build())
+    }
+
+    val latestText = lines.lastOrNull()?.text.orEmpty()
     val builder = NotificationCompat.Builder(context, CHANNEL_ID)
-      .setSmallIcon(R.drawable.ic_launcher_foreground)
-      .setContentTitle(peerName.ifBlank { context.getString(R.string.app_name) })
-      .setContentText(contentBody)
+      .setSmallIcon(R.drawable.ic_stat_chitchat)
+      .setContentTitle(title)
+      .setContentText(latestText)
       .setStyle(style)
       .setCategory(NotificationCompat.CATEGORY_MESSAGE)
       .setPriority(NotificationCompat.PRIORITY_HIGH)
+      .setGroup(GROUP_KEY_MESSAGES)
+      .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
       .setAutoCancel(true)
       .setContentIntent(openPendingIntent)
 
+    if (avatarBitmap != null) {
+      builder.setLargeIcon(avatarBitmap)
+    }
     if (!vibrate) {
       builder.setSilent(true)
     }
@@ -122,8 +295,30 @@ object ChatNotificationManager {
         android.R.drawable.ic_menu_view,
         context.getString(R.string.action_mark_read),
         markReadPendingIntent,
-      ).build()
+      ).build(),
     )
+
+    if (!isMuted) {
+      val muteIntent = Intent(context, ReplyReceiver::class.java).apply {
+        action = ACTION_MUTE
+        `package` = context.packageName
+        putExtra(EXTRA_CONVERSATION_ID, conversationId)
+        putExtra(EXTRA_NOTIFICATION_ID, notificationId)
+      }
+      val mutePendingIntent = PendingIntent.getBroadcast(
+        context,
+        notificationId + 3,
+        muteIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+      builder.addAction(
+        NotificationCompat.Action.Builder(
+          android.R.drawable.ic_lock_silent_mode,
+          context.getString(R.string.action_mute),
+          mutePendingIntent,
+        ).build(),
+      )
+    }
 
     if (enableDirectReply) {
       val remoteInput = RemoteInput.Builder(KEY_TEXT_REPLY)
@@ -134,7 +329,7 @@ object ChatNotificationManager {
         `package` = context.packageName
         putExtra(EXTRA_CONVERSATION_ID, conversationId)
         putExtra(EXTRA_PEER_UID, peerUid)
-        putExtra(EXTRA_PEER_NAME, peerName)
+        putExtra(EXTRA_PEER_NAME, title)
         putExtra(EXTRA_NOTIFICATION_ID, notificationId)
       }
       val mutableFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -165,6 +360,62 @@ object ChatNotificationManager {
     }
   }
 
+  private fun postSummaryNotification(context: Context) {
+    val conversations = synchronized(historyLock) {
+      activeConversations.values.toList()
+    }
+    if (conversations.isEmpty()) {
+      NotificationManagerCompat.from(context).cancel(SUMMARY_NOTIFICATION_ID)
+      return
+    }
+    val totalMessages = conversations.sumOf { it.lines.size }
+    val inbox = NotificationCompat.InboxStyle()
+    conversations.takeLast(6).asReversed().forEach { conv ->
+      val last = conv.lines.lastOrNull() ?: return@forEach
+      val prefix = when {
+        conv.isGroup -> "${conv.peerName} · ${last.senderName}: "
+        conv.isChannel -> "${conv.peerName}: "
+        else -> "${conv.peerName}: "
+      }
+      inbox.addLine("$prefix${last.text}")
+    }
+    val summaryText = if (totalMessages == 1) {
+      context.getString(R.string.notification_summary_one, totalMessages)
+    } else {
+      context.getString(R.string.notification_summary_many, totalMessages, conversations.size)
+    }
+    inbox.setSummaryText(summaryText)
+
+    val openAppIntent = Intent(context, MainActivity::class.java).apply {
+      flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+    }
+    val openAppPending = PendingIntent.getActivity(
+      context,
+      SUMMARY_NOTIFICATION_ID,
+      openAppIntent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+
+    val summary = NotificationCompat.Builder(context, CHANNEL_ID)
+      .setSmallIcon(R.drawable.ic_stat_chitchat)
+      .setContentTitle(context.getString(R.string.notification_summary_title))
+      .setContentText(summaryText)
+      .setStyle(inbox)
+      .setNumber(totalMessages)
+      .setGroup(GROUP_KEY_MESSAGES)
+      .setGroupSummary(true)
+      .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+      .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+      .setAutoCancel(true)
+      .setContentIntent(openAppPending)
+      .build()
+
+    try {
+      NotificationManagerCompat.from(context).notify(SUMMARY_NOTIFICATION_ID, summary)
+    } catch (_: SecurityException) {
+    }
+  }
+
   fun showReplyConfirmation(
     context: Context,
     conversationId: String,
@@ -177,10 +428,11 @@ object ChatNotificationManager {
     val style = NotificationCompat.MessagingStyle(selfPerson)
       .addMessage(replyText, System.currentTimeMillis(), selfPerson)
     val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-      .setSmallIcon(R.drawable.ic_launcher_foreground)
+      .setSmallIcon(R.drawable.ic_stat_chitchat)
       .setContentTitle(peerName.ifBlank { context.getString(R.string.app_name) })
       .setContentText("You: $replyText")
       .setStyle(style)
+      .setGroup(GROUP_KEY_MESSAGES)
       .setSilent(true)
       .setAutoCancel(true)
       .setTimeoutAfter(2500L)
@@ -189,9 +441,45 @@ object ChatNotificationManager {
       NotificationManagerCompat.from(context).notify(notificationId, notification)
     } catch (_: SecurityException) {
     }
+    synchronized(historyLock) {
+      activeConversations.remove(conversationId)
+    }
+    postSummaryNotification(context)
   }
 
   fun cancelConversation(context: Context, conversationId: String) {
+    synchronized(historyLock) {
+      activeConversations.remove(conversationId)
+    }
     NotificationManagerCompat.from(context).cancel(notificationIdFor(conversationId))
+    postSummaryNotification(context)
+  }
+
+  private fun loadCircularAvatar(url: String): Bitmap? {
+    return runCatching {
+      val req = Request.Builder()
+        .url(url)
+        .header("ngrok-skip-browser-warning", "1")
+        .build()
+      avatarClient.newCall(req).execute().use { resp ->
+        if (!resp.isSuccessful) return null
+        val bytes = resp.body?.bytes() ?: return null
+        val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+        val size = minOf(raw.width, raw.height).coerceAtMost(192)
+        val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val srcLeft = (raw.width - size) / 2
+        val srcTop = (raw.height - size) / 2
+        val srcRect = Rect(srcLeft, srcTop, srcLeft + size, srcTop + size)
+        val dstRect = Rect(0, 0, size, size)
+        canvas.drawCircle(size / 2f, size / 2f, size / 2f, paint)
+        paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
+        canvas.drawBitmap(raw, srcRect, dstRect, paint)
+        if (raw != out) raw.recycle()
+        avatarCache.put(url, out)
+        out
+      }
+    }.getOrNull()
   }
 }

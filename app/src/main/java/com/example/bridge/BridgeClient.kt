@@ -424,6 +424,17 @@ class BridgeClient {
     json.optJSONObject("message")?.let { parseMessage(it) }
   }
 
+  suspend fun reactToStatus(
+    config: BridgeConfig,
+    statusId: String,
+    emoji: String,
+  ): Result<Boolean> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/statuses/${encodeSegment(statusId)}/react",
+    body = JSONObject().put("emoji", emoji),
+  ).mapCatching { json -> json.optBoolean("likedByMe", emoji.isNotBlank()) }
+
   suspend fun fetchChannels(config: BridgeConfig): Result<List<WaChannel>> = requestJson(
     config = config,
     method = "GET",
@@ -675,6 +686,11 @@ class BridgeClient {
       replyToText = json.optString("replyToText").takeIf { it.isNotBlank() && it != "null" },
       replyToSender = json.optString("replyToSender").takeIf { it.isNotBlank() && it != "null" },
       reactions = reactions,
+      hasHd = json.optBoolean("hasHd", false),
+      hdMediaId = json.optString("hdMediaId").takeIf { it.isNotBlank() && it != "null" },
+      hdMediaUrl = json.optString("hdMediaUrl").takeIf { it.isNotBlank() && it != "null" },
+      hdMediaSize = json.optLong("hdMediaSize", 0L),
+      hdMediaDownloaded = json.optBoolean("hdMediaDownloaded", false),
     )
   }
 
@@ -696,6 +712,7 @@ class BridgeClient {
     viewed = json.optBoolean("viewed", false),
     timestamp = json.optLong("timestamp"),
     fromMe = json.optBoolean("fromMe"),
+    likedByMe = json.optBoolean("likedByMe", false),
   )
 
   private fun parseChannel(json: JSONObject): WaChannel = WaChannel(
