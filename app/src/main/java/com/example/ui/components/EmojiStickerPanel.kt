@@ -194,7 +194,7 @@ fun EmojiStickerPanel(
               .padding(horizontal = 24.dp),
           ) {
             Text(
-              text = "Tap Sync to pull stickers from your WhatsApp chats, or tap .webp above to add stickers from your phone.",
+              text = "Star a sticker message in WhatsApp or ChitChat and tap Sync, long-press any sticker in chat and tap Save sticker, or tap .webp above to add files.",
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
               textAlign = TextAlign.Center,

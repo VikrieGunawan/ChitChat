@@ -180,6 +180,7 @@
     <string name="action_record_voice">Record voice note</string>
     <string name="action_stop_send_voice">Send voice note</string>
     <string name="action_sync_stickers">Sync stickers</string>
+    <string name="action_save_sticker">Save sticker</string>
     <string name="contact_info_title">Contact info</string>
     <string name="group_info_title">Group info</string>
     <string name="channel_info_title">Channel info</string>
@@ -218,7 +219,7 @@
     <string name="status_viewed_header">Viewed updates</string>
     <string name="status_updates_count_format">%1$d updates</string>
     <string name="sticker_load_error">Sticker unavailable</string>
-    <string name="empty_stickers_hint">Star stickers in WhatsApp or ChitChat, then tap Sync, or tap + to add .webp files.</string>
+    <string name="empty_stickers_hint">Star a sticker message in WhatsApp or ChitChat and tap Sync, long-press any sticker in chat and tap Save sticker, or tap + for .webp files.</string>
     <string name="status_delete_title">Delete status</string>
     <string name="status_delete_confirm">Delete this status from WhatsApp and ChitChat?</string>
     <string name="status_downloading_media">Downloading from WhatsApp...</string>

@@ -1039,18 +1039,47 @@ class ChatViewModel(
     }
   }
 
+  fun saveStickerFromMessage(chatId: String, messageId: String) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) return
+    viewModelScope.launch {
+      _isBusy.value = true
+      bridgeClient.saveStickerFromMessage(cfg, chatId, messageId)
+        .onSuccess { list ->
+          _waStickers.value = list
+          _actionNotice.value = "Sticker saved (${list.size} total)"
+        }
+        .onFailure {
+          _actionError.value = it.localizedMessage ?: "Failed to save sticker."
+        }
+      _isBusy.value = false
+    }
+  }
+
   fun syncStickersFromWhatsApp() {
     val cfg = bridgeConfig.value
     if (!cfg.isConfigured) return
     viewModelScope.launch {
       _isBusy.value = true
       bridgeClient.syncStickers(cfg)
-        .onSuccess { (starredFound, downloaded, list) ->
+        .onSuccess { result ->
+          val list = result.stickers
           _waStickers.value = list
           _actionNotice.value = when {
-            downloaded > 0 -> "Synced $downloaded starred stickers (${list.size} total)"
-            starredFound > 0 -> "Found $starredFound starred stickers (${list.size} saved)"
-            else -> "No starred stickers found in synced chats. Star stickers first, then tap Sync."
+            result.downloaded > 0 ->
+              "Synced ${result.downloaded} starred stickers (${list.size} saved)"
+            result.starredFound > 0 && result.rawAvailable == 0 && result.cachedStickersOnDisk == 0 ->
+              if (result.refetchRequested > 0) {
+                "${result.starredFound} starred found, ${list.size} saved — old metadata missing, refetch requested"
+              } else {
+                "${result.starredFound} starred found, ${list.size} saved — old metadata unavailable"
+              }
+            result.starredFound > 0 && result.downloadErrors > 0 ->
+              "${result.starredFound} starred found, ${list.size} saved (${result.downloadErrors} failed)"
+            result.starredFound > 0 ->
+              "${result.starredFound} starred found (${list.size} saved)"
+            else ->
+              "No starred stickers found (${result.totalStickersInHistory} in chats). Star a sticker message or long-press and tap Save sticker."
           }
         }
         .onFailure { _actionError.value = it.localizedMessage ?: "Failed to sync stickers." }
@@ -1452,6 +1481,10 @@ class ChatViewModel(
       val cfg = bridgeConfig.value
       if (cfg.isConfigured && _bridgeStatus.value.state == BridgeConnectionState.CONNECTED) {
         bridgeClient.starMessage(cfg, chatId, messageId, nextStar)
+        if (nextStar && targetMsg?.mediaType == "sticker") {
+          kotlinx.coroutines.delay(800)
+          bridgeClient.fetchStickers(cfg).onSuccess { _waStickers.value = it }
+        }
       }
     }
   }

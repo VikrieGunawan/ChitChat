@@ -196,6 +196,7 @@ fun ConversationScreen(
   onOpenChannel: (String) -> Unit = {},
   onOpenContactByPhone: (String) -> Unit = {},
   onOpenViewOnce: (WaMessage, (ByteArray?, String?, String?) -> Unit) -> Unit = { _, cb -> cb(null, null, null) },
+  onSaveSticker: (WaMessage) -> Unit = {},
 ) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
@@ -449,6 +450,16 @@ fun ConversationScreen(
               selectedMessage = null
             },
           )
+          if (activeMessage.mediaType == "sticker") {
+            WaMessageActionItem(
+              icon = Icons.Rounded.StickyNote2,
+              label = stringResource(R.string.action_save_sticker),
+              onClick = {
+                onSaveSticker(activeMessage)
+                selectedMessage = null
+              },
+            )
+          }
           if (activeMessage.status == "failed" && activeMessage.fromMe) {
             WaMessageActionItem(
               icon = Icons.Rounded.ErrorOutline,

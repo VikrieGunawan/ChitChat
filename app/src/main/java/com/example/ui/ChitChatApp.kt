@@ -557,6 +557,9 @@ private fun AuthenticatedApp(
           if (chatJid.isNotBlank()) vm.uploadAndSendSticker(chatJid, base64, replyTo)
         },
         onSyncStickers = vm::syncStickersFromWhatsApp,
+        onSaveSticker = { msg ->
+          if (chatJid.isNotBlank()) vm.saveStickerFromMessage(chatJid, msg.id)
+        },
         onDeleteSticker = vm::deleteSticker,
         onDeleteMessage = { messageId ->
           if (chatJid.isNotBlank()) vm.deleteMessage(chatJid, messageId)

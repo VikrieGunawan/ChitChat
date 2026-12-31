@@ -131,23 +131,65 @@ class BridgeClient {
     path = "/api/stickers/${encodeSegment(stickerId)}",
   ).map { Unit }
 
+  data class StickerSyncResult(
+    val starredFound: Int,
+    val rawAvailable: Int,
+    val cachedStickersOnDisk: Int,
+    val downloaded: Int,
+    val downloadErrors: Int,
+    val refetchRequested: Int,
+    val totalStickersInHistory: Int,
+    val stickerMetaCount: Int,
+    val appStateResynced: Boolean,
+    val stickers: List<WaSticker>,
+  )
+
+  suspend fun saveStickerFromMessage(
+    config: BridgeConfig,
+    jid: String,
+    messageId: String,
+  ): Result<List<WaSticker>> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/stickers/save-from-message",
+    body = JSONObject()
+      .put("jid", jid)
+      .put("id", messageId),
+  ).mapCatching { json ->
+    val arr = json.optJSONArray("stickers") ?: JSONArray()
+    buildList {
+      for (i in 0 until arr.length()) {
+        add(parseSticker(arr.getJSONObject(i)))
+      }
+    }
+  }
+
   suspend fun syncStickers(
     config: BridgeConfig,
-  ): Result<Triple<Int, Int, List<WaSticker>>> = requestJson(
+  ): Result<StickerSyncResult> = requestJson(
     config = config,
     method = "POST",
     path = "/api/stickers/sync",
     body = JSONObject(),
   ).mapCatching { json ->
-    val starredFound = json.optInt("starredFound", 0)
-    val downloaded = json.optInt("downloaded", json.optInt("queued", 0))
     val arr = json.optJSONArray("stickers") ?: JSONArray()
     val list = buildList {
       for (i in 0 until arr.length()) {
         add(parseSticker(arr.getJSONObject(i)))
       }
     }
-    Triple(starredFound, downloaded, list)
+    StickerSyncResult(
+      starredFound = json.optInt("starredFound", 0),
+      rawAvailable = json.optInt("rawAvailable", 0),
+      cachedStickersOnDisk = json.optInt("cachedStickersOnDisk", 0),
+      downloaded = json.optInt("downloaded", json.optInt("queued", 0)),
+      downloadErrors = json.optInt("downloadErrors", 0),
+      refetchRequested = json.optInt("refetchRequested", 0),
+      totalStickersInHistory = json.optInt("totalStickersInHistory", 0),
+      stickerMetaCount = json.optInt("stickerMetaCount", 0),
+      appStateResynced = json.optBoolean("appStateResynced", false),
+      stickers = list,
+    )
   }
 
   suspend fun downloadMedia(

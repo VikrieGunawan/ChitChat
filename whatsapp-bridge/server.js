@@ -124,8 +124,10 @@ function bytesToBase64(val) {
 
 function serializeStickerMeta(rawMsg, jid) {
   if (!rawMsg?.message) return null;
-  const content = normalizeMessageContent(rawMsg.message) || rawMsg.message;
-  const stk = content?.stickerMessage;
+  const unwrapped = unwrapStatusMessage(rawMsg.message);
+  const content = normalizeMessageContent(rawMsg.message) || unwrapped || rawMsg.message;
+  const lottieStk = unwrapped?.lottieStickerMessage?.message?.stickerMessage || content?.lottieStickerMessage?.message?.stickerMessage;
+  const stk = unwrapped?.stickerMessage || content?.stickerMessage || lottieStk;
   if (!stk || (!stk.url && !stk.directPath)) return null;
   const mediaKey = bytesToBase64(stk.mediaKey);
   if (!mediaKey) return null;
@@ -141,6 +143,7 @@ function serializeStickerMeta(rawMsg, jid) {
       ...(rawMsg.key?.participant ? { participant: rawMsg.key.participant } : {}),
     },
     messageTimestamp: toTimestampMs(rawMsg.messageTimestamp, Date.now()),
+    isLottie: Boolean(lottieStk),
     stickerMessage: {
       url: stk.url || undefined,
       directPath: stk.directPath || undefined,
@@ -161,6 +164,19 @@ function deserializeStickerMeta(meta) {
   if (!meta?.stickerMessage?.mediaKey || !meta?.id) return null;
   const stk = meta.stickerMessage;
   const mediaKey = Buffer.from(stk.mediaKey, "base64");
+  const stickerPayload = {
+    ...(stk.url ? { url: stk.url } : {}),
+    ...(stk.directPath ? { directPath: stk.directPath } : {}),
+    mediaKey,
+    ...(stk.fileSha256 ? { fileSha256: Buffer.from(stk.fileSha256, "base64") } : {}),
+    ...(stk.fileEncSha256 ? { fileEncSha256: Buffer.from(stk.fileEncSha256, "base64") } : {}),
+    mimetype: stk.mimetype || "image/webp",
+    ...(stk.fileLength ? { fileLength: stk.fileLength } : {}),
+    ...(stk.height ? { height: stk.height } : {}),
+    ...(stk.width ? { width: stk.width } : {}),
+    isAnimated: Boolean(stk.isAnimated),
+    ...(stk.mediaKeyTimestamp ? { mediaKeyTimestamp: stk.mediaKeyTimestamp } : {}),
+  };
   return {
     key: {
       remoteJid: meta.key?.remoteJid || meta.jid || "",
@@ -169,21 +185,9 @@ function deserializeStickerMeta(meta) {
       ...(meta.key?.participant ? { participant: meta.key.participant } : {}),
     },
     messageTimestamp: Math.floor(toTimestampMs(meta.messageTimestamp, Date.now()) / 1000),
-    message: {
-      stickerMessage: {
-        ...(stk.url ? { url: stk.url } : {}),
-        ...(stk.directPath ? { directPath: stk.directPath } : {}),
-        mediaKey,
-        ...(stk.fileSha256 ? { fileSha256: Buffer.from(stk.fileSha256, "base64") } : {}),
-        ...(stk.fileEncSha256 ? { fileEncSha256: Buffer.from(stk.fileEncSha256, "base64") } : {}),
-        mimetype: stk.mimetype || "image/webp",
-        ...(stk.fileLength ? { fileLength: stk.fileLength } : {}),
-        ...(stk.height ? { height: stk.height } : {}),
-        ...(stk.width ? { width: stk.width } : {}),
-        isAnimated: Boolean(stk.isAnimated),
-        ...(stk.mediaKeyTimestamp ? { mediaKeyTimestamp: stk.mediaKeyTimestamp } : {}),
-      },
-    },
+    message: meta.isLottie
+      ? { lottieStickerMessage: { message: { stickerMessage: stickerPayload } } }
+      : { stickerMessage: stickerPayload },
   };
 }
 
@@ -191,12 +195,12 @@ function saveStickerMetaEntry(msgId, jid, msg) {
   const meta = serializeStickerMeta(msg, jid);
   if (!meta) return;
   store.stickerMeta.set(msgId, meta);
-  if (store.stickerMeta.size > 2500) {
+  if (store.stickerMeta.size > 3000) {
     for (const [k, v] of store.stickerMeta.entries()) {
       const sk = `${v?.jid || ""}:${k}`;
-      if (!store.starredMessageIds.has(sk)) {
+      if (!store.starredMessageIds.has(sk) && !store.starredStickers.has(k)) {
         store.stickerMeta.delete(k);
-        if (store.stickerMeta.size <= 2000) break;
+        if (store.stickerMeta.size <= 2400) break;
       }
     }
   }
@@ -1290,13 +1294,20 @@ async function cacheStickerFromMessage(msgId, jid, rawMsg, parsed, fromMe) {
     if (!info) {
       info = await ensureMediaFile(msgId, jid);
     }
-    if (!info?.path || !fs.existsSync(info.path)) return false;
+    if (!info?.path || !fs.existsSync(info.path)) {
+      console.warn(`cacheStickerFromMessage skipped (media unavailable): jid=${jid} id=${msgId}`);
+      return false;
+    }
     const buffer = fs.readFileSync(info.path);
-    if (!buffer.length) return false;
+    if (!buffer.length) {
+      console.warn(`cacheStickerFromMessage skipped (empty buffer): jid=${jid} id=${msgId}`);
+      return false;
+    }
     const hash = parsed?.sha256 || crypto.createHash("sha256").update(buffer).digest("hex").slice(0, 24);
     const id = `stk_${safeId(hash).slice(0, 28)}`;
     await saveBufferMedia(id, buffer, info.mimetype || "image/webp", "sticker");
-    if (!store.stickers.has(id)) {
+    const prev = store.stickers.get(id);
+    if (!prev || !prev.savedByUser) {
       const entry = {
         id,
         url: `/api/media/${encodeURIComponent(id)}`,
@@ -1308,6 +1319,7 @@ async function cacheStickerFromMessage(msgId, jid, rawMsg, parsed, fromMe) {
       store.stickers.set(id, entry);
       scheduleSave();
       broadcast("sticker_added", entry);
+      console.log(`Sticker cached: id=${id} msg=${msgId} jid=${jid} size=${buffer.length}`);
     }
     return true;
   } catch (err) {
@@ -1315,6 +1327,60 @@ async function cacheStickerFromMessage(msgId, jid, rawMsg, parsed, fromMe) {
     return false;
   } finally {
     stickerDownloadsInFlight.delete(msgId);
+  }
+}
+
+function pickStickerRefetchAnchor(jid, targetMsg) {
+  const list = store.messages.get(jid) || [];
+  const targetIdx = list.findIndex((m) => m.id === targetMsg.id);
+  let anchor = null;
+  if (targetIdx >= 0) {
+    const preferredLimit = Math.min(list.length - 1, targetIdx + 35);
+    for (let i = preferredLimit; i > targetIdx; i -= 1) {
+      const candidate = list[i];
+      if (candidate?.id && !candidate.id.startsWith("pending_") && candidate.timestamp) {
+        anchor = candidate;
+        break;
+      }
+    }
+  }
+  if (!anchor) {
+    const targetTs = toTimestampMs(targetMsg.timestamp, 0);
+    if (targetTs > 0) {
+      const newer = list.filter((m) => m?.id && !m.id.startsWith("pending_") && (m.timestamp || 0) > targetTs);
+      if (newer.length > 0) {
+        anchor = newer[Math.min(newer.length - 1, 25)];
+      }
+    }
+  }
+  return anchor || targetMsg;
+}
+
+async function requestStickerHistoryRefetch(jid, targetMsg) {
+  if (!sock || connectionState !== "connected" || typeof sock.fetchMessageHistory !== "function") {
+    return null;
+  }
+  if (!jid || !targetMsg?.id) return null;
+  const anchor = pickStickerRefetchAnchor(jid, targetMsg);
+  const anchorFromMe = Boolean(anchor.fromMe);
+  const anchorTs = Math.floor(toTimestampMs(anchor.timestamp, Date.now()));
+  const key = { remoteJid: jid, id: anchor.id, fromMe: anchorFromMe };
+  if (isGroupJid(jid) && !anchorFromMe && anchor.senderId) {
+    key.participant = anchor.senderId;
+  }
+  try {
+    await withTimeout(
+      sock.fetchMessageHistory(50, key, anchorTs),
+      6000,
+      "fetchMessageHistory",
+    );
+    console.log(
+      `Requested WA history refetch for missing sticker: target=${targetMsg.id} anchor=${anchor.id} newer=${anchor.id !== targetMsg.id} jid=${jid} participant=${key.participant || "none"} ts=${anchorTs}`,
+    );
+    return anchor.id;
+  } catch (err) {
+    console.warn(`fetchMessageHistory failed for target=${targetMsg.id} anchor=${anchor.id} jid=${jid}:`, err?.message || err);
+    return null;
   }
 }
 
@@ -1781,13 +1847,14 @@ function recordMessage(msg, { isHistory = false } = {}) {
   const senderName = fromMe ? "You" : displayNameForJid(senderJid, incomingPushName, { allowFallback: true });
   const msgId = key.id || `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const starKey = `${jid}:${msgId}`;
-  const isStarred = Boolean(msg.starred || store.starredMessageIds.has(starKey));
+  const isStarred = Boolean(msg.starred || store.starredMessageIds.has(starKey) || store.starredStickers.has(msgId));
   if (isStarred) store.starredMessageIds.add(starKey);
 
   if (parsed.hasMedia) {
     storeRawMessage(msgId, jid, msg, parsed.mediaType === "sticker");
     if (parsed.mediaType === "sticker" && jid !== "status@broadcast") {
       if (isStarred) {
+        const hadArchive = store.starredStickers.has(msgId);
         store.starredStickers.set(msgId, {
           id: msgId,
           jid,
@@ -1796,7 +1863,7 @@ function recordMessage(msg, { isHistory = false } = {}) {
           timestamp,
           sha256: parsed.sha256 || null,
         });
-        console.log(`Sticker captured (starred): jid=${jid} id=${msgId} fromMe=${fromMe}`);
+        console.log(`Sticker captured (starred${hadArchive ? ", refetched" : ""}): jid=${jid} id=${msgId} fromMe=${fromMe}`);
         void cacheStickerFromMessage(msgId, jid, msg, parsed, fromMe);
       }
     }
@@ -2648,22 +2715,27 @@ async function startSocket({ resetAuth = false } = {}) {
         }
         const jid = resolveCanonicalJid(rawRemote);
         if (!jid) continue;
+        const list = store.messages.has(jid) ? store.messages.get(jid) : [];
+        const found = list.find((m) => m.id === id);
         if (typeof item.update?.starred === "boolean") {
           const sk = `${jid}:${id}`;
-          console.log(`Star update received from WA: jid=${jid} id=${id} starred=${item.update.starred}`);
+          console.log(
+            `Star update received from WA: jid=${jid} id=${id} starred=${item.update.starred} found=${Boolean(found)} mediaType=${found?.mediaType || "unknown"}`,
+          );
           if (item.update.starred) {
             store.starredMessageIds.add(sk);
           } else {
             store.starredMessageIds.delete(sk);
+            store.starredStickers.delete(id);
+          }
+          if (!found && item.update.starred) {
+            console.warn(`Star update for message not in local history: jid=${jid} id=${id}`);
           }
         }
-        if (!store.messages.has(jid)) {
+        if (!found) {
           scheduleSave();
           continue;
         }
-        const list = store.messages.get(jid);
-        const found = list.find((m) => m.id === id);
-        if (!found) continue;
         if (item.update?.status === 3 && found.status !== "read") found.status = "delivered";
         if (item.update?.status >= 4) {
           found.status = "read";
@@ -2676,15 +2748,23 @@ async function startSocket({ resetAuth = false } = {}) {
         }
         if (typeof item.update?.starred === "boolean") {
           found.starred = item.update.starred;
-          const sk = `${jid}:${id}`;
-          if (item.update.starred) {
-            store.starredMessageIds.add(sk);
-            if (found.mediaType === "sticker") {
-              const raw = findRawMessage(id, jid);
-              if (raw) void cacheStickerFromMessage(id, jid, raw, extractMediaAndText(raw.message), found.fromMe);
+          if (item.update.starred && found.mediaType === "sticker") {
+            store.starredStickers.set(id, {
+              id,
+              jid,
+              senderId: found.senderId || null,
+              fromMe: Boolean(found.fromMe),
+              timestamp: found.timestamp || 0,
+              sha256: found.sha256 || null,
+            });
+            const raw = findRawMessage(id, jid);
+            if (raw || isMediaCached(id)) {
+              const parsed = raw ? extractMediaAndText(raw.message) : { sha256: found.sha256 || null };
+              void cacheStickerFromMessage(id, jid, raw || { messageTimestamp: found.timestamp }, parsed, found.fromMe);
+            } else {
+              console.warn(`Starred sticker missing raw meta on update: jid=${jid} id=${id} fromMe=${Boolean(found.fromMe)} ts=${found.timestamp}`);
+              void requestStickerHistoryRefetch(jid, found);
             }
-          } else {
-            store.starredMessageIds.delete(sk);
           }
         }
         const chat = store.chats.get(jid);
@@ -2992,9 +3072,69 @@ app.delete("/api/stickers/:id", requireAuth, (req, res) => {
   res.json({ ok: true });
 });
 
+app.post("/api/stickers/save-from-message", requireAuth, async (req, res) => {
+  const jid = resolveCanonicalJid(String(req.body?.jid || ""));
+  const messageId = String(req.body?.id || "").trim();
+  if (!jid || !messageId) {
+    return res.status(400).json({ error: "Missing chat jid or message id." });
+  }
+  const list = store.messages.get(jid) || [];
+  const target = list.find((m) => m.id === messageId);
+  if (!target || target.mediaType !== "sticker") {
+    return res.status(404).json({ error: "Sticker message not found." });
+  }
+  store.starredStickers.set(messageId, {
+    id: messageId,
+    jid,
+    senderId: target.senderId || null,
+    fromMe: Boolean(target.fromMe),
+    timestamp: target.timestamp || 0,
+    sha256: target.sha256 || null,
+  });
+  scheduleSave();
+  const raw = findRawMessage(messageId, jid);
+  const cached = isMediaCached(messageId);
+  if (!raw && !cached) {
+    const anchorId = await requestStickerHistoryRefetch(jid, target);
+    return res.status(404).json({
+      error: anchorId
+        ? "Old sticker media data missing; requested refetch from WhatsApp."
+        : "Old sticker media data missing and unavailable from WhatsApp.",
+      refetchRequested: Boolean(anchorId),
+    });
+  }
+  const parsed = raw ? extractMediaAndText(raw.message) : { sha256: target.sha256 || null };
+  const ok = await cacheStickerFromMessage(
+    messageId,
+    jid,
+    raw || { messageTimestamp: target.timestamp },
+    parsed,
+    Boolean(target.fromMe),
+  );
+  if (!ok) {
+    return res.status(502).json({ error: "Failed to download sticker from WhatsApp." });
+  }
+  const stickers = Array.from(store.stickers.values())
+    .filter((s) => s.savedByUser)
+    .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+  res.json({ ok: true, stickers });
+});
+
 app.post("/api/stickers/sync", requireAuth, async (_req, res) => {
+  let appStateResynced = false;
+  if (sock && connectionState === "connected" && typeof sock.resyncAppState === "function") {
+    try {
+      await withTimeout(sock.resyncAppState(["regular_low", "regular_high", "regular"], false), 7000, "resyncAppState");
+      appStateResynced = true;
+      console.log("Sticker sync: app-state resynced (regular_low, regular_high, regular)");
+    } catch (err) {
+      console.warn("Sticker sync: app-state resync skipped:", err?.message || err);
+    }
+  }
+
   let totalMessages = 0;
   let totalStickersInHistory = 0;
+  let cachedAnyStickers = 0;
   let starredFound = 0;
   let rawAvailable = 0;
   let cachedStickersOnDisk = 0;
@@ -3004,8 +3144,6 @@ app.post("/api/stickers/sync", requireAuth, async (_req, res) => {
   let refetchRequested = 0;
   const tasks = [];
   const missingRefetches = [];
-  const refetchChats = new Set();
-
   const seenStarredIds = new Set();
 
   for (const [jid, list] of store.messages.entries()) {
@@ -3013,9 +3151,12 @@ app.post("/api/stickers/sync", requireAuth, async (_req, res) => {
       totalMessages += 1;
       if (msg.mediaType === "sticker") {
         totalStickersInHistory += 1;
+        if (findRawMessage(msg.id, jid) || isMediaCached(msg.id)) {
+          cachedAnyStickers += 1;
+        }
       }
       const sk = `${jid}:${msg.id}`;
-      const isStarred = Boolean(msg.starred || store.starredMessageIds.has(sk));
+      const isStarred = Boolean(msg.starred || store.starredMessageIds.has(sk) || store.starredStickers.has(msg.id));
       if (msg.mediaType === "sticker" && isStarred) {
         seenStarredIds.add(msg.id);
         store.starredStickers.set(msg.id, {
@@ -3037,10 +3178,7 @@ app.post("/api/stickers/sync", requireAuth, async (_req, res) => {
           tasks.push(() => cacheStickerFromMessage(msg.id, jid, raw || { messageTimestamp: msg.timestamp }, parsed, msg.fromMe));
         } else {
           console.warn(`Starred sticker missing raw meta: jid=${jid} id=${msg.id} fromMe=${Boolean(msg.fromMe)} sender=${msg.senderId || "unknown"} ts=${msg.timestamp}`);
-          if (!refetchChats.has(jid)) {
-            refetchChats.add(jid);
-            missingRefetches.push({ jid, id: msg.id, fromMe: Boolean(msg.fromMe), senderId: msg.senderId || null, timestamp: msg.timestamp });
-          }
+          missingRefetches.push({ jid, id: msg.id, fromMe: Boolean(msg.fromMe), senderId: msg.senderId || null, timestamp: msg.timestamp });
         }
       }
     }
@@ -3057,8 +3195,7 @@ app.post("/api/stickers/sync", requireAuth, async (_req, res) => {
       queued += 1;
       const parsed = raw ? extractMediaAndText(raw.message) : { sha256: item.sha256 || null };
       tasks.push(() => cacheStickerFromMessage(item.id, item.jid, raw || { messageTimestamp: item.timestamp }, parsed, Boolean(item.fromMe)));
-    } else if (!refetchChats.has(item.jid)) {
-      refetchChats.add(item.jid);
+    } else {
       missingRefetches.push({ jid: item.jid, id: item.id, fromMe: Boolean(item.fromMe), senderId: item.senderId || null, timestamp: item.timestamp });
     }
   }
@@ -3073,31 +3210,20 @@ app.post("/api/stickers/sync", requireAuth, async (_req, res) => {
   }
 
   if (missingRefetches.length > 0 && sock && connectionState === "connected" && typeof sock.fetchMessageHistory === "function") {
-    for (const reqItem of missingRefetches.slice(0, 12)) {
-      try {
-        const key = { remoteJid: reqItem.jid, id: reqItem.id, fromMe: reqItem.fromMe };
-        if (isGroupJid(reqItem.jid) && reqItem.senderId && !reqItem.fromMe) {
-          key.participant = reqItem.senderId;
-        }
-        await withTimeout(
-          sock.fetchMessageHistory(
-            50,
-            key,
-            Math.floor(toTimestampMs(reqItem.timestamp, Date.now())),
-          ),
-          6000,
-          "fetchMessageHistory",
-        );
-        refetchRequested += 1;
-        console.log(`Requested WA history refetch for missing sticker: jid=${reqItem.jid} id=${reqItem.id} participant=${key.participant || "none"}`);
-      } catch (err) {
-        console.warn(`fetchMessageHistory failed for ${reqItem.jid}:${reqItem.id}:`, err?.message || err);
-      }
+    const usedAnchors = new Set();
+    for (const reqItem of missingRefetches) {
+      if (refetchRequested >= 12) break;
+      const anchor = pickStickerRefetchAnchor(reqItem.jid, reqItem);
+      const anchorKey = `${reqItem.jid}:${anchor.id}`;
+      if (usedAnchors.has(anchorKey)) continue;
+      usedAnchors.add(anchorKey);
+      const requestedId = await requestStickerHistoryRefetch(reqItem.jid, reqItem);
+      if (requestedId) refetchRequested += 1;
     }
   }
 
   console.log(
-    `Starred sticker sync: totalMessages=${totalMessages}, totalStickers=${totalStickersInHistory}, stickerMeta=${store.stickerMeta.size}, starredArchive=${store.starredStickers.size}, starredSet=${store.starredMessageIds.size}, starredStickers=${starredFound}, rawAvailable=${rawAvailable}, cached=${cachedStickersOnDisk}, queued=${queued}, downloaded=${downloaded}, errors=${downloadErrors}, refetchRequested=${refetchRequested}`,
+    `Starred sticker sync: totalMessages=${totalMessages}, totalStickers=${totalStickersInHistory}, cachedAnyStickers=${cachedAnyStickers}, stickerMeta=${store.stickerMeta.size}, starredArchive=${store.starredStickers.size}, starredSet=${store.starredMessageIds.size}, starredStickers=${starredFound}, rawAvailable=${rawAvailable}, cached=${cachedStickersOnDisk}, queued=${queued}, downloaded=${downloaded}, errors=${downloadErrors}, refetchRequested=${refetchRequested}, appStateResynced=${appStateResynced}`,
   );
   const stickers = Array.from(store.stickers.values())
     .filter((s) => s.savedByUser)
@@ -3106,6 +3232,7 @@ app.post("/api/stickers/sync", requireAuth, async (_req, res) => {
     ok: true,
     totalMessages,
     totalStickersInHistory,
+    cachedAnyStickers,
     stickerMetaCount: store.stickerMeta.size,
     starredMessagesTotal: store.starredMessageIds.size,
     starredFound,
@@ -3115,6 +3242,7 @@ app.post("/api/stickers/sync", requireAuth, async (_req, res) => {
     downloaded,
     downloadErrors,
     refetchRequested,
+    appStateResynced,
     hasFfmpeg,
     stickers,
   });
@@ -3762,11 +3890,25 @@ app.post("/api/messages/:id/star", requireAuth, async (req, res) => {
   if (star) {
     store.starredMessageIds.add(sk);
     if (target.mediaType === "sticker") {
+      store.starredStickers.set(messageId, {
+        id: messageId,
+        jid,
+        senderId: target.senderId || null,
+        fromMe: Boolean(target.fromMe),
+        timestamp: target.timestamp || 0,
+        sha256: target.sha256 || null,
+      });
       const raw = findRawMessage(messageId, jid);
-      if (raw) void cacheStickerFromMessage(messageId, jid, raw, extractMediaAndText(raw.message), target.fromMe);
+      if (raw || isMediaCached(messageId)) {
+        const parsed = raw ? extractMediaAndText(raw.message) : { sha256: target.sha256 || null };
+        void cacheStickerFromMessage(messageId, jid, raw || { messageTimestamp: target.timestamp }, parsed, target.fromMe);
+      } else {
+        void requestStickerHistoryRefetch(jid, target);
+      }
     }
   } else {
     store.starredMessageIds.delete(sk);
+    store.starredStickers.delete(messageId);
   }
   scheduleSave();
   broadcast("message_update", target);
