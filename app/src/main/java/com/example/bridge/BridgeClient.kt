@@ -133,12 +133,13 @@ class BridgeClient {
 
   suspend fun syncStickers(
     config: BridgeConfig,
-  ): Result<Pair<Int, List<WaSticker>>> = requestJson(
+  ): Result<Triple<Int, Int, List<WaSticker>>> = requestJson(
     config = config,
     method = "POST",
     path = "/api/stickers/sync",
     body = JSONObject(),
   ).mapCatching { json ->
+    val starredFound = json.optInt("starredFound", 0)
     val queued = json.optInt("queued", 0)
     val arr = json.optJSONArray("stickers") ?: JSONArray()
     val list = buildList {
@@ -146,8 +147,21 @@ class BridgeClient {
         add(parseSticker(arr.getJSONObject(i)))
       }
     }
-    queued to list
+    Triple(starredFound, queued, list)
   }
+
+  suspend fun downloadMedia(
+    config: BridgeConfig,
+    mediaId: String,
+    jidHint: String? = null,
+  ): Result<Long> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/media/${encodeSegment(mediaId)}/download",
+    body = JSONObject().apply {
+      if (!jidHint.isNullOrBlank()) put("jid", jidHint)
+    },
+  ).mapCatching { it.optLong("mediaSize", 0L) }
 
   suspend fun subscribePresence(
     config: BridgeConfig,
@@ -313,6 +327,20 @@ class BridgeClient {
       .put("emoji", emoji),
   ).map { Unit }
 
+  suspend fun starMessage(
+    config: BridgeConfig,
+    jid: String,
+    messageId: String,
+    star: Boolean,
+  ): Result<Boolean> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/messages/${encodeSegment(messageId)}/star",
+    body = JSONObject()
+      .put("jid", jid)
+      .put("star", star),
+  ).map { star }
+
   suspend fun deleteMessage(
     config: BridgeConfig,
     jid: String,
@@ -363,6 +391,25 @@ class BridgeClient {
     val recipients = json.optInt("recipients", 0)
     status to recipients
   }
+
+  suspend fun deleteStatus(
+    config: BridgeConfig,
+    statusId: String,
+  ): Result<Unit> = requestJson(
+    config = config,
+    method = "DELETE",
+    path = "/api/statuses/${encodeSegment(statusId)}",
+  ).map { Unit }
+
+  suspend fun markStatusViewed(
+    config: BridgeConfig,
+    statusId: String,
+  ): Result<Unit> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/statuses/${encodeSegment(statusId)}/view",
+    body = JSONObject(),
+  ).map { Unit }
 
   suspend fun replyToStatus(
     config: BridgeConfig,
@@ -507,6 +554,14 @@ class BridgeClient {
         BridgeEvent.MessageDeleted(data.optString("jid"), data.optString("id"))
       }
       "status_item" -> BridgeEvent.StatusItem(parseStatusItem(root.getJSONObject("data")))
+      "status_delete" -> {
+        val data = root.getJSONObject("data")
+        BridgeEvent.StatusDeleted(data.optString("id"))
+      }
+      "status_viewed" -> {
+        val data = root.getJSONObject("data")
+        BridgeEvent.StatusViewed(data.optString("id"), data.optString("senderJid"))
+      }
       "channel_update" -> BridgeEvent.ChannelUpdated(parseChannel(root.getJSONObject("data")))
       "call" -> BridgeEvent.CallLogged(parseCall(root.getJSONObject("data")))
       "sticker_added" -> BridgeEvent.StickerAdded(parseSticker(root.getJSONObject("data")))
@@ -605,6 +660,11 @@ class BridgeClient {
       mimeType = json.optString("mimeType").takeIf { it.isNotBlank() && it != "null" },
       fileName = json.optString("fileName").takeIf { it.isNotBlank() && it != "null" },
       durationSeconds = json.optInt("durationSeconds", 0),
+      width = json.optInt("width", 0),
+      height = json.optInt("height", 0),
+      mediaDownloaded = json.optBoolean("mediaDownloaded", true),
+      mediaSize = json.optLong("mediaSize", 0L),
+      starred = json.optBoolean("starred", false),
       timestamp = json.optLong("timestamp"),
       status = json.optString("status", "sent"),
       replyToId = json.optString("replyToId").takeIf { it.isNotBlank() && it != "null" },
@@ -625,6 +685,11 @@ class BridgeClient {
     backgroundColor = json.optString("backgroundColor", "#006874"),
     font = json.optInt("font", 1),
     durationSeconds = json.optInt("durationSeconds", 0),
+    width = json.optInt("width", 0),
+    height = json.optInt("height", 0),
+    mediaDownloaded = json.optBoolean("mediaDownloaded", true),
+    mediaSize = json.optLong("mediaSize", 0L),
+    viewed = json.optBoolean("viewed", false),
     timestamp = json.optLong("timestamp"),
     fromMe = json.optBoolean("fromMe"),
   )

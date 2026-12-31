@@ -88,6 +88,11 @@ data class WaMessage(
   val mimeType: String? = null,
   val fileName: String? = null,
   val durationSeconds: Int = 0,
+  val width: Int = 0,
+  val height: Int = 0,
+  val mediaDownloaded: Boolean = true,
+  val mediaSize: Long = 0L,
+  val starred: Boolean = false,
   val timestamp: Long = 0L,
   val status: String = "sent",
   val replyToId: String? = null,
@@ -107,6 +112,11 @@ data class WaStatus(
   val backgroundColor: String = "#006874",
   val font: Int = 1,
   val durationSeconds: Int = 0,
+  val width: Int = 0,
+  val height: Int = 0,
+  val mediaDownloaded: Boolean = true,
+  val mediaSize: Long = 0L,
+  val viewed: Boolean = false,
   val timestamp: Long = 0L,
   val fromMe: Boolean = false,
 )
@@ -209,6 +219,8 @@ sealed interface BridgeEvent {
   data class MessageUpdated(val message: WaMessage) : BridgeEvent
   data class MessageDeleted(val jid: String, val messageId: String) : BridgeEvent
   data class StatusItem(val item: WaStatus) : BridgeEvent
+  data class StatusDeleted(val statusId: String) : BridgeEvent
+  data class StatusViewed(val statusId: String, val senderJid: String) : BridgeEvent
   data class ChannelUpdated(val channel: WaChannel) : BridgeEvent
   data class CallLogged(val call: WaCallLog) : BridgeEvent
   data class TypingChanged(val jid: String, val typing: Boolean) : BridgeEvent

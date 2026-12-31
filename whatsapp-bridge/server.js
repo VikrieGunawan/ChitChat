@@ -72,6 +72,7 @@ const channelLastError = new Map();
 const lastServerUnreadAt = new Map();
 const blocklistCache = { set: new Set(), expiresAt: 0 };
 const stickerDownloadsInFlight = new Set();
+const mediaDownloadsInFlight = new Map();
 const seenMessageIds = new Set();
 
 let hasFfmpeg = false;
@@ -249,6 +250,8 @@ const store = {
   mediaFiles: new Map(),
   typing: new Map(),
   presence: new Map(),
+  starredMessageIds: new Set(),
+  statusRecipients: new Map(),
 };
 
 function stripDevice(jid) {
@@ -373,6 +376,12 @@ function loadStore() {
     for (const [id, info] of Object.entries(raw.mediaFiles || {})) {
       if (id && info?.path && fs.existsSync(info.path)) store.mediaFiles.set(id, info);
     }
+    for (const key of raw.starredMessageIds || []) {
+      if (key) store.starredMessageIds.add(key);
+    }
+    for (const [statusId, list] of Object.entries(raw.statusRecipients || {})) {
+      if (statusId && Array.isArray(list)) store.statusRecipients.set(statusId, list);
+    }
     if (Array.isArray(raw.calls)) store.calls = raw.calls.slice(0, MAX_CALLS);
     pruneUnmappedLidData();
   } catch {
@@ -403,6 +412,10 @@ function scheduleSave() {
       for (const [id, info] of store.mediaFiles.entries()) {
         mediaObj[id] = info;
       }
+      const statusRecipientsObj = {};
+      for (const [sid, list] of store.statusRecipients.entries()) {
+        if (store.statuses.has(sid)) statusRecipientsObj[sid] = list;
+      }
       const payload = {
         chats: Array.from(store.chats.values()).filter((c) => !isLidJid(c.jid)),
         messages: messagesObj,
@@ -416,6 +429,8 @@ function scheduleSave() {
           .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
           .slice(0, MAX_STICKERS),
         mediaFiles: mediaObj,
+        starredMessageIds: Array.from(store.starredMessageIds),
+        statusRecipients: statusRecipientsObj,
         calls: store.calls.slice(0, MAX_CALLS),
       };
       fs.writeFileSync(STORE_FILE, JSON.stringify(payload));
@@ -620,6 +635,9 @@ function extractMediaAndText(message) {
       fileName: null,
       ptt: false,
       seconds: 0,
+      width: Number(inner.imageMessage.width || 0),
+      height: Number(inner.imageMessage.height || 0),
+      fileSize: Number(inner.imageMessage.fileLength || 0),
       hasMedia: true,
       sha256: inner.imageMessage.fileSha256 ? Buffer.from(inner.imageMessage.fileSha256).toString("hex") : null,
     };
@@ -632,6 +650,9 @@ function extractMediaAndText(message) {
       fileName: null,
       ptt: false,
       seconds: Number(inner.videoMessage.seconds || 0),
+      width: Number(inner.videoMessage.width || 0),
+      height: Number(inner.videoMessage.height || 0),
+      fileSize: Number(inner.videoMessage.fileLength || 0),
       hasMedia: true,
       sha256: inner.videoMessage.fileSha256 ? Buffer.from(inner.videoMessage.fileSha256).toString("hex") : null,
     };
@@ -645,6 +666,9 @@ function extractMediaAndText(message) {
       fileName: null,
       ptt: isPtt,
       seconds: Number(inner.audioMessage.seconds || 0),
+      width: 0,
+      height: 0,
+      fileSize: Number(inner.audioMessage.fileLength || 0),
       hasMedia: true,
       sha256: inner.audioMessage.fileSha256 ? Buffer.from(inner.audioMessage.fileSha256).toString("hex") : null,
     };
@@ -658,6 +682,9 @@ function extractMediaAndText(message) {
       fileName: null,
       ptt: false,
       seconds: 0,
+      width: Number(stk.width || 0),
+      height: Number(stk.height || 0),
+      fileSize: Number(stk.fileLength || 0),
       hasMedia: true,
       sha256: stk.fileSha256 ? Buffer.from(stk.fileSha256).toString("hex") : null,
       isAnimated: Boolean(stk.isAnimated),
@@ -672,20 +699,23 @@ function extractMediaAndText(message) {
       fileName: doc.fileName || "document",
       ptt: false,
       seconds: 0,
+      width: 0,
+      height: 0,
+      fileSize: Number(doc.fileLength || 0),
       hasMedia: true,
       sha256: doc.fileSha256 ? Buffer.from(doc.fileSha256).toString("hex") : null,
     };
   }
   if (inner.locationMessage) {
-    return { text: inner.locationMessage.name || "Location", mediaType: "location", mimetype: null, fileName: null, ptt: false, seconds: 0, hasMedia: false, sha256: null };
+    return { text: inner.locationMessage.name || "Location", mediaType: "location", mimetype: null, fileName: null, ptt: false, seconds: 0, width: 0, height: 0, fileSize: 0, hasMedia: false, sha256: null };
   }
   if (inner.contactMessage) {
-    return { text: inner.contactMessage.displayName || "Contact", mediaType: "contact", mimetype: null, fileName: null, ptt: false, seconds: 0, hasMedia: false, sha256: null };
+    return { text: inner.contactMessage.displayName || "Contact", mediaType: "contact", mimetype: null, fileName: null, ptt: false, seconds: 0, width: 0, height: 0, fileSize: 0, hasMedia: false, sha256: null };
   }
   if (inner.reactionMessage?.text) {
-    return { text: inner.reactionMessage.text, mediaType: "reaction", mimetype: null, fileName: null, ptt: false, seconds: 0, hasMedia: false, sha256: null };
+    return { text: inner.reactionMessage.text, mediaType: "reaction", mimetype: null, fileName: null, ptt: false, seconds: 0, width: 0, height: 0, fileSize: 0, hasMedia: false, sha256: null };
   }
-  return { text: "", mediaType: "unknown", mimetype: null, fileName: null, ptt: false, seconds: 0, hasMedia: false, sha256: null };
+  return { text: "", mediaType: "unknown", mimetype: null, fileName: null, ptt: false, seconds: 0, width: 0, height: 0, fileSize: 0, hasMedia: false, sha256: null };
 }
 
 function extractContextReply(message) {
@@ -710,12 +740,40 @@ function extractContextReply(message) {
   };
 }
 
+function cleanMimeForHttp(rawMime, mediaType) {
+  const lower = String(rawMime || "").trim().toLowerCase();
+  const base = lower.split(";")[0].trim();
+  if (mediaType === "video") return base.startsWith("video/") ? base : "video/mp4";
+  if (mediaType === "image") return base.startsWith("image/") ? base : "image/jpeg";
+  if (mediaType === "sticker") return "image/webp";
+  if (base) return base;
+  return "application/octet-stream";
+}
+
+function isMediaCached(mediaId) {
+  if (!mediaId) return false;
+  const cached = store.mediaFiles.get(mediaId);
+  return Boolean(cached?.path && fs.existsSync(cached.path) && fs.statSync(cached.path).size > 0);
+}
+
+function removeMediaById(mediaId) {
+  if (!mediaId) return;
+  const cached = store.mediaFiles.get(mediaId);
+  if (cached?.path && fs.existsSync(cached.path)) {
+    try {
+      fs.unlinkSync(cached.path);
+    } catch {
+    }
+  }
+  store.mediaFiles.delete(mediaId);
+}
+
 async function saveBufferMedia(id, buffer, mimetype, mediaType) {
   const ext = extForMime(mimetype, mediaType);
   const targetDir = mediaType === "sticker" ? STICKER_DIR : MEDIA_DIR;
   const filePath = path.join(targetDir, `${safeId(id)}.${ext}`);
   fs.writeFileSync(filePath, buffer);
-  const info = { path: filePath, mimetype: mimetype || "application/octet-stream" };
+  const info = { path: filePath, mimetype: cleanMimeForHttp(mimetype, mediaType), size: buffer.length };
   store.mediaFiles.set(id, info);
   scheduleSave();
   return info;
@@ -723,31 +781,60 @@ async function saveBufferMedia(id, buffer, mimetype, mediaType) {
 
 async function ensureMediaFile(mediaId, jidHint) {
   const cached = store.mediaFiles.get(mediaId);
-  if (cached?.path && fs.existsSync(cached.path)) return cached;
+  if (cached?.path && fs.existsSync(cached.path) && fs.statSync(cached.path).size > 0) return cached;
 
-  const rawMsg = (jidHint ? rawMessages.get(`${jidHint}:${mediaId}`) : null) || rawMessages.get(mediaId);
+  const flightKey = mediaId;
+  if (mediaDownloadsInFlight.has(flightKey)) {
+    return mediaDownloadsInFlight.get(flightKey);
+  }
+
+  const rawMsg =
+    (jidHint ? rawMessages.get(`${jidHint}:${mediaId}`) : null) ||
+    rawMessages.get(`status@broadcast:${mediaId}`) ||
+    rawMessages.get(mediaId);
   if (!rawMsg || !sock) return null;
   const parsed = extractMediaAndText(rawMsg.message);
   if (!parsed.hasMedia) return null;
 
-  try {
-    const buffer = await withTimeout(
-      downloadMediaMessage(
-        rawMsg,
-        "buffer",
-        {},
-        { logger, reuploadRequest: sock.updateMediaMessage },
-      ),
-      20_000,
-      "downloadMediaMessage",
-    );
-    if (!buffer || buffer.length === 0) return null;
-    const info = await saveBufferMedia(mediaId, buffer, parsed.mimetype, parsed.mediaType);
-    return info;
-  } catch (err) {
-    console.warn(`ensureMediaFile failed for ${mediaId} (${parsed.mediaType}):`, err?.message || err);
-    return null;
-  }
+  const task = (async () => {
+    try {
+      const buffer = await withTimeout(
+        downloadMediaMessage(
+          rawMsg,
+          "buffer",
+          {},
+          { logger, reuploadRequest: sock.updateMediaMessage },
+        ),
+        35_000,
+        "downloadMediaMessage",
+      );
+      if (!buffer || buffer.length === 0) return null;
+      const info = await saveBufferMedia(mediaId, buffer, parsed.mimetype, parsed.mediaType);
+      const st = store.statuses.get(mediaId);
+      if (st) {
+        st.mediaDownloaded = true;
+        st.mediaSize = buffer.length;
+        broadcast("status_item", st);
+      } else if (jidHint && store.messages.has(jidHint)) {
+        const list = store.messages.get(jidHint);
+        const m = list.find((item) => item.id === mediaId);
+        if (m) {
+          m.mediaDownloaded = true;
+          m.mediaSize = buffer.length;
+          broadcast("message_update", m);
+        }
+      }
+      return info;
+    } catch (err) {
+      console.warn(`ensureMediaFile failed for ${mediaId} (${parsed.mediaType}):`, err?.message || err);
+      return null;
+    } finally {
+      mediaDownloadsInFlight.delete(flightKey);
+    }
+  })();
+
+  mediaDownloadsInFlight.set(flightKey, task);
+  return task;
 }
 
 async function cacheStickerFromMessage(msgId, jid, rawMsg, parsed, fromMe) {
@@ -1153,6 +1240,18 @@ function recordContactObject(c) {
   store.contacts.set(canonId, merged);
 }
 
+function removeStatusById(statusId) {
+  if (!statusId) return false;
+  const existed = store.statuses.delete(statusId);
+  store.statusRecipients.delete(statusId);
+  removeMediaById(statusId);
+  if (existed) {
+    scheduleSave();
+    broadcast("status_delete", { id: statusId });
+  }
+  return existed;
+}
+
 function recordMessage(msg, { isHistory = false } = {}) {
   const key = msg?.key || {};
   if (key.remoteJid && key.remoteJidAlt) registerLidMapping(key.remoteJid, key.remoteJidAlt);
@@ -1163,6 +1262,32 @@ function recordMessage(msg, { isHistory = false } = {}) {
 
   const jid = rawRemote === "status@broadcast" ? rawRemote : resolveCanonicalJid(rawRemote);
   if (!jid || (isLidJid(jid) && jid !== "status@broadcast")) return null;
+
+  const normalizedContent = typeof normalizeMessageContent === "function"
+    ? (normalizeMessageContent(msg.message) || msg.message)
+    : msg.message;
+  const proto = normalizedContent?.protocolMessage || msg.message?.protocolMessage;
+  if (proto && (proto.type === 0 || proto.type === "REVOKE") && proto.key?.id) {
+    const targetId = proto.key.id;
+    const protoRemote = stripDevice(proto.key.remoteJid || rawRemote);
+    if (protoRemote === "status@broadcast" || jid === "status@broadcast") {
+      removeStatusById(targetId);
+      return null;
+    }
+    const targetJid = resolveCanonicalJid(protoRemote);
+    const list = store.messages.get(targetJid);
+    if (list) {
+      const idx = list.findIndex((m) => m.id === targetId);
+      if (idx >= 0) {
+        list.splice(idx, 1);
+        store.messages.set(targetJid, list);
+        removeMediaById(targetId);
+        scheduleSave();
+        broadcast("message_delete", { jid: targetJid, id: targetId });
+      }
+    }
+    return null;
+  }
 
   if (msg.message?.reactionMessage) {
     const reactKey = msg.message.reactionMessage.key;
@@ -1204,12 +1329,13 @@ function recordMessage(msg, { isHistory = false } = {}) {
 
   const senderName = fromMe ? "You" : displayNameForJid(senderJid, incomingPushName, { allowFallback: true });
   const msgId = key.id || `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const starKey = `${jid}:${msgId}`;
+  const isStarred = Boolean(msg.starred || store.starredMessageIds.has(starKey));
+  if (isStarred) store.starredMessageIds.add(starKey);
 
   if (parsed.hasMedia) {
     storeRawMessage(msgId, jid, msg);
-    if (parsed.mediaType === "sticker" && jid !== "status@broadcast" && !isHistory) {
-      void cacheStickerFromMessage(msgId, jid, msg, parsed, fromMe);
-    } else if (parsed.mediaType === "sticker" && jid !== "status@broadcast" && isHistory && fromMe) {
+    if (parsed.mediaType === "sticker" && jid !== "status@broadcast" && isStarred) {
       void cacheStickerFromMessage(msgId, jid, msg, parsed, fromMe);
     }
   }
@@ -1217,10 +1343,13 @@ function recordMessage(msg, { isHistory = false } = {}) {
   const mediaUrl = parsed.hasMedia
     ? `/api/media/${encodeURIComponent(msgId)}?jid=${encodeURIComponent(jid)}`
     : null;
+  const cachedNow = parsed.hasMedia && isMediaCached(msgId);
+  const cachedSize = cachedNow ? (store.mediaFiles.get(msgId)?.size || parsed.fileSize || 0) : (parsed.fileSize || 0);
 
   if (jid === "status@broadcast") {
     storeRawMessage(msgId, jid, msg);
     const bgInt = msg.message?.extendedTextMessage?.backgroundArgb;
+    const prevStatus = store.statuses.get(msgId);
     const statusItem = {
       id: msgId,
       senderJid,
@@ -1229,15 +1358,23 @@ function recordMessage(msg, { isHistory = false } = {}) {
       mediaType: parsed.mediaType,
       mediaUrl,
       avatarUrl: fromMe ? (connectedUser?.id ? avatarEndpoint(connectedUser.id) : null) : avatarEndpoint(senderJid),
-      backgroundColor: typeof bgInt === "number" ? `#${(bgInt >>> 0).toString(16).padStart(8, "0").slice(2)}` : "#006874",
+      backgroundColor: typeof bgInt === "number" ? `#${(bgInt >>> 0).toString(16).padStart(8, "0").slice(2)}` : (prevStatus?.backgroundColor || "#006874"),
       timestamp,
       fromMe,
-      font: Number(msg.message?.extendedTextMessage?.font || 1),
+      font: Number(msg.message?.extendedTextMessage?.font || prevStatus?.font || 1),
       durationSeconds: parsed.seconds || 0,
+      width: parsed.width || 0,
+      height: parsed.height || 0,
+      mediaDownloaded: cachedNow,
+      mediaSize: cachedSize,
+      viewed: fromMe ? true : Boolean(prevStatus?.viewed),
     };
     store.statuses.set(msgId, statusItem);
     scheduleSave();
     broadcast("status_item", statusItem);
+    if (parsed.hasMedia && !cachedNow && !isHistory) {
+      void ensureMediaFile(msgId, "status@broadcast");
+    }
     return statusItem;
   }
 
@@ -1254,6 +1391,12 @@ function recordMessage(msg, { isHistory = false } = {}) {
     mimeType: parsed.mimetype,
     fileName: parsed.fileName,
     durationSeconds: parsed.seconds,
+    width: parsed.width || 0,
+    height: parsed.height || 0,
+    mediaDownloaded: cachedNow,
+    mediaSize: cachedSize,
+    starred: isStarred,
+    sha256: parsed.sha256 || null,
     timestamp,
     status: fromMe ? "sent" : "delivered",
     replyToId: reply.replyToId,
@@ -1263,13 +1406,29 @@ function recordMessage(msg, { isHistory = false } = {}) {
   };
 
   const list = store.messages.get(jid) || [];
-  const isDuplicate = list.some((m) => m.id === normalized.id);
+  const existingById = list.find((m) => m.id === normalized.id);
+  const isMediaEcho = Boolean(
+    !existingById &&
+    parsed.hasMedia &&
+    parsed.sha256 &&
+    list.some((m) =>
+      m.fromMe === normalized.fromMe &&
+      m.mediaType === normalized.mediaType &&
+      m.sha256 === parsed.sha256 &&
+      Math.abs((m.timestamp || 0) - normalized.timestamp) < 12_000,
+    ),
+  );
+  const isDuplicate = Boolean(existingById || isMediaEcho);
   const seenKey = `${jid}:${normalized.id}`;
   const wasAlreadySeen = isDuplicate || seenMessageIds.has(seenKey);
   if (!isDuplicate) {
     list.push(normalized);
     list.sort((a, b) => a.timestamp - b.timestamp);
     store.messages.set(jid, list.slice(-MAX_MESSAGES_PER_CHAT));
+  } else if (existingById && isStarred && !existingById.starred) {
+    existingById.starred = true;
+    scheduleSave();
+    broadcast("message_update", existingById);
   }
   if (seenMessageIds.size > 20_000) seenMessageIds.clear();
   seenMessageIds.add(seenKey);
@@ -1325,7 +1484,7 @@ function recordMessage(msg, { isHistory = false } = {}) {
   }
   existingChat.avatarUrl = avatarEndpoint(jid);
 
-  if (timestamp >= (existingChat.lastMessageAt || 0)) {
+  if (!isDuplicate && timestamp >= (existingChat.lastMessageAt || 0)) {
     existingChat.lastMessage = parsed.text;
     existingChat.lastSenderName = senderName;
     existingChat.lastFromMe = fromMe;
@@ -1335,7 +1494,7 @@ function recordMessage(msg, { isHistory = false } = {}) {
 
   store.chats.set(jid, existingChat);
   scheduleSave();
-  if (!isHistory) {
+  if (!isHistory && !wasAlreadySeen) {
     broadcast("message", normalized);
     broadcast("chat_update", enrichChatSnapshot(existingChat));
   }
@@ -1820,16 +1979,65 @@ async function startSocket({ resetAuth = false } = {}) {
       }
     });
 
+    sock.ev.on("messages.delete", (payload) => {
+      const keys = payload?.keys || [];
+      for (const k of keys) {
+        const rawRemote = stripDevice(k?.remoteJid || "");
+        const targetId = k?.id;
+        if (!targetId) continue;
+        if (rawRemote === "status@broadcast") {
+          removeStatusById(targetId);
+          continue;
+        }
+        const targetJid = resolveCanonicalJid(rawRemote);
+        const list = store.messages.get(targetJid);
+        if (list) {
+          const idx = list.findIndex((m) => m.id === targetId);
+          if (idx >= 0) {
+            list.splice(idx, 1);
+            store.messages.set(targetJid, list);
+            removeMediaById(targetId);
+            scheduleSave();
+            broadcast("message_delete", { jid: targetJid, id: targetId });
+          }
+        }
+      }
+    });
+
     sock.ev.on("messages.update", (updates) => {
       for (const item of updates || []) {
-        const jid = resolveCanonicalJid(item.key?.remoteJid || "");
+        const rawRemote = stripDevice(item.key?.remoteJid || "");
         const id = item.key?.id;
-        if (!jid || !id || !store.messages.has(jid)) continue;
+        if (!id) continue;
+        if (rawRemote === "status@broadcast") {
+          const st = store.statuses.get(id);
+          if (st && item.update?.status >= 4 && !st.fromMe && !st.viewed) {
+            st.viewed = true;
+            scheduleSave();
+            broadcast("status_viewed", { id, senderJid: st.senderJid });
+          }
+          continue;
+        }
+        const jid = resolveCanonicalJid(rawRemote);
+        if (!jid || !store.messages.has(jid)) continue;
         const list = store.messages.get(jid);
         const found = list.find((m) => m.id === id);
         if (!found) continue;
         if (item.update?.status === 3 && found.status !== "read") found.status = "delivered";
         if (item.update?.status >= 4) found.status = "read";
+        if (typeof item.update?.starred === "boolean") {
+          found.starred = item.update.starred;
+          const sk = `${jid}:${id}`;
+          if (item.update.starred) {
+            store.starredMessageIds.add(sk);
+            if (found.mediaType === "sticker") {
+              const raw = rawMessages.get(sk) || rawMessages.get(id);
+              if (raw) void cacheStickerFromMessage(id, jid, raw, extractMediaAndText(raw.message), found.fromMe);
+            }
+          } else {
+            store.starredMessageIds.delete(sk);
+          }
+        }
         const chat = store.chats.get(jid);
         if (chat && found.fromMe && list[list.length - 1]?.id === id) {
           chat.lastMessageStatus = found.status;
@@ -1843,13 +2051,24 @@ async function startSocket({ resetAuth = false } = {}) {
 
     sock.ev.on("message-receipt.update", (updates) => {
       for (const item of updates || []) {
-        const jid = resolveCanonicalJid(item.key?.remoteJid || "");
+        const rawRemote = stripDevice(item.key?.remoteJid || "");
         const id = item.key?.id;
-        if (!jid || !id || !store.messages.has(jid)) continue;
+        if (!id) continue;
+        const receipt = item.receipt || {};
+        if (rawRemote === "status@broadcast") {
+          const st = store.statuses.get(id);
+          if (st && (receipt.readTimestamp || receipt.playedTimestamp) && !st.fromMe && !st.viewed) {
+            st.viewed = true;
+            scheduleSave();
+            broadcast("status_viewed", { id, senderJid: st.senderJid });
+          }
+          continue;
+        }
+        const jid = resolveCanonicalJid(rawRemote);
+        if (!jid || !store.messages.has(jid)) continue;
         const list = store.messages.get(jid);
         const found = list.find((m) => m.id === id);
         if (!found) continue;
-        const receipt = item.receipt || {};
         if (receipt.readTimestamp || receipt.playedTimestamp) found.status = "read";
         else if (receipt.receiptTimestamp && found.status !== "read") found.status = "delivered";
         const chat = store.chats.get(jid);
@@ -2024,14 +2243,16 @@ app.get("/api/avatar/:jid", requireAuth, async (req, res) => {
 
 app.get("/api/media/:id", requireAuth, async (req, res) => {
   const id = decodeURIComponent(req.params.id);
-  const jidHint = req.query.jid ? resolveCanonicalJid(String(req.query.jid)) : null;
+  const rawJid = req.query.jid ? String(req.query.jid) : "";
+  const jidHint = rawJid === "status@broadcast" ? "status@broadcast" : (rawJid ? resolveCanonicalJid(rawJid) : null);
   const info = await ensureMediaFile(id, jidHint);
   if (!info?.path || !fs.existsSync(info.path)) {
     return res.status(404).json({ error: "Media unavailable." });
   }
   const stat = fs.statSync(info.path);
   const total = stat.size;
-  const mime = info.mimetype || "application/octet-stream";
+  const mediaType = store.statuses.get(id)?.mediaType || "";
+  const mime = cleanMimeForHttp(info.mimetype, mediaType);
   res.setHeader("Content-Type", mime);
   res.setHeader("Accept-Ranges", "bytes");
   res.setHeader("Cache-Control", "public, max-age=86400");
@@ -2053,6 +2274,23 @@ app.get("/api/media/:id", requireAuth, async (req, res) => {
   }
   res.setHeader("Content-Length", total);
   fs.createReadStream(info.path).pipe(res);
+});
+
+app.post("/api/media/:id/download", requireAuth, async (req, res) => {
+  const id = decodeURIComponent(req.params.id);
+  const rawJid = String(req.body?.jid || req.query?.jid || "");
+  const jidHint = rawJid === "status@broadcast" ? "status@broadcast" : (rawJid ? resolveCanonicalJid(rawJid) : null);
+  const info = await ensureMediaFile(id, jidHint);
+  if (!info?.path || !fs.existsSync(info.path)) {
+    return res.status(404).json({ error: "Media unavailable or expired on WhatsApp." });
+  }
+  const size = fs.statSync(info.path).size;
+  res.json({
+    ok: true,
+    mediaDownloaded: true,
+    mediaSize: size,
+    mediaUrl: `/api/media/${encodeURIComponent(id)}${jidHint ? `?jid=${encodeURIComponent(jidHint)}` : ""}`,
+  });
 });
 
 app.get("/api/stickers", requireAuth, (_req, res) => {
@@ -2095,14 +2333,18 @@ app.delete("/api/stickers/:id", requireAuth, (req, res) => {
 });
 
 app.post("/api/stickers/sync", requireAuth, async (_req, res) => {
+  let starredFound = 0;
   let queued = 0;
   for (const [jid, list] of store.messages.entries()) {
     for (const msg of list) {
-      if (msg.mediaType === "sticker" && msg.fromMe) {
-        const raw = rawMessages.get(`${jid}:${msg.id}`) || rawMessages.get(msg.id);
+      const sk = `${jid}:${msg.id}`;
+      const isStarred = Boolean(msg.starred || store.starredMessageIds.has(sk));
+      if (msg.mediaType === "sticker" && isStarred) {
+        starredFound += 1;
+        const raw = rawMessages.get(sk) || rawMessages.get(msg.id);
         if (raw) {
           queued += 1;
-          void cacheStickerFromMessage(msg.id, jid, raw, extractMediaAndText(raw.message), true);
+          void cacheStickerFromMessage(msg.id, jid, raw, extractMediaAndText(raw.message), msg.fromMe);
         }
       }
     }
@@ -2110,7 +2352,7 @@ app.post("/api/stickers/sync", requireAuth, async (_req, res) => {
   const stickers = Array.from(store.stickers.values())
     .filter((s) => s.savedByUser)
     .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
-  res.json({ ok: true, queued, stickers });
+  res.json({ ok: true, starredFound, queued, stickers });
 });
 
 app.get("/api/contacts", requireAuth, (_req, res) => {
@@ -2560,7 +2802,9 @@ app.post("/api/chats/:jid/media", requireAuth, async (req, res) => {
     const sent = await sendMessageSafe(jid, content, options);
     const saved = recordMessage(sent);
     if (saved?.id) {
-      await saveBufferMedia(saved.id, buffer, savedMime, mediaType);
+      const info = await saveBufferMedia(saved.id, buffer, savedMime, mediaType);
+      saved.mediaDownloaded = true;
+      saved.mediaSize = info.size || buffer.length;
     }
     res.json({ ok: true, message: saved });
   } catch (err) {
@@ -2655,6 +2899,41 @@ app.post("/api/messages/:id/react", requireAuth, async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err?.message || "Failed to react." });
   }
+});
+
+app.post("/api/messages/:id/star", requireAuth, async (req, res) => {
+  const messageId = decodeURIComponent(req.params.id);
+  const jid = resolveCanonicalJid(String(req.body?.jid || ""));
+  const star = Boolean(req.body?.star);
+  const list = store.messages.get(jid) || [];
+  const target = list.find((m) => m.id === messageId);
+  if (!target) return res.status(404).json({ error: "Message not found." });
+
+  const sk = `${jid}:${messageId}`;
+  target.starred = star;
+  if (star) {
+    store.starredMessageIds.add(sk);
+    if (target.mediaType === "sticker") {
+      const raw = rawMessages.get(sk) || rawMessages.get(messageId);
+      if (raw) void cacheStickerFromMessage(messageId, jid, raw, extractMediaAndText(raw.message), target.fromMe);
+    }
+  } else {
+    store.starredMessageIds.delete(sk);
+  }
+  scheduleSave();
+  broadcast("message_update", target);
+
+  if (sock && connectionState === "connected" && typeof sock.chatModify === "function") {
+    try {
+      await sock.chatModify(
+        { star: { messages: [{ id: target.id, fromMe: target.fromMe }], star } },
+        jid,
+      );
+    } catch (err) {
+      console.warn("chatModify star skipped:", err?.message || err);
+    }
+  }
+  res.json({ ok: true, starred: star });
 });
 
 app.delete("/api/messages/:id", requireAuth, async (req, res) => {
@@ -2765,10 +3044,14 @@ app.post("/api/statuses", requireAuth, async (req, res) => {
     if (saved) {
       saved.backgroundColor = bgColor;
       saved.font = font;
+      saved.viewed = true;
       if (mediaType === "audio" && text && !saved.text) saved.text = text;
       if (buffer && saved.id) {
-        await saveBufferMedia(saved.id, buffer, savedMime, mediaType);
+        const info = await saveBufferMedia(saved.id, buffer, savedMime, mediaType);
+        saved.mediaDownloaded = true;
+        saved.mediaSize = info.size || buffer.length;
       }
+      store.statusRecipients.set(saved.id, statusJidList);
       store.statuses.set(saved.id, saved);
       scheduleSave();
       broadcast("status_item", saved);
@@ -2778,6 +3061,63 @@ app.post("/api/statuses", requireAuth, async (req, res) => {
     console.error("Failed to post status:", err?.message || err);
     res.status(500).json({ error: err?.message || "Failed to post status." });
   }
+});
+
+app.delete("/api/statuses/:id", requireAuth, async (req, res) => {
+  if (!sock || connectionState !== "connected") {
+    return res.status(503).json({ error: "WhatsApp device is not linked." });
+  }
+  const statusId = decodeURIComponent(req.params.id);
+  const existing = store.statuses.get(statusId);
+  if (!existing) {
+    return res.status(404).json({ error: "Status not found." });
+  }
+  const storedList = store.statusRecipients.get(statusId);
+  const statusJidList = Array.isArray(storedList) && storedList.length > 0 ? storedList : getStatusJidList(400);
+  const revokeKey = {
+    remoteJid: "status@broadcast",
+    fromMe: true,
+    id: statusId,
+    ...(connectedUser?.id ? { participant: connectedUser.id } : {}),
+  };
+  try {
+    await withTimeout(
+      sock.sendMessage("status@broadcast", { delete: revokeKey }, { statusJidList }),
+      20_000,
+      "deleteStatus",
+    );
+    removeStatusById(statusId);
+    res.json({ ok: true, id: statusId });
+  } catch (err) {
+    console.error("Failed to delete status:", err?.message || err);
+    res.status(500).json({ error: err?.message || "Failed to delete status on WhatsApp." });
+  }
+});
+
+app.post("/api/statuses/:id/view", requireAuth, async (req, res) => {
+  const statusId = decodeURIComponent(req.params.id);
+  const st = store.statuses.get(statusId);
+  if (!st) return res.status(404).json({ error: "Status not found." });
+  if (!st.viewed) {
+    st.viewed = true;
+    scheduleSave();
+    broadcast("status_viewed", { id: statusId, senderJid: st.senderJid });
+  }
+  if (sock && connectionState === "connected" && !st.fromMe && st.senderJid) {
+    try {
+      await sock.readMessages([
+        {
+          remoteJid: "status@broadcast",
+          id: statusId,
+          participant: resolveCanonicalJid(st.senderJid),
+          fromMe: false,
+        },
+      ]);
+    } catch (err) {
+      console.warn("status readMessages skipped:", err?.message || err);
+    }
+  }
+  res.json({ ok: true, id: statusId, viewed: true });
 });
 
 app.post("/api/statuses/:id/reply", requireAuth, async (req, res) => {

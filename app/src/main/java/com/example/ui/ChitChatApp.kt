@@ -220,6 +220,7 @@ private fun AuthenticatedApp(
   val waStickers by vm.waStickers.collectAsStateWithLifecycle()
   val contactInfo by vm.contactInfo.collectAsStateWithLifecycle()
   val contactInfoLoading by vm.contactInfoLoading.collectAsStateWithLifecycle()
+  val downloadingMediaIds by vm.downloadingMediaIds.collectAsStateWithLifecycle()
   val callFilter by vm.callFilter.collectAsStateWithLifecycle()
   val isBusy by vm.isBusy.collectAsStateWithLifecycle()
   val actionError by vm.actionError.collectAsStateWithLifecycle()
@@ -554,6 +555,11 @@ private fun AuthenticatedApp(
             navController.navigate("contact_info/${Uri.encode(chatJid)}")
           }
         },
+        downloadingMediaIds = downloadingMediaIds,
+        onDownloadMedia = vm::downloadMessageMedia,
+        onRetryPending = { msg ->
+          if (chatJid.isNotBlank()) vm.retryPendingMessage(chatJid, msg)
+        },
       )
     }
 
@@ -606,8 +612,11 @@ private fun AuthenticatedApp(
       val group = statusGroups.firstOrNull { it.groupKey == senderJid || it.senderJid == senderJid }
       StatusViewerScreen(
         group = group,
+        viewedStatusIds = chatPreferences.viewedStatusIds,
         resolveMediaUrl = vm::resolveMediaUrl,
         onMarkViewed = vm::markStatusViewed,
+        onDeleteStatus = vm::deleteStatus,
+        onDownloadStatusMedia = vm::downloadStatusMedia,
         onReply = { status, text, onSent ->
           vm.replyToStatus(status, text, onSent)
         },

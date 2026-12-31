@@ -107,6 +107,24 @@ class ChatViewModel(
   private val _contactInfoLoading = MutableStateFlow(false)
   val contactInfoLoading: StateFlow<Boolean> = _contactInfoLoading.asStateFlow()
 
+  private val _downloadingMediaIds = MutableStateFlow<Set<String>>(emptySet())
+  val downloadingMediaIds: StateFlow<Set<String>> = _downloadingMediaIds.asStateFlow()
+
+  private data class PendingSendPayload(
+    val jid: String,
+    val text: String,
+    val mediaType: String,
+    val base64: String? = null,
+    val stickerId: String? = null,
+    val mimeType: String? = null,
+    val fileName: String? = null,
+    val ptt: Boolean = false,
+    val replyToId: String? = null,
+    val durationSeconds: Int = 0,
+  )
+
+  private val pendingPayloads = mutableMapOf<String, PendingSendPayload>()
+
   private var wsJob: Job? = null
   private var pollJob: Job? = null
   private var typingJob: Job? = null
@@ -260,7 +278,10 @@ class ChatViewModel(
         val prevState = _bridgeStatus.value.state
         _bridgeStatus.value = event.status
         if (event.status.state == BridgeConnectionState.CONNECTED && prevState != BridgeConnectionState.CONNECTED) {
-          viewModelScope.launch { refreshBridgeAll(bridgeConfig.value, silent = true) }
+          viewModelScope.launch {
+            refreshBridgeAll(bridgeConfig.value, silent = true)
+            flushPendingMessages(bridgeConfig.value)
+          }
         }
       }
       is BridgeEvent.ChatsSynced -> {
@@ -323,6 +344,15 @@ class ChatViewModel(
         val idx = current.indexOfFirst { it.id == event.item.id }
         if (idx >= 0) current[idx] = event.item else current.add(0, event.item)
         _waStatuses.value = current.sortedByDescending { it.timestamp }
+      }
+      is BridgeEvent.StatusDeleted -> {
+        _waStatuses.value = _waStatuses.value.filterNot { it.id == event.statusId }
+      }
+      is BridgeEvent.StatusViewed -> {
+        _waStatuses.value = _waStatuses.value.map {
+          if (it.id == event.statusId) it.copy(viewed = true) else it
+        }
+        viewModelScope.launch { preferences.markStatusViewed(event.statusId) }
       }
       is BridgeEvent.ChannelUpdated -> {
         val current = _waChannels.value.toMutableList()
@@ -596,22 +626,80 @@ class ChatViewModel(
     }
   }
 
+  private fun replacePendingMessage(jid: String, tempId: String, serverMsg: WaMessage?) {
+    val map = _messagesByJid.value.toMutableMap()
+    val list = map[jid].orEmpty().toMutableList()
+    list.removeAll { it.id == tempId }
+    if (serverMsg != null && list.none { it.id == serverMsg.id }) {
+      list.add(serverMsg)
+    }
+    list.sortBy { it.timestamp }
+    map[jid] = list
+    _messagesByJid.value = map
+    pendingPayloads.remove(tempId)
+  }
+
+  private fun markPendingMessageFailed(jid: String, tempId: String) {
+    val map = _messagesByJid.value.toMutableMap()
+    val list = map[jid].orEmpty().map {
+      if (it.id == tempId) it.copy(status = "failed") else it
+    }
+    map[jid] = list
+    _messagesByJid.value = map
+  }
+
+  private fun insertOptimisticMessage(msg: WaMessage, preview: String) {
+    val map = _messagesByJid.value.toMutableMap()
+    val list = map[msg.jid].orEmpty().toMutableList()
+    list.add(msg)
+    list.sortBy { it.timestamp }
+    map[msg.jid] = list
+    _messagesByJid.value = map
+    _waChats.value = _waChats.value.map { chat ->
+      if (chat.jid == msg.jid) {
+        chat.copy(
+          lastMessage = preview,
+          lastFromMe = true,
+          lastMessageStatus = "pending",
+          lastMessageAt = msg.timestamp,
+        )
+      } else {
+        chat
+      }
+    }
+  }
+
   fun sendMessage(jid: String, text: String, replyTo: WaMessage? = null) {
     val cfg = bridgeConfig.value
-    if (!cfg.isConfigured) {
-      _actionError.value = "WhatsApp bridge is not configured."
+    val now = System.currentTimeMillis()
+    val tempId = "pending_${now}_${(100..999).random()}"
+    val optimistic = WaMessage(
+      id = tempId,
+      jid = jid,
+      fromMe = true,
+      senderId = _bridgeStatus.value.user?.id ?: "me",
+      senderName = "You",
+      text = text,
+      mediaType = "text",
+      timestamp = now,
+      status = "pending",
+      replyToId = replyTo?.id,
+      replyToText = replyTo?.text,
+      replyToSender = replyTo?.let { if (it.fromMe) "You" else it.senderName },
+    )
+    pendingPayloads[tempId] = PendingSendPayload(
+      jid = jid,
+      text = text,
+      mediaType = "text",
+      replyToId = replyTo?.id,
+    )
+    insertOptimisticMessage(optimistic, text)
+    viewModelScope.launch { preferences.saveDraft(jid, "") }
+
+    if (!cfg.isConfigured || _bridgeStatus.value.state != BridgeConnectionState.CONNECTED) {
       return
     }
-    viewModelScope.launch {
-      bridgeClient.sendMessage(cfg, jid, text, replyTo?.id)
-        .onSuccess { msg ->
-          preferences.saveDraft(jid, "")
-          if (msg != null) {
-            handleBridgeEvent(BridgeEvent.MessageReceived(msg))
-          }
-        }
-        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to send WhatsApp message." }
-    }
+    executePendingSend(tempId, cfg)
   }
 
   fun sendMedia(
@@ -627,30 +715,163 @@ class ChatViewModel(
     durationSeconds: Int = 0,
   ) {
     val cfg = bridgeConfig.value
-    if (!cfg.isConfigured) {
-      _actionError.value = "WhatsApp bridge is not configured."
+    val now = System.currentTimeMillis()
+    val tempId = "pending_${now}_${(100..999).random()}"
+    val label = caption?.takeIf { it.isNotBlank() } ?: when (mediaType) {
+      "image" -> "Photo"
+      "video" -> "Video"
+      "sticker" -> "Sticker"
+      "voice" -> "Voice note"
+      "audio" -> "Audio"
+      else -> fileName ?: "Media"
+    }
+    val optimistic = WaMessage(
+      id = tempId,
+      jid = jid,
+      fromMe = true,
+      senderId = _bridgeStatus.value.user?.id ?: "me",
+      senderName = "You",
+      text = label,
+      mediaType = mediaType,
+      mimeType = mimeType,
+      fileName = fileName,
+      durationSeconds = durationSeconds,
+      mediaDownloaded = true,
+      timestamp = now,
+      status = "pending",
+      replyToId = replyTo?.id,
+      replyToText = replyTo?.text,
+      replyToSender = replyTo?.let { if (it.fromMe) "You" else it.senderName },
+    )
+    pendingPayloads[tempId] = PendingSendPayload(
+      jid = jid,
+      text = caption.orEmpty(),
+      mediaType = mediaType,
+      base64 = base64,
+      stickerId = stickerId,
+      mimeType = mimeType,
+      fileName = fileName,
+      ptt = ptt,
+      replyToId = replyTo?.id,
+      durationSeconds = durationSeconds,
+    )
+    insertOptimisticMessage(optimistic, label)
+
+    if (!cfg.isConfigured || _bridgeStatus.value.state != BridgeConnectionState.CONNECTED) {
       return
     }
-    viewModelScope.launch {
-      _isBusy.value = true
-      bridgeClient.sendMedia(
-        config = cfg,
+    executePendingSend(tempId, cfg)
+  }
+
+  private fun flushPendingMessages(cfg: BridgeConfig) {
+    if (!cfg.isConfigured) return
+    val ids = pendingPayloads.keys.toList()
+    ids.forEach { executePendingSend(it, cfg) }
+  }
+
+  fun retryPendingMessage(jid: String, message: WaMessage) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured || _bridgeStatus.value.state != BridgeConnectionState.CONNECTED) {
+      _actionError.value = "Bridge is offline."
+      return
+    }
+    val map = _messagesByJid.value.toMutableMap()
+    map[jid] = map[jid].orEmpty().map { if (it.id == message.id) it.copy(status = "pending") else it }
+    _messagesByJid.value = map
+    if (pendingPayloads.containsKey(message.id)) {
+      executePendingSend(message.id, cfg)
+    } else if (message.mediaType == "text") {
+      pendingPayloads[message.id] = PendingSendPayload(
         jid = jid,
-        mediaType = mediaType,
-        base64 = base64,
-        stickerId = stickerId,
-        mimeType = mimeType,
-        caption = caption,
-        fileName = fileName,
-        ptt = ptt,
-        replyToId = replyTo?.id,
-        durationSeconds = durationSeconds,
+        text = message.text,
+        mediaType = "text",
+        replyToId = message.replyToId,
       )
+      executePendingSend(message.id, cfg)
+    }
+  }
+
+  private fun executePendingSend(tempId: String, cfg: BridgeConfig) {
+    val payload = pendingPayloads[tempId] ?: return
+    viewModelScope.launch {
+      val result = if (payload.mediaType == "text") {
+        bridgeClient.sendMessage(cfg, payload.jid, payload.text, payload.replyToId)
+      } else {
+        bridgeClient.sendMedia(
+          config = cfg,
+          jid = payload.jid,
+          mediaType = payload.mediaType,
+          base64 = payload.base64,
+          stickerId = payload.stickerId,
+          mimeType = payload.mimeType,
+          caption = payload.text.ifBlank { null },
+          fileName = payload.fileName,
+          ptt = payload.ptt,
+          replyToId = payload.replyToId,
+          durationSeconds = payload.durationSeconds,
+        )
+      }
+      result
         .onSuccess { msg ->
-          if (msg != null) handleBridgeEvent(BridgeEvent.MessageReceived(msg))
+          replacePendingMessage(payload.jid, tempId, msg)
+          if (msg != null) {
+            _waChats.value = _waChats.value.map { chat ->
+              if (chat.jid == payload.jid && chat.lastMessageAt <= msg.timestamp) {
+                chat.copy(lastMessageStatus = msg.status, lastMessageAt = msg.timestamp)
+              } else {
+                chat
+              }
+            }
+          }
         }
-        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to send media." }
-      _isBusy.value = false
+        .onFailure {
+          markPendingMessageFailed(payload.jid, tempId)
+          _actionError.value = it.localizedMessage ?: "Failed to send message."
+        }
+    }
+  }
+
+  fun downloadMessageMedia(message: WaMessage) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) return
+    if (message.id in _downloadingMediaIds.value) return
+    viewModelScope.launch {
+      _downloadingMediaIds.value = _downloadingMediaIds.value + message.id
+      bridgeClient.downloadMedia(cfg, message.id, message.jid)
+        .onSuccess { size ->
+          val map = _messagesByJid.value.toMutableMap()
+          map[message.jid] = map[message.jid].orEmpty().map {
+            if (it.id == message.id) it.copy(mediaDownloaded = true, mediaSize = if (size > 0L) size else it.mediaSize) else it
+          }
+          _messagesByJid.value = map
+        }
+        .onFailure {
+          _actionError.value = it.localizedMessage ?: "Failed to download media."
+        }
+      _downloadingMediaIds.value = _downloadingMediaIds.value - message.id
+    }
+  }
+
+  fun downloadStatusMedia(status: WaStatus, onResult: (Boolean) -> Unit = {}) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) {
+      onResult(false)
+      return
+    }
+    if (status.id in _downloadingMediaIds.value) return
+    viewModelScope.launch {
+      _downloadingMediaIds.value = _downloadingMediaIds.value + status.id
+      bridgeClient.downloadMedia(cfg, status.id, "status@broadcast")
+        .onSuccess { size ->
+          _waStatuses.value = _waStatuses.value.map {
+            if (it.id == status.id) it.copy(mediaDownloaded = true, mediaSize = if (size > 0L) size else it.mediaSize) else it
+          }
+          onResult(true)
+        }
+        .onFailure {
+          onResult(false)
+        }
+      _downloadingMediaIds.value = _downloadingMediaIds.value - status.id
     }
   }
 
@@ -690,12 +911,12 @@ class ChatViewModel(
     viewModelScope.launch {
       _isBusy.value = true
       bridgeClient.syncStickers(cfg)
-        .onSuccess { (queued, list) ->
+        .onSuccess { (starredFound, queued, list) ->
           _waStickers.value = list
-          _actionNotice.value = if (queued > 0) {
-            "Syncing $queued stickers from WhatsApp"
-          } else {
-            "Stickers up to date (${list.size})"
+          _actionNotice.value = when {
+            queued > 0 -> "Syncing $queued starred stickers from WhatsApp"
+            starredFound > 0 -> "Starred stickers synced (${list.size})"
+            else -> "No starred stickers found. Star stickers first, then tap Sync."
           }
           delay(1200L)
           bridgeClient.fetchStickers(cfg).onSuccess { _waStickers.value = it }
@@ -735,6 +956,32 @@ class ChatViewModel(
   fun markStatusViewed(statusId: String) {
     viewModelScope.launch {
       preferences.markStatusViewed(statusId)
+      _waStatuses.value = _waStatuses.value.map {
+        if (it.id == statusId) it.copy(viewed = true) else it
+      }
+      val cfg = bridgeConfig.value
+      if (cfg.isConfigured && _bridgeStatus.value.state == BridgeConnectionState.CONNECTED) {
+        bridgeClient.markStatusViewed(cfg, statusId)
+      }
+    }
+  }
+
+  fun deleteStatus(statusId: String, onDone: () -> Unit = {}) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) {
+      _actionError.value = "Link a WhatsApp bridge server first."
+      return
+    }
+    viewModelScope.launch {
+      _isBusy.value = true
+      bridgeClient.deleteStatus(cfg, statusId)
+        .onSuccess {
+          _waStatuses.value = _waStatuses.value.filterNot { it.id == statusId }
+          _actionNotice.value = "Status deleted from WhatsApp"
+          onDone()
+        }
+        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to delete status." }
+      _isBusy.value = false
     }
   }
 
@@ -939,7 +1186,22 @@ class ChatViewModel(
   }
 
   fun toggleStarredMessage(chatId: String, messageId: String) {
-    viewModelScope.launch { preferences.toggleStarredMessage("$chatId:$messageId") }
+    val starKey = "$chatId:$messageId"
+    val targetMsg = _messagesByJid.value[chatId]?.firstOrNull { it.id == messageId }
+    val currentlyStarred = (starKey in chatPreferences.value.starredMessageIds) || (targetMsg?.starred == true)
+    val nextStar = !currentlyStarred
+    viewModelScope.launch {
+      preferences.toggleStarredMessage(starKey)
+      val map = _messagesByJid.value.toMutableMap()
+      map[chatId] = map[chatId].orEmpty().map {
+        if (it.id == messageId) it.copy(starred = nextStar) else it
+      }
+      _messagesByJid.value = map
+      val cfg = bridgeConfig.value
+      if (cfg.isConfigured && _bridgeStatus.value.state == BridgeConnectionState.CONNECTED) {
+        bridgeClient.starMessage(cfg, chatId, messageId, nextStar)
+      }
+    }
   }
 
   fun saveProfile(displayName: String, handle: String, statusText: String) {

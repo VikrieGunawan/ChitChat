@@ -39,10 +39,13 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BrokenImage
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
@@ -54,6 +57,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -77,10 +81,11 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
 import com.example.R
 import com.example.bridge.InlineAudioPlayer
 import com.example.bridge.WaStatus
@@ -90,11 +95,26 @@ import com.example.ui.components.formatDuration
 import com.example.ui.components.formatMillisRelativeTime
 import kotlinx.coroutines.delay
 
+internal fun statusTextFontSize(length: Int): TextUnit = when {
+  length > 200 -> 17.sp
+  length > 80 -> 20.sp
+  else -> 24.sp
+}
+
+internal fun statusTextLineHeight(length: Int): TextUnit = when {
+  length > 200 -> 24.sp
+  length > 80 -> 29.sp
+  else -> 34.sp
+}
+
 @Composable
 fun StatusViewerScreen(
   group: WaStatusGroup?,
+  viewedStatusIds: Set<String> = emptySet(),
   resolveMediaUrl: (String?) -> String?,
   onMarkViewed: (String) -> Unit,
+  onDeleteStatus: (String, () -> Unit) -> Unit = { _, _ -> },
+  onDownloadStatusMedia: (WaStatus, (Boolean) -> Unit) -> Unit = { _, _ -> },
   onReply: (WaStatus, String, () -> Unit) -> Unit,
   onAddMoreStatus: () -> Unit,
   onBack: () -> Unit,
@@ -107,31 +127,62 @@ fun StatusViewerScreen(
   }
 
   val items = group.items
-  var currentIndex by remember(group.groupKey) { mutableIntStateOf(0) }
+  var currentIndex by remember(group.groupKey) {
+    val startIdx = if (group.fromMe) {
+      0
+    } else {
+      items.indexOfFirst { !it.viewed && it.id !in viewedStatusIds }.takeIf { it >= 0 } ?: 0
+    }
+    mutableIntStateOf(startIdx)
+  }
   val safeIndex = currentIndex.coerceIn(0, items.lastIndex)
   val status = items[safeIndex]
   val mediaUrl = resolveMediaUrl(status.mediaUrl)
+  val isMediaType = status.mediaType in listOf("image", "video", "voice", "audio")
 
   var isPaused by remember { mutableStateOf(false) }
   var progress by remember(status.id) { mutableFloatStateOf(0f) }
   var mediaDurationMs by remember(status.id) { mutableLongStateOf(6000L) }
+  var isMediaDownloading by remember(status.id) { mutableStateOf(isMediaType && !status.mediaDownloaded) }
+  var mediaDownloadFailed by remember(status.id) { mutableStateOf(false) }
+  var retryNonce by remember(status.id) { mutableIntStateOf(0) }
+  var isImageLoading by remember(status.id) { mutableStateOf(status.mediaType == "image") }
   var isVideoBuffering by remember(status.id) { mutableStateOf(status.mediaType == "video") }
   var videoError by remember(status.id) { mutableStateOf(false) }
   var audioPlaying by remember(status.id) { mutableStateOf(false) }
   var replyText by remember(status.id) { mutableStateOf("") }
   var isTypingReply by remember { mutableStateOf(false) }
+  var showDeleteDialog by remember { mutableStateOf(false) }
 
   val audioPlayer = remember { InlineAudioPlayer() }
 
-  LaunchedEffect(status.id) {
+  LaunchedEffect(status.id, retryNonce) {
     onMarkViewed(status.id)
     audioPlayer.stop()
     audioPlaying = false
+    videoError = false
+    mediaDownloadFailed = false
     mediaDurationMs = when (status.mediaType) {
       "video", "voice", "audio" -> if (status.durationSeconds > 0) status.durationSeconds * 1000L else 15_000L
       else -> 6000L
     }
-    if ((status.mediaType == "voice" || status.mediaType == "audio") && !mediaUrl.isNullOrBlank()) {
+    if (isMediaType && !status.mediaDownloaded) {
+      isMediaDownloading = true
+      onDownloadStatusMedia(status) { ok ->
+        isMediaDownloading = false
+        if (!ok) mediaDownloadFailed = true
+      }
+    } else {
+      isMediaDownloading = false
+      if ((status.mediaType == "voice" || status.mediaType == "audio") && !mediaUrl.isNullOrBlank()) {
+        val started = audioPlayer.toggle(mediaUrl) { audioPlaying = false }
+        audioPlaying = started
+      }
+    }
+  }
+
+  LaunchedEffect(status.id, status.mediaDownloaded, mediaUrl) {
+    if ((status.mediaType == "voice" || status.mediaType == "audio") && status.mediaDownloaded && !mediaUrl.isNullOrBlank() && !audioPlaying) {
       val started = audioPlayer.toggle(mediaUrl) { audioPlaying = false }
       audioPlaying = started
     }
@@ -143,7 +194,43 @@ fun StatusViewerScreen(
     }
   }
 
-  val holdTimer = isPaused || isTypingReply || replyText.isNotBlank() || (status.mediaType == "video" && isVideoBuffering && !videoError)
+  if (showDeleteDialog) {
+    AlertDialog(
+      onDismissRequest = { showDeleteDialog = false },
+      title = { Text(stringResource(R.string.status_delete_title)) },
+      text = { Text(stringResource(R.string.status_delete_confirm)) },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            showDeleteDialog = false
+            audioPlayer.stop()
+            val targetId = status.id
+            val lastItem = items.size <= 1
+            onDeleteStatus(targetId) {
+              if (lastItem) onBack()
+              else if (safeIndex >= items.lastIndex) currentIndex = (items.lastIndex - 1).coerceAtLeast(0)
+            }
+          },
+          modifier = Modifier.testTag("confirm_delete_status_button"),
+        ) {
+          Text(stringResource(R.string.action_delete), color = MaterialTheme.colorScheme.error)
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showDeleteDialog = false }) {
+          Text(stringResource(R.string.action_cancel))
+        }
+      },
+    )
+  }
+
+  val holdTimer = isPaused ||
+    showDeleteDialog ||
+    isTypingReply ||
+    replyText.isNotBlank() ||
+    isMediaDownloading ||
+    (status.mediaType == "image" && isImageLoading && !mediaDownloadFailed) ||
+    (status.mediaType == "video" && isVideoBuffering && !videoError && !mediaDownloadFailed)
 
   LaunchedEffect(status.id, holdTimer, mediaDurationMs) {
     val stepMs = 50L
@@ -194,24 +281,102 @@ fun StatusViewerScreen(
       contentAlignment = Alignment.Center,
     ) {
       when {
+        isMediaDownloading -> {
+          Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
+            CircularProgressIndicator(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(44.dp))
+            Text(
+              text = stringResource(R.string.status_downloading_media),
+              style = MaterialTheme.typography.bodyMedium,
+              color = Color.White.copy(alpha = 0.88f),
+            )
+          }
+        }
+        mediaDownloadFailed -> {
+          Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.padding(24.dp),
+          ) {
+            Icon(Icons.Rounded.BrokenImage, contentDescription = null, tint = Color.White.copy(alpha = 0.72f), modifier = Modifier.size(48.dp))
+            Text(
+              text = if (status.mediaType == "video") stringResource(R.string.status_video_error) else "Media unavailable",
+              color = Color.White.copy(alpha = 0.88f),
+              style = MaterialTheme.typography.bodyMedium,
+            )
+            Button(
+              onClick = { retryNonce += 1 },
+              shape = RoundedCornerShape(18.dp),
+            ) {
+              Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text(stringResource(R.string.action_retry))
+            }
+          }
+        }
         status.mediaType == "image" && !mediaUrl.isNullOrBlank() -> {
-          AsyncImage(
-            model = mediaUrl,
+          SubcomposeAsyncImage(
+            model = "$mediaUrl${if (retryNonce > 0) "&r=$retryNonce" else ""}",
             contentDescription = status.senderName,
             contentScale = ContentScale.Fit,
+            onLoading = { isImageLoading = true },
+            onSuccess = { isImageLoading = false },
+            onError = { isImageLoading = false },
+            loading = {
+              Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier.fillMaxSize(),
+              ) {
+                CircularProgressIndicator(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(42.dp))
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                  text = stringResource(R.string.status_downloading_media),
+                  style = MaterialTheme.typography.bodySmall,
+                  color = Color.White.copy(alpha = 0.85f),
+                )
+              }
+            },
+            error = {
+              Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier.fillMaxSize(),
+              ) {
+                Icon(Icons.Rounded.BrokenImage, contentDescription = null, tint = Color.White.copy(alpha = 0.7f), modifier = Modifier.size(48.dp))
+                Spacer(modifier = Modifier.height(8.dp))
+                Button(onClick = { retryNonce += 1 }) {
+                  Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                  Spacer(modifier = Modifier.width(6.dp))
+                  Text(stringResource(R.string.action_retry))
+                }
+              }
+            },
             modifier = Modifier.fillMaxSize(),
           )
         }
         status.mediaType == "video" && !mediaUrl.isNullOrBlank() -> {
           if (videoError) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
               Icon(Icons.Rounded.BrokenImage, contentDescription = null, tint = Color.White.copy(alpha = 0.7f), modifier = Modifier.size(48.dp))
               Text(stringResource(R.string.status_video_error), color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.bodyMedium)
+              Button(onClick = {
+                videoError = false
+                isVideoBuffering = true
+                retryNonce += 1
+              }) {
+                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(stringResource(R.string.action_retry))
+              }
             }
           } else {
+            val playUrl = if (retryNonce > 0) "$mediaUrl&r=$retryNonce" else mediaUrl
             StatusTextureVideoPlayer(
-              url = mediaUrl,
-              paused = isPaused || isTypingReply || replyText.isNotBlank(),
+              url = playUrl,
+              paused = isPaused || isTypingReply || replyText.isNotBlank() || showDeleteDialog,
               onPrepared = { durationMs ->
                 isVideoBuffering = false
                 if (durationMs > 1000L) mediaDurationMs = durationMs
@@ -227,7 +392,17 @@ fun StatusViewerScreen(
               modifier = Modifier.fillMaxSize(),
             )
             if (isVideoBuffering) {
-              CircularProgressIndicator(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(40.dp))
+              Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                CircularProgressIndicator(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(44.dp))
+                Text(
+                  text = stringResource(R.string.status_downloading_media),
+                  style = MaterialTheme.typography.bodySmall,
+                  color = Color.White.copy(alpha = 0.85f),
+                )
+              }
             }
           }
         }
@@ -293,16 +468,19 @@ fun StatusViewerScreen(
         }
         else -> {
           val (fontFamily, fontWeight) = statusTextStyleForFont(status.font)
+          val display = status.text.ifBlank { "Status" }
           Text(
-            text = status.text.ifBlank { "Status" },
+            text = display,
             color = Color.White,
-            fontSize = if (status.text.length > 140) 22.sp else 30.sp,
+            fontSize = statusTextFontSize(display.length),
+            lineHeight = statusTextLineHeight(display.length),
+            letterSpacing = 0.2.sp,
             fontFamily = fontFamily,
             fontWeight = fontWeight,
             textAlign = TextAlign.Center,
             modifier = Modifier
               .fillMaxWidth()
-              .padding(horizontal = 28.dp),
+              .padding(horizontal = 32.dp),
           )
         }
       }
@@ -377,6 +555,14 @@ fun StatusViewerScreen(
             style = MaterialTheme.typography.labelSmall,
             color = Color.White.copy(alpha = 0.85f),
           )
+        }
+        if (group.fromMe) {
+          IconButton(
+            onClick = { showDeleteDialog = true },
+            modifier = Modifier.testTag("status_viewer_delete_button"),
+          ) {
+            Icon(Icons.Rounded.Delete, contentDescription = stringResource(R.string.action_delete), tint = Color.White)
+          }
         }
       }
     }
@@ -465,6 +651,16 @@ fun StatusViewerScreen(
       }
     }
   }
+}
+
+@Composable
+private fun SubcomposeAsyncImageContentCompat(painter: androidx.compose.ui.graphics.painter.Painter) {
+  androidx.compose.foundation.Image(
+    painter = painter,
+    contentDescription = null,
+    contentScale = ContentScale.Fit,
+    modifier = Modifier.fillMaxSize(),
+  )
 }
 
 @Composable

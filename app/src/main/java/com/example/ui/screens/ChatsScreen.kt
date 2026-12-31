@@ -29,10 +29,12 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Done
 import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.MarkChatRead
 import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Unarchive
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -324,7 +326,7 @@ fun ChatsScreen(
         ) {
           items(items = chats, key = { it.jid }) { chat ->
             val statusGroup = if (chat.isGroup) null else activeStatusByJid[chat.jid]
-            val viewedCount = statusGroup?.items?.count { it.id in viewedStatusIds } ?: 0
+            val viewedCount = statusGroup?.items?.count { it.viewed || it.id in viewedStatusIds } ?: 0
             WaChatRow(
               chat = chat,
               avatarUrl = resolveMediaUrl(chat.avatarUrl),
@@ -444,14 +446,30 @@ private fun WaChatRow(
         ) {
           Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
             if (chat.lastFromMe && !chat.typing) {
-              val isRead = chat.lastMessageStatus == "read"
-              val isDelivered = chat.lastMessageStatus == "delivered" || isRead
-              Icon(
-                imageVector = if (isDelivered) Icons.Rounded.DoneAll else Icons.Rounded.Done,
-                contentDescription = null,
-                tint = if (isRead) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(16.dp),
-              )
+              when (chat.lastMessageStatus) {
+                "pending" -> Icon(
+                  imageVector = Icons.Rounded.Schedule,
+                  contentDescription = stringResource(R.string.message_pending),
+                  tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                  modifier = Modifier.size(15.dp),
+                )
+                "failed" -> Icon(
+                  imageVector = Icons.Rounded.ErrorOutline,
+                  contentDescription = stringResource(R.string.message_failed_retry),
+                  tint = MaterialTheme.colorScheme.error,
+                  modifier = Modifier.size(15.dp),
+                )
+                else -> {
+                  val isRead = chat.lastMessageStatus == "read"
+                  val isDelivered = chat.lastMessageStatus == "delivered" || isRead
+                  Icon(
+                    imageVector = if (isDelivered) Icons.Rounded.DoneAll else Icons.Rounded.Done,
+                    contentDescription = null,
+                    tint = if (isRead) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp),
+                  )
+                }
+              }
               Spacer(modifier = Modifier.width(4.dp))
             }
             Text(

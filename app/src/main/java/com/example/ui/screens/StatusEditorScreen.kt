@@ -397,7 +397,9 @@ fun StatusEditorScreen(
               onValueChange = { if (it.length <= 700) text = it },
               textStyle = TextStyle(
                 color = Color.White,
-                fontSize = if (text.length > 140) 22.sp else 30.sp,
+                fontSize = statusTextFontSize(text.length),
+                lineHeight = statusTextLineHeight(text.length),
+                letterSpacing = 0.2.sp,
                 fontFamily = fontFamily,
                 fontWeight = fontWeight,
                 textAlign = TextAlign.Center,
@@ -410,7 +412,9 @@ fun StatusEditorScreen(
                       text = stringResource(R.string.status_text_hint),
                       style = TextStyle(
                         color = Color.White.copy(alpha = 0.55f),
-                        fontSize = 30.sp,
+                        fontSize = 24.sp,
+                        lineHeight = 34.sp,
+                        letterSpacing = 0.2.sp,
                         fontFamily = fontFamily,
                         fontWeight = fontWeight,
                         textAlign = TextAlign.Center,
@@ -422,6 +426,7 @@ fun StatusEditorScreen(
               },
               modifier = Modifier
                 .fillMaxWidth()
+                .padding(horizontal = 12.dp)
                 .testTag("story_input_field"),
             )
           }

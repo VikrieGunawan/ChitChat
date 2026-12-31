@@ -217,5 +217,12 @@
     <string name="status_viewed_header">Viewed updates</string>
     <string name="status_updates_count_format">%1$d updates</string>
     <string name="sticker_load_error">Sticker unavailable</string>
-    <string name="empty_stickers_hint">Tap Sync to pull stickers from WhatsApp chats, or tap + to add .webp files.</string>
+    <string name="empty_stickers_hint">Star stickers in WhatsApp or ChitChat, then tap Sync, or tap + to add .webp files.</string>
+    <string name="status_delete_title">Delete status</string>
+    <string name="status_delete_confirm">Delete this status from WhatsApp and ChitChat?</string>
+    <string name="status_downloading_media">Downloading from WhatsApp...</string>
+    <string name="media_tap_download">Tap to download</string>
+    <string name="media_downloading">Downloading...</string>
+    <string name="message_pending">Pending</string>
+    <string name="message_failed_retry">Failed · Tap to retry</string>
 </resources>

@@ -56,6 +56,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Done
 import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lock
@@ -64,6 +65,7 @@ import androidx.compose.material.icons.rounded.Mood
 import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarOutline
@@ -166,11 +168,14 @@ fun ConversationScreen(
   onReact: (WaMessage, String) -> Unit,
   onToggleStar: (String) -> Unit,
   onOpenContactInfo: () -> Unit,
+  downloadingMediaIds: Set<String> = emptySet(),
+  onDownloadMedia: (WaMessage) -> Unit = {},
+  onRetryPending: (WaMessage) -> Unit = {},
 ) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
   val isChannel = chatJid.endsWith("@newsletter") || channel != null
-  val canCompose = isConnected && (!isChannel || channel?.isAdmin == true)
+  val canCompose = !isChannel || channel?.isAdmin == true
 
   var draft by remember(chatJid) { mutableStateOf(initialDraft) }
   var replyTarget by remember { mutableStateOf<WaMessage?>(null) }
@@ -326,7 +331,7 @@ fun ConversationScreen(
   val activeMessage = selectedMessage
   if (activeMessage != null) {
     val starKey = "$chatJid:${activeMessage.id}"
-    val isStarred = starKey in preferences.starredMessageIds
+    val isStarred = starKey in preferences.starredMessageIds || activeMessage.starred
     AlertDialog(
       onDismissRequest = { selectedMessage = null },
       title = {
@@ -381,7 +386,17 @@ fun ConversationScreen(
               selectedMessage = null
             },
           )
-          if (activeMessage.fromMe && canCompose) {
+          if (activeMessage.status == "failed" && activeMessage.fromMe) {
+            WaMessageActionItem(
+              icon = Icons.Rounded.ErrorOutline,
+              label = stringResource(R.string.action_retry),
+              onClick = {
+                onRetryPending(activeMessage)
+                selectedMessage = null
+              },
+            )
+          }
+          if (activeMessage.fromMe && canCompose && !activeMessage.id.startsWith("pending_")) {
             WaMessageActionItem(
               icon = Icons.Rounded.Delete,
               label = stringResource(R.string.action_delete),
@@ -690,7 +705,7 @@ fun ConversationScreen(
                 val prev = if (originalIndex > 0) visibleMessages[originalIndex - 1] else null
                 val currentDay = dayLabelMillis(message.timestamp)
                 val showDateHeader = currentDay.isNotEmpty() && currentDay != dayLabelMillis(prev?.timestamp ?: 0L)
-                val isStarred = "$chatJid:${message.id}" in preferences.starredMessageIds
+                val isStarred = "$chatJid:${message.id}" in preferences.starredMessageIds || message.starred
 
                 Column(modifier = Modifier.animateItem()) {
                   if (showDateHeader) {
@@ -715,11 +730,14 @@ fun ConversationScreen(
                     fullMediaUrl = resolveMediaUrl(message.mediaUrl),
                     showSenderLabel = (chat?.isGroup == true || isChannel) && !message.fromMe,
                     isStarred = isStarred,
+                    isDownloading = message.id in downloadingMediaIds,
                     textSize = messageTextSize,
                     showReadTicks = preferences.readReceipts,
                     audioPlayer = audioPlayer,
                     playingUrl = playingAudioUrl,
                     onPlayingUrlChange = { playingAudioUrl = it },
+                    onDownloadClick = { onDownloadMedia(message) },
+                    onRetryClick = { onRetryPending(message) },
                     onLongPress = { selectedMessage = message },
                   )
                 }
@@ -755,14 +773,22 @@ private fun WaMessageBubble(
   fullMediaUrl: String?,
   showSenderLabel: Boolean,
   isStarred: Boolean,
+  isDownloading: Boolean,
   textSize: androidx.compose.ui.unit.TextUnit,
   showReadTicks: Boolean,
   audioPlayer: InlineAudioPlayer,
   playingUrl: String?,
   onPlayingUrlChange: (String?) -> Unit,
+  onDownloadClick: () -> Unit,
+  onRetryClick: () -> Unit,
   onLongPress: () -> Unit,
 ) {
-  val isStickerOnly = message.mediaType == "sticker" && !fullMediaUrl.isNullOrBlank()
+  val isStickerOnly = message.mediaType == "sticker"
+  val isVisualMedia = message.mediaType == "image" || message.mediaType == "video"
+  val hasCaption = message.text.isNotBlank() &&
+    !(message.mediaType in listOf("image", "video", "voice", "audio", "document") &&
+      message.text in listOf("Photo", "Video", "Voice note", "Audio", message.fileName))
+  val fullBleedNoFooter = isVisualMedia && !hasCaption
   val bubbleColor = when {
     isStickerOnly -> Color.Transparent
     message.fromMe -> MaterialTheme.colorScheme.primary
@@ -787,26 +813,43 @@ private fun WaMessageBubble(
       shape = shape,
       color = bubbleColor,
       modifier = Modifier
-        .widthIn(max = 304.dp)
+        .widthIn(max = if (isVisualMedia) 288.dp else 304.dp)
         .clip(shape)
-        .combinedClickable(onClick = {}, onLongClick = onLongPress)
+        .combinedClickable(
+          onClick = { if (message.status == "failed" && message.fromMe) onRetryClick() },
+          onLongClick = onLongPress,
+        )
         .animateContentSize(spring(stiffness = Spring.StiffnessMediumLow)),
     ) {
-      Column(modifier = Modifier.padding(horizontal = if (isStickerOnly) 4.dp else 12.dp, vertical = if (isStickerOnly) 4.dp else 8.dp)) {
+      Column(
+        modifier = if (isVisualMedia || isStickerOnly) {
+          Modifier
+        } else {
+          Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+        },
+      ) {
         if (showSenderLabel && !isStickerOnly && message.senderName.isNotBlank()) {
           Text(
             text = message.senderName,
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(bottom = 2.dp),
+            color = if (message.fromMe) textColor else MaterialTheme.colorScheme.primary,
+            modifier = if (isVisualMedia) {
+              Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp)
+            } else {
+              Modifier.padding(bottom = 2.dp)
+            },
           )
         }
         if (!message.replyToText.isNullOrBlank() && !isStickerOnly) {
           Surface(
             shape = RoundedCornerShape(10.dp),
             color = textColor.copy(alpha = 0.12f),
-            modifier = Modifier.padding(bottom = 6.dp),
+            modifier = if (isVisualMedia) {
+              Modifier.padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 4.dp)
+            } else {
+              Modifier.padding(bottom = 6.dp)
+            },
           ) {
             Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
               Text(
@@ -830,47 +873,67 @@ private fun WaMessageBubble(
             message = message,
             fullMediaUrl = fullMediaUrl,
             textColor = textColor,
+            isDownloading = isDownloading,
+            onDownloadClick = onDownloadClick,
             audioPlayer = audioPlayer,
             playingUrl = playingUrl,
             onPlayingUrlChange = onPlayingUrlChange,
+            fullBleedOverlay = if (fullBleedNoFooter) {
+              {
+                WaMessageStatusRow(
+                  message = message,
+                  isStarred = isStarred,
+                  showReadTicks = showReadTicks,
+                  tint = Color.White,
+                  readTint = MaterialTheme.colorScheme.primaryContainer,
+                )
+              }
+            } else null,
           )
         }
-        if (!isStickerOnly && message.text.isNotBlank() &&
-          !(message.mediaType in listOf("voice", "audio", "document") && message.text in listOf("Voice note", "Audio", message.fileName))
-        ) {
-          Text(
-            text = message.text,
-            style = MaterialTheme.typography.bodyLarge.copy(fontSize = textSize),
-            color = textColor,
-          )
-        }
-        Row(
-          modifier = Modifier
-            .align(Alignment.End)
-            .padding(top = 3.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(3.dp),
-        ) {
-          if (isStarred) {
-            Icon(Icons.Rounded.Star, contentDescription = null, tint = textColor.copy(alpha = 0.85f), modifier = Modifier.size(12.dp))
-          }
-          val time = formatMillisMessageTime(message.timestamp)
-          if (time.isNotEmpty()) {
-            Text(text = time, style = MaterialTheme.typography.labelSmall, color = textColor.copy(alpha = 0.72f))
-          }
-          if (message.fromMe) {
-            val isRead = message.status == "read"
-            val isDelivered = message.status == "delivered" || isRead
-            val readTint = if (isStickerOnly) {
-              MaterialTheme.colorScheme.primary
+        if (!isStickerOnly && !fullBleedNoFooter) {
+          Column(
+            modifier = if (isVisualMedia) {
+              Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
             } else {
-              MaterialTheme.colorScheme.tertiaryContainer
+              Modifier
+            },
+          ) {
+            if (hasCaption) {
+              Text(
+                text = message.text,
+                style = MaterialTheme.typography.bodyLarge.copy(fontSize = textSize),
+                color = textColor,
+              )
             }
-            Icon(
-              imageVector = if (isDelivered) Icons.Rounded.DoneAll else Icons.Rounded.Done,
-              contentDescription = if (isRead) "Read" else if (isDelivered) "Delivered" else "Sent",
-              tint = if (showReadTicks && isRead) readTint else textColor.copy(alpha = 0.72f),
-              modifier = Modifier.size(14.dp),
+            Box(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 3.dp),
+              contentAlignment = Alignment.CenterEnd,
+            ) {
+              WaMessageStatusRow(
+                message = message,
+                isStarred = isStarred,
+                showReadTicks = showReadTicks,
+                tint = textColor.copy(alpha = 0.72f),
+                readTint = MaterialTheme.colorScheme.tertiaryContainer,
+              )
+            }
+          }
+        }
+        if (isStickerOnly) {
+          Box(
+            modifier = Modifier
+              .align(Alignment.End)
+              .padding(top = 2.dp, end = 4.dp),
+          ) {
+            WaMessageStatusRow(
+              message = message,
+              isStarred = isStarred,
+              showReadTicks = showReadTicks,
+              tint = MaterialTheme.colorScheme.onSurfaceVariant,
+              readTint = MaterialTheme.colorScheme.primary,
             )
           }
         }
@@ -888,6 +951,54 @@ private fun WaMessageBubble(
           fontSize = 13.sp,
           modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
         )
+      }
+    }
+  }
+}
+
+@Composable
+private fun WaMessageStatusRow(
+  message: WaMessage,
+  isStarred: Boolean,
+  showReadTicks: Boolean,
+  tint: Color,
+  readTint: Color,
+) {
+  Row(
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(3.dp),
+  ) {
+    if (isStarred) {
+      Icon(Icons.Rounded.Star, contentDescription = null, tint = tint, modifier = Modifier.size(12.dp))
+    }
+    val time = formatMillisMessageTime(message.timestamp)
+    if (time.isNotEmpty()) {
+      Text(text = time, style = MaterialTheme.typography.labelSmall, color = tint)
+    }
+    if (message.fromMe) {
+      when (message.status) {
+        "pending" -> Icon(
+          imageVector = Icons.Rounded.Schedule,
+          contentDescription = stringResource(R.string.message_pending),
+          tint = tint,
+          modifier = Modifier.size(13.dp),
+        )
+        "failed" -> Icon(
+          imageVector = Icons.Rounded.ErrorOutline,
+          contentDescription = stringResource(R.string.message_failed_retry),
+          tint = MaterialTheme.colorScheme.errorContainer,
+          modifier = Modifier.size(14.dp),
+        )
+        else -> {
+          val isRead = message.status == "read"
+          val isDelivered = message.status == "delivered" || isRead
+          Icon(
+            imageVector = if (isDelivered) Icons.Rounded.DoneAll else Icons.Rounded.Done,
+            contentDescription = if (isRead) "Read" else if (isDelivered) "Delivered" else "Sent",
+            tint = if (showReadTicks && isRead) readTint else tint,
+            modifier = Modifier.size(14.dp),
+          )
+        }
       }
     }
   }

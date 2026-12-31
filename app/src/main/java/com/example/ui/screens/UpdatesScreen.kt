@@ -66,8 +66,8 @@ fun UpdatesScreen(
 ) {
   val myGroup = statusGroups.firstOrNull { it.fromMe }
   val others = statusGroups.filterNot { it.fromMe }
-  val recentGroups = others.filter { group -> group.items.any { it.id !in viewedStatusIds } }
-  val viewedGroups = others.filter { group -> group.items.all { it.id in viewedStatusIds } }
+  val recentGroups = others.filter { group -> group.items.any { !it.viewed && it.id !in viewedStatusIds } }
+  val viewedGroups = others.filter { group -> group.items.all { it.viewed || it.id in viewedStatusIds } }
 
   LazyColumn(
     modifier = modifier.fillMaxSize(),
@@ -218,7 +218,7 @@ fun UpdatesScreen(
         items(items = recentGroups, key = { "recent_${it.groupKey}" }) { group ->
           StatusGroupRow(
             group = group,
-            viewedCount = group.items.count { it.id in viewedStatusIds },
+            viewedCount = group.items.count { it.viewed || it.id in viewedStatusIds },
             avatarUrl = resolveMediaUrl(group.avatarUrl),
             onClick = { onOpenStatusViewer(group.senderJid) },
           )
