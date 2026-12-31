@@ -119,7 +119,169 @@ function bytesToBase64(val) {
   if (typeof val === "object" && val.type === "Buffer" && Array.isArray(val.data)) {
     return Buffer.from(val.data).toString("base64");
   }
+  if (typeof val === "object") {
+    const keys = Object.keys(val);
+    if (keys.length > 0 && keys.every((k) => /^\d+$/.test(k))) {
+      const sorted = keys.map(Number).sort((a, b) => a - b);
+      return Buffer.from(sorted.map((i) => val[i])).toString("base64");
+    }
+  }
   return null;
+}
+
+function toBufferStrict(val) {
+  if (!val) return null;
+  if (Buffer.isBuffer(val)) return val;
+  if (val instanceof Uint8Array) return Buffer.from(val);
+  if (Array.isArray(val)) return Buffer.from(val);
+  if (typeof val === "string") {
+    try {
+      return Buffer.from(val, "base64");
+    } catch {
+      return null;
+    }
+  }
+  if (typeof val === "object" && val.type === "Buffer" && Array.isArray(val.data)) {
+    return Buffer.from(val.data);
+  }
+  if (typeof val === "object") {
+    const keys = Object.keys(val);
+    if (keys.length > 0 && keys.every((k) => /^\d+$/.test(k))) {
+      const sorted = keys.map(Number).sort((a, b) => a - b);
+      return Buffer.from(sorted.map((i) => val[i]));
+    }
+  }
+  return null;
+}
+
+function extractDownloadMediaNode(rawMsg) {
+  if (!rawMsg?.message) return { node: null, isLottie: false, kind: "unknown" };
+  const unwrapped = unwrapStatusMessage(rawMsg.message);
+  const normalized = normalizeMessageContent(rawMsg.message) || unwrapped || rawMsg.message;
+  const lottieStk = unwrapped?.lottieStickerMessage?.message?.stickerMessage || normalized?.lottieStickerMessage?.message?.stickerMessage;
+  if (lottieStk) return { node: lottieStk, isLottie: true, kind: "sticker" };
+  if (unwrapped?.stickerMessage || normalized?.stickerMessage) {
+    return { node: unwrapped?.stickerMessage || normalized?.stickerMessage, isLottie: false, kind: "sticker" };
+  }
+  if (unwrapped?.imageMessage || normalized?.imageMessage) {
+    return { node: unwrapped?.imageMessage || normalized?.imageMessage, isLottie: false, kind: "image" };
+  }
+  if (unwrapped?.videoMessage || normalized?.videoMessage) {
+    return { node: unwrapped?.videoMessage || normalized?.videoMessage, isLottie: false, kind: "video" };
+  }
+  if (unwrapped?.audioMessage || normalized?.audioMessage) {
+    return { node: unwrapped?.audioMessage || normalized?.audioMessage, isLottie: false, kind: "audio" };
+  }
+  if (unwrapped?.documentMessage || normalized?.documentMessage) {
+    return { node: unwrapped?.documentMessage || normalized?.documentMessage, isLottie: false, kind: "document" };
+  }
+  return { node: null, isLottie: false, kind: "unknown" };
+}
+
+function waHkdfInfo(mediaType) {
+  switch (mediaType) {
+    case "video":
+      return "WhatsApp Video Keys";
+    case "audio":
+    case "voice":
+      return "WhatsApp Audio Keys";
+    case "document":
+      return "WhatsApp Document Keys";
+    case "sticker":
+    case "image":
+    default:
+      return "WhatsApp Image Keys";
+  }
+}
+
+async function downloadWhatsAppMediaVerified(mediaId, rawMsg, mediaType, label = "fallback") {
+  const { node, isLottie } = extractDownloadMediaNode(rawMsg);
+  if (!node) return null;
+  const mediaKey = toBufferStrict(node.mediaKey);
+  const encShaExpected = toBufferStrict(node.fileEncSha256);
+  const fileShaExpected = toBufferStrict(node.fileSha256);
+  const directPath = typeof node.directPath === "string" && node.directPath.startsWith("/") ? node.directPath : "";
+  const directUrl = directPath ? `https://mmg.whatsapp.net${directPath}` : "";
+  const rawUrl = typeof node.url === "string" && node.url.startsWith("http") ? node.url : "";
+  const candidates = [];
+  if (directUrl) candidates.push({ source: "directPath", url: directUrl });
+  if (rawUrl && rawUrl !== directUrl) candidates.push({ source: "url", url: rawUrl });
+
+  let urlHost = "none";
+  if (rawUrl) {
+    try { urlHost = new URL(rawUrl).host; } catch { urlHost = "invalid"; }
+  }
+  console.warn(
+    `Media diag ${mediaId} (${label}): type=${mediaType} isLottie=${isLottie} isAnim=${Boolean(node.isAnimated)} mime=${node.mimetype || "none"} expectedLen=${toNumericLong(node.fileLength) || 0} keyLen=${mediaKey?.length || 0} encShaLen=${encShaExpected?.length || 0} shaLen=${fileShaExpected?.length || 0} urlHost=${urlHost} hasDirectPath=${Boolean(directPath)}`,
+  );
+
+  if (!mediaKey || mediaKey.length !== 32 || candidates.length === 0) {
+    return null;
+  }
+
+  const expanded = Buffer.from(
+    crypto.hkdfSync("sha256", mediaKey, Buffer.alloc(32), Buffer.from(waHkdfInfo(mediaType), "utf8"), 112),
+  );
+  const iv = expanded.subarray(0, 16);
+  const cipherKey = expanded.subarray(16, 48);
+  const macKey = expanded.subarray(48, 80);
+
+  for (const cand of candidates) {
+    try {
+      const resp = await withTimeout(
+        fetch(cand.url, {
+          headers: { Origin: "https://web.whatsapp.com", "User-Agent": "WhatsApp/2.2412.54 Mozilla/5.0" },
+        }),
+        20_000,
+        `fetch-${cand.source}`,
+      );
+      const ct = resp.headers.get("content-type") || "none";
+      const arr = await resp.arrayBuffer();
+      const body = Buffer.from(arr);
+      if (!resp.ok || body.length <= 10) {
+        console.warn(`Media fetch ${mediaId} [${cand.source}]: status=${resp.status} bytes=${body.length} ct=${ct}`);
+        continue;
+      }
+      const actualEncSha = crypto.createHash("sha256").update(body).digest();
+      const encShaMatch = encShaExpected && encShaExpected.length === 32
+        ? crypto.timingSafeEqual(actualEncSha, encShaExpected)
+        : null;
+      const fileBytes = body.subarray(0, body.length - 10);
+      const expectedMac = body.subarray(body.length - 10);
+      const actualMac = crypto.createHmac("sha256", macKey).update(Buffer.concat([iv, fileBytes])).digest().subarray(0, 10);
+      const macMatch = crypto.timingSafeEqual(actualMac, expectedMac);
+      console.warn(
+        `Media fetch ${mediaId} [${cand.source}]: status=${resp.status} bytes=${body.length} ct=${ct} encShaMatch=${encShaMatch} macMatch=${macMatch}`,
+      );
+      if (!macMatch) continue;
+      const decipher = crypto.createDecipheriv("aes-256-cbc", cipherKey, iv);
+      const plain = Buffer.concat([decipher.update(fileBytes), decipher.final()]);
+      if (fileShaExpected && fileShaExpected.length === 32) {
+        const plainSha = crypto.createHash("sha256").update(plain).digest();
+        if (!crypto.timingSafeEqual(plainSha, fileShaExpected)) {
+          console.warn(`Media plain SHA mismatch ${mediaId} [${cand.source}]`);
+          continue;
+        }
+      }
+      return plain;
+    } catch (err) {
+      console.warn(`Media fetch ${mediaId} [${cand.source}] error:`, err?.message || err);
+    }
+  }
+  return null;
+}
+
+function shouldRetryMediaReupload(err) {
+  const msg = String(err?.message || err || "").toLowerCase();
+  return (
+    msg.includes("mac mismatch") ||
+    msg.includes("truncated") ||
+    msg.includes("malformed") ||
+    msg.includes("404") ||
+    msg.includes("410") ||
+    msg.includes("403") ||
+    msg.includes("empty")
+  );
 }
 
 function serializeStickerMeta(rawMsg, jid) {
@@ -1227,16 +1389,57 @@ async function ensureMediaFile(mediaId, jidHint, { force = false } = {}) {
 
   const task = (async () => {
     try {
-      const buffer = await withTimeout(
-        downloadMediaMessage(
-          rawMsg,
-          "buffer",
-          {},
-          { logger, reuploadRequest: sock.updateMediaMessage },
-        ),
-        35_000,
-        "downloadMediaMessage",
-      );
+      let buffer = null;
+      let primaryErr = null;
+      try {
+        buffer = await withTimeout(
+          downloadMediaMessage(
+            rawMsg,
+            "buffer",
+            {},
+            { logger, reuploadRequest: sock.updateMediaMessage },
+          ),
+          35_000,
+          "downloadMediaMessage",
+        );
+      } catch (err) {
+        primaryErr = err;
+        console.warn(`downloadMediaMessage failed for ${mediaId} (${parsed.mediaType}):`, err?.message || err);
+      }
+
+      if (!buffer || buffer.length === 0) {
+        buffer = await downloadWhatsAppMediaVerified(mediaId, rawMsg, parsed.mediaType, "initial");
+      }
+
+      if ((!buffer || buffer.length === 0) && (!primaryErr || shouldRetryMediaReupload(primaryErr)) && typeof sock.updateMediaMessage === "function") {
+        try {
+          console.log(`Requesting WA media reupload for ${mediaId} (${parsed.mediaType})...`);
+          const refreshed = await withTimeout(sock.updateMediaMessage(rawMsg), 20_000, "updateMediaMessage");
+          if (refreshed?.message) {
+            storeRawMessage(mediaId, jidHint, refreshed, parsed.mediaType === "sticker");
+            try {
+              buffer = await withTimeout(
+                downloadMediaMessage(
+                  refreshed,
+                  "buffer",
+                  {},
+                  { logger, reuploadRequest: sock.updateMediaMessage },
+                ),
+                35_000,
+                "downloadMediaMessage-reupload",
+              );
+            } catch (reErr) {
+              console.warn(`downloadMediaMessage after reupload failed for ${mediaId}:`, reErr?.message || reErr);
+              buffer = await downloadWhatsAppMediaVerified(mediaId, refreshed, parsed.mediaType, "reupload");
+            }
+          } else {
+            console.warn(`WA media reupload returned empty message for ${mediaId}`);
+          }
+        } catch (upErr) {
+          console.warn(`WA media reupload failed for ${mediaId}:`, upErr?.message || upErr);
+        }
+      }
+
       if (!buffer || buffer.length === 0) return null;
       let info = await saveBufferMedia(mediaId, buffer, parsed.mimetype, parsed.mediaType);
       if (parsed.mediaType === "video") {
