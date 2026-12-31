@@ -242,9 +242,11 @@ fun CachedVideoTexturePlayer(
   val currentPaused by rememberUpdatedState(paused)
   var localFile by remember(url) { mutableStateOf<File?>(null) }
   var player by remember(url) { mutableStateOf<MediaPlayer?>(null) }
+  var isPrepared by remember(url) { mutableStateOf(false) }
   var surfaceRef by remember(url) { mutableStateOf<AndroidSurface?>(null) }
   var surfaceTextureReady by remember(url) { mutableStateOf<SurfaceTexture?>(null) }
   var textureViewRef by remember(url) { mutableStateOf<TextureView?>(null) }
+  var released by remember(url) { mutableStateOf(false) }
 
   LaunchedEffect(url) {
     onBufferingChanged(true)
@@ -260,11 +262,14 @@ fun CachedVideoTexturePlayer(
       }
   }
 
-  LaunchedEffect(paused, player) {
+  LaunchedEffect(paused, isPrepared, player) {
     val mp = player ?: return@LaunchedEffect
+    if (!isPrepared || released) return@LaunchedEffect
     runCatching {
       if (paused && mp.isPlaying) mp.pause()
       else if (!paused && !mp.isPlaying) mp.start()
+    }.onFailure { err ->
+      Log.w(VIDEO_TAG, "Playback toggle skipped: ${err.message}")
     }
   }
 
@@ -272,44 +277,75 @@ fun CachedVideoTexturePlayer(
     val file = localFile ?: return@LaunchedEffect
     val st = surfaceTextureReady ?: return@LaunchedEffect
     val tv = textureViewRef ?: return@LaunchedEffect
-    if (player != null) return@LaunchedEffect
+    if (player != null || released) return@LaunchedEffect
     runCatching {
       val androidSurface = AndroidSurface(st)
       surfaceRef = androidSurface
-      val mp = MediaPlayer().apply {
-        setAudioAttributes(
-          AudioAttributes.Builder()
-            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .build()
-        )
-        setDataSource(file.absolutePath)
-        setSurface(androidSurface)
-        isLooping = looping
-        setOnVideoSizeChangedListener { _, vw, vh ->
-          applyVideoCenterFit(tv, vw, vh)
-        }
-        setOnPreparedListener { ready ->
-          onBufferingChanged(false)
-          onPrepared(ready.duration.toLong())
-          if (!currentPaused) ready.start()
-        }
-        setOnCompletionListener { onCompleted() }
-        setOnErrorListener { _, what, extra ->
-          val reason = "MediaPlayer error ($what, $extra)"
-          Log.e(VIDEO_TAG, "$reason file=${file.name} size=${file.length()}")
-          runCatching { file.delete() }
-          onBufferingChanged(false)
-          onError(reason)
-          true
-        }
-        prepareAsync()
-      }
+      val mp = MediaPlayer()
       player = mp
+      mp.setAudioAttributes(
+        AudioAttributes.Builder()
+          .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+          .setUsage(AudioAttributes.USAGE_MEDIA)
+          .build()
+      )
+      mp.setDataSource(file.absolutePath)
+      mp.setSurface(androidSurface)
+      mp.isLooping = looping
+      mp.setOnVideoSizeChangedListener { _, vw, vh ->
+        if (!released && vw > 0 && vh > 0) {
+          if (tv.width > 0 && tv.height > 0) {
+            applyVideoCenterFit(tv, vw, vh)
+          } else {
+            tv.post { if (!released) applyVideoCenterFit(tv, vw, vh) }
+          }
+        }
+      }
+      mp.setOnPreparedListener { ready ->
+        if (released) return@setOnPreparedListener
+        isPrepared = true
+        onBufferingChanged(false)
+        val dur = runCatching { ready.duration.toLong() }.getOrDefault(0L)
+        onPrepared(dur)
+        val vw = runCatching { ready.videoWidth }.getOrDefault(0)
+        val vh = runCatching { ready.videoHeight }.getOrDefault(0)
+        if (vw > 0 && vh > 0) {
+          if (tv.width > 0 && tv.height > 0) {
+            applyVideoCenterFit(tv, vw, vh)
+          } else {
+            tv.post { if (!released) applyVideoCenterFit(tv, vw, vh) }
+          }
+        }
+        if (!currentPaused) {
+          runCatching { ready.start() }.onFailure { err ->
+            Log.e(VIDEO_TAG, "start() failed after prepare: ${err.message}", err)
+          }
+        }
+      }
+      mp.setOnCompletionListener {
+        if (!released) onCompleted()
+      }
+      mp.setOnErrorListener { _, what, extra ->
+        if (released) return@setOnErrorListener true
+        val reason = "MediaPlayer error ($what, $extra)"
+        Log.e(VIDEO_TAG, "$reason file=${file.name} size=${file.length()} prepared=$isPrepared")
+        isPrepared = false
+        if (what != -38 && extra != -38) {
+          runCatching { file.delete() }
+        }
+        onBufferingChanged(false)
+        onError(reason)
+        true
+      }
+      mp.prepareAsync()
     }.onFailure { err ->
       val reason = err.message ?: "Player init failed"
       Log.e(VIDEO_TAG, "MediaPlayer init failed for ${file.name}: $reason", err)
-      runCatching { file.delete() }
+      isPrepared = false
+      runCatching { player?.release() }
+      runCatching { surfaceRef?.release() }
+      player = null
+      surfaceRef = null
       onBufferingChanged(false)
       onError(reason)
     }
@@ -317,13 +353,17 @@ fun CachedVideoTexturePlayer(
 
   DisposableEffect(url) {
     onDispose {
-      runCatching { player?.stop() }
-      runCatching { player?.release() }
-      runCatching { surfaceRef?.release() }
+      released = true
+      isPrepared = false
+      val mp = player
+      val sf = surfaceRef
       player = null
       surfaceRef = null
       surfaceTextureReady = null
       textureViewRef = null
+      runCatching { if (mp != null && mp.isPlaying) mp.stop() }
+      runCatching { mp?.release() }
+      runCatching { sf?.release() }
     }
   }
 
@@ -333,23 +373,31 @@ fun CachedVideoTexturePlayer(
         textureViewRef = this
         surfaceTextureListener = object : TextureView.SurfaceTextureListener {
           override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+            released = false
             surfaceTextureReady = st
           }
 
           override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
             val mp = player ?: return
-            if (mp.videoWidth > 0 && mp.videoHeight > 0) {
-              applyVideoCenterFit(this@apply, mp.videoWidth, mp.videoHeight)
+            if (!isPrepared || released) return
+            val vw = runCatching { mp.videoWidth }.getOrDefault(0)
+            val vh = runCatching { mp.videoHeight }.getOrDefault(0)
+            if (vw > 0 && vh > 0) {
+              applyVideoCenterFit(this@apply, vw, vh)
             }
           }
 
           override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-            runCatching { player?.stop() }
-            runCatching { player?.release() }
-            runCatching { surfaceRef?.release() }
+            released = true
+            isPrepared = false
+            val mp = player
+            val sf = surfaceRef
             player = null
             surfaceRef = null
             surfaceTextureReady = null
+            runCatching { if (mp != null && mp.isPlaying) mp.stop() }
+            runCatching { mp?.release() }
+            runCatching { sf?.release() }
             return true
           }
 
