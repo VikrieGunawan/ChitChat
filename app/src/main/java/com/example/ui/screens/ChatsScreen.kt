@@ -77,6 +77,7 @@ import com.example.data.ConversationFlag
 import com.example.ui.components.AppBannerCard
 import com.example.ui.components.EmptyStateView
 import com.example.ui.components.ExpressiveLoadingBox
+import com.example.ui.components.FullscreenImageViewerDialog
 import com.example.ui.components.StatusRingAvatar
 import com.example.ui.components.UserAvatar
 import com.example.ui.components.formatMillisRelativeTime
@@ -104,6 +105,7 @@ fun ChatsScreen(
   modifier: Modifier = Modifier,
 ) {
   var actionTarget by remember { mutableStateOf<WaChat?>(null) }
+  var previewAvatar by remember { mutableStateOf<Pair<String, String>?>(null) }
   val listState = rememberLazyListState()
   var lastTopJid by remember { mutableStateOf(chats.firstOrNull()?.jid) }
   var lastTopTimestamp by remember { mutableLongStateOf(chats.firstOrNull()?.lastMessageAt ?: 0L) }
@@ -171,6 +173,15 @@ fun ChatsScreen(
           Text(stringResource(R.string.action_close))
         }
       },
+    )
+  }
+
+  val avatarTarget = previewAvatar
+  if (avatarTarget != null) {
+    FullscreenImageViewerDialog(
+      imageUrl = avatarTarget.second,
+      contentDescription = avatarTarget.first,
+      onDismiss = { previewAvatar = null },
     )
   }
 
@@ -327,12 +338,17 @@ fun ChatsScreen(
           items(items = chats, key = { it.jid }) { chat ->
             val statusGroup = if (chat.isGroup) null else activeStatusByJid[chat.jid]
             val viewedCount = statusGroup?.items?.count { it.viewed || it.id in viewedStatusIds } ?: 0
+            val resolvedAvatar = resolveMediaUrl(chat.avatarUrl)
             WaChatRow(
               chat = chat,
-              avatarUrl = resolveMediaUrl(chat.avatarUrl),
+              avatarUrl = resolvedAvatar,
               statusTotal = statusGroup?.items?.size ?: 0,
               statusViewed = viewedCount,
-              onAvatarClick = if (statusGroup != null) ({ onOpenStatus(statusGroup.senderJid) }) else null,
+              onAvatarClick = when {
+                statusGroup != null -> ({ onOpenStatus(statusGroup.senderJid) })
+                !resolvedAvatar.isNullOrBlank() -> ({ previewAvatar = chat.name to resolvedAvatar })
+                else -> null
+              },
               onClick = { onOpenChat(chat) },
               onLongClick = { actionTarget = chat },
               modifier = Modifier.animateItem(),
@@ -396,12 +412,29 @@ private fun WaChatRow(
           )
         }
       } else {
-        UserAvatar(
-          name = chat.name,
-          photoUrl = avatarUrl,
-          size = 52.dp,
-          cornerRadius = 20.dp,
-        )
+        Box(
+          contentAlignment = Alignment.Center,
+          modifier = Modifier
+            .size(52.dp)
+            .clip(RoundedCornerShape(20.dp))
+            .then(
+              if (onAvatarClick != null) {
+                Modifier
+                  .clickable(onClick = onAvatarClick)
+                  .testTag("chat_avatar_${chat.jid}")
+              } else {
+                Modifier
+              }
+            ),
+        ) {
+          UserAvatar(
+            name = chat.name,
+            photoUrl = avatarUrl,
+            size = 52.dp,
+            cornerRadius = 20.dp,
+            isGroup = chat.isGroup,
+          )
+        }
       }
       Spacer(modifier = Modifier.width(14.dp))
       Column(modifier = Modifier.weight(1f)) {

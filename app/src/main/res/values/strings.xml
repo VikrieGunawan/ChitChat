@@ -225,4 +225,9 @@
     <string name="media_downloading">Downloading...</string>
     <string name="message_pending">Pending</string>
     <string name="message_failed_retry">Failed · Tap to retry</string>
+    <string name="contact_info_business_badge">Business Account</string>
+    <string name="contact_info_business_section">Business info</string>
+    <string name="contact_info_business_website">Website</string>
+    <string name="contact_info_business_email">Email</string>
+    <string name="contact_info_business_address">Address</string>
 </resources>

@@ -4,10 +4,9 @@ import android.net.Uri
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -223,12 +222,22 @@ private fun AuthenticatedApp(
   val downloadingMediaIds by vm.downloadingMediaIds.collectAsStateWithLifecycle()
   val callFilter by vm.callFilter.collectAsStateWithLifecycle()
   val isBusy by vm.isBusy.collectAsStateWithLifecycle()
+  val isPostingStatus by vm.isPostingStatus.collectAsStateWithLifecycle()
   val actionError by vm.actionError.collectAsStateWithLifecycle()
   val actionNotice by vm.actionNotice.collectAsStateWithLifecycle()
 
   val snackbarHostState = remember { SnackbarHostState() }
   val navController = rememberNavController()
   var activeTab by remember { mutableStateOf(HomeTab.CHATS) }
+
+  fun safePopBack(expectedPrefix: String? = null) {
+    val currentRoute = navController.currentBackStackEntry?.destination?.route
+    if (currentRoute == null || currentRoute == ROUTE_HOME) return
+    if (expectedPrefix != null && !currentRoute.startsWith(expectedPrefix)) return
+    if (navController.previousBackStackEntry != null) {
+      navController.popBackStack()
+    }
+  }
 
   DisposableEffect(lifecycleOwner, vm) {
     val observer = LifecycleEventObserver { _, event ->
@@ -268,14 +277,10 @@ private fun AuthenticatedApp(
   NavHost(
     navController = navController,
     startDestination = ROUTE_HOME,
-    enterTransition = {
-      slideInHorizontally(spring(stiffness = Spring.StiffnessMediumLow)) { it / 6 } + fadeIn()
-    },
-    exitTransition = { fadeOut() },
-    popEnterTransition = { fadeIn() },
-    popExitTransition = {
-      slideOutHorizontally(spring(stiffness = Spring.StiffnessMediumLow)) { it / 6 } + fadeOut()
-    },
+    enterTransition = { fadeIn(tween(140)) },
+    exitTransition = { fadeOut(tween(110)) },
+    popEnterTransition = { fadeIn(tween(140)) },
+    popExitTransition = { fadeOut(tween(110)) },
   ) {
     composable(ROUTE_HOME) {
       BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -306,7 +311,7 @@ private fun AuthenticatedApp(
                     Icon(Icons.Rounded.Sync, contentDescription = stringResource(R.string.action_sync_now))
                   }
                   IconButton(
-                    onClick = { navController.navigate(ROUTE_LINKED_DEVICE) },
+                    onClick = { navController.navigate(ROUTE_LINKED_DEVICE) { launchSingleTop = true } },
                     modifier = Modifier.testTag("top_linked_device_button"),
                   ) {
                     Icon(
@@ -327,8 +332,11 @@ private fun AuthenticatedApp(
             if (activeTab == HomeTab.CHATS) {
               FloatingActionButton(
                 onClick = {
-                  if (bridgeStatus.state == BridgeConnectionState.CONNECTED) navController.navigate(ROUTE_CONTACTS)
-                  else navController.navigate(ROUTE_LINKED_DEVICE)
+                  if (bridgeStatus.state == BridgeConnectionState.CONNECTED) {
+                    navController.navigate(ROUTE_CONTACTS) { launchSingleTop = true }
+                  } else {
+                    navController.navigate(ROUTE_LINKED_DEVICE) { launchSingleTop = true }
+                  }
                 },
                 shape = RoundedCornerShape(20.dp),
                 containerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -416,15 +424,15 @@ private fun AuthenticatedApp(
                   onFilterChange = vm::setChatFilter,
                   onOpenChat = { chat ->
                     vm.selectChat(chat.jid)
-                    navController.navigate("conversation/${Uri.encode(chat.jid)}")
+                    navController.navigate("conversation/${Uri.encode(chat.jid)}") { launchSingleTop = true }
                   },
-                  onOpenLinkedDevice = { navController.navigate(ROUTE_LINKED_DEVICE) },
+                  onOpenLinkedDevice = { navController.navigate(ROUTE_LINKED_DEVICE) { launchSingleTop = true } },
                   onToggleFlag = vm::toggleConversationFlag,
                   onMarkRead = vm::markChatRead,
                   activeStatusByJid = activeStatusByJid,
                   viewedStatusIds = chatPreferences.viewedStatusIds,
                   onOpenStatus = { senderJid ->
-                    navController.navigate("status_viewer/${Uri.encode(senderJid)}")
+                    navController.navigate("status_viewer/${Uri.encode(senderJid)}") { launchSingleTop = true }
                   },
                   resolveMediaUrl = vm::resolveMediaUrl,
                 )
@@ -434,16 +442,16 @@ private fun AuthenticatedApp(
                   channels = waChannels,
                   ownDisplayName = bridgeStatus.user?.name ?: ownDirectory?.displayName.orEmpty(),
                   bridgeState = bridgeStatus.state,
-                  onOpenStatusEditor = { navController.navigate(ROUTE_STATUS_EDITOR) },
+                  onOpenStatusEditor = { navController.navigate(ROUTE_STATUS_EDITOR) { launchSingleTop = true } },
                   onOpenStatusViewer = { senderJid ->
-                    navController.navigate("status_viewer/${Uri.encode(senderJid)}")
+                    navController.navigate("status_viewer/${Uri.encode(senderJid)}") { launchSingleTop = true }
                   },
                   onToggleFollowChannel = vm::toggleChannelFollow,
                   onOpenChannel = { channel ->
                     vm.selectChat(channel.jid)
-                    navController.navigate("conversation/${Uri.encode(channel.jid)}")
+                    navController.navigate("conversation/${Uri.encode(channel.jid)}") { launchSingleTop = true }
                   },
-                  onOpenLinkedDevice = { navController.navigate(ROUTE_LINKED_DEVICE) },
+                  onOpenLinkedDevice = { navController.navigate(ROUTE_LINKED_DEVICE) { launchSingleTop = true } },
                   resolveMediaUrl = vm::resolveMediaUrl,
                 )
                 HomeTab.CALLS -> CallsScreen(
@@ -453,9 +461,9 @@ private fun AuthenticatedApp(
                   onFilterChange = vm::setCallFilter,
                   onOpenChat = { call ->
                     vm.selectChat(call.jid)
-                    navController.navigate("conversation/${Uri.encode(call.jid)}")
+                    navController.navigate("conversation/${Uri.encode(call.jid)}") { launchSingleTop = true }
                   },
-                  onOpenLinkedDevice = { navController.navigate(ROUTE_LINKED_DEVICE) },
+                  onOpenLinkedDevice = { navController.navigate(ROUTE_LINKED_DEVICE) { launchSingleTop = true } },
                   resolveMediaUrl = vm::resolveMediaUrl,
                 )
                 HomeTab.SETTINGS -> SettingsScreen(
@@ -465,7 +473,7 @@ private fun AuthenticatedApp(
                   bridgeStatus = bridgeStatus,
                   preferences = chatPreferences,
                   isBusy = isBusy,
-                  onOpenLinkedDevice = { navController.navigate(ROUTE_LINKED_DEVICE) },
+                  onOpenLinkedDevice = { navController.navigate(ROUTE_LINKED_DEVICE) { launchSingleTop = true } },
                   onSaveProfile = vm::saveProfile,
                   onDynamicColorChange = vm::setDynamicColor,
                   onThemeModeChange = vm::setThemeMode,
@@ -504,9 +512,10 @@ private fun AuthenticatedApp(
       }
 
       val activeChannel = waChannels.firstOrNull { it.jid == chatJid }
+      val matchedChat = allChats.firstOrNull { it.jid == chatJid } ?: activeChat?.takeIf { it.jid == chatJid }
       ConversationScreen(
         chatJid = chatJid,
-        chat = activeChat,
+        chat = matchedChat,
         channel = activeChannel,
         stickers = waStickers,
         myLinkedId = bridgeStatus.user?.id ?: "me",
@@ -526,7 +535,7 @@ private fun AuthenticatedApp(
         },
         onBack = {
           vm.selectChat(null)
-          navController.popBackStack()
+          safePopBack("conversation/")
         },
         onSendMessage = { text, replyTo ->
           if (chatJid.isNotBlank()) vm.sendMessage(chatJid, text, replyTo)
@@ -552,7 +561,7 @@ private fun AuthenticatedApp(
         },
         onOpenContactInfo = {
           if (chatJid.isNotBlank()) {
-            navController.navigate("contact_info/${Uri.encode(chatJid)}")
+            navController.navigate("contact_info/${Uri.encode(chatJid)}") { launchSingleTop = true }
           }
         },
         downloadingMediaIds = downloadingMediaIds,
@@ -580,7 +589,7 @@ private fun AuthenticatedApp(
         starredCount = starredCount,
         resolveMediaUrl = vm::resolveMediaUrl,
         onLoadInfo = vm::loadContactInfo,
-        onBack = { navController.popBackStack() },
+        onBack = { safePopBack("contact_info/") },
         onOpenChat = { targetJid ->
           vm.selectChat(targetJid)
           navController.navigate("conversation/${Uri.encode(targetJid)}") {
@@ -596,8 +605,8 @@ private fun AuthenticatedApp(
 
     composable(ROUTE_STATUS_EDITOR) {
       StatusEditorScreen(
-        isPosting = isBusy,
-        onBack = { navController.popBackStack() },
+        isPosting = isPostingStatus,
+        onBack = { safePopBack(ROUTE_STATUS_EDITOR) },
         onPostStatus = { text, bg, mediaType, base64, mimeType, font, durationSec, onDone ->
           vm.postWhatsAppStatus(text, bg, mediaType, base64, mimeType, font, durationSec, onDone)
         },
@@ -621,10 +630,10 @@ private fun AuthenticatedApp(
           vm.replyToStatus(status, text, onSent)
         },
         onAddMoreStatus = {
-          navController.popBackStack()
-          navController.navigate(ROUTE_STATUS_EDITOR)
+          safePopBack("status_viewer/")
+          navController.navigate(ROUTE_STATUS_EDITOR) { launchSingleTop = true }
         },
-        onBack = { navController.popBackStack() },
+        onBack = { safePopBack("status_viewer/") },
       )
     }
 
@@ -633,18 +642,18 @@ private fun AuthenticatedApp(
         contacts = waContacts,
         resolveMediaUrl = vm::resolveMediaUrl,
         isBusy = isBusy,
-        onBack = { navController.popBackStack() },
+        onBack = { safePopBack(ROUTE_CONTACTS) },
         onSyncPhoneContacts = vm::syncPhonebookContacts,
         onPickContact = { contact ->
           vm.startChatWithPhone(contact.phone, contact.name) { jid ->
-            navController.popBackStack()
-            navController.navigate("conversation/${Uri.encode(jid)}")
+            safePopBack(ROUTE_CONTACTS)
+            navController.navigate("conversation/${Uri.encode(jid)}") { launchSingleTop = true }
           }
         },
         onStartByManualPhone = { phone ->
           vm.startChatWithPhone(phone) { jid ->
-            navController.popBackStack()
-            navController.navigate("conversation/${Uri.encode(jid)}")
+            safePopBack(ROUTE_CONTACTS)
+            navController.navigate("conversation/${Uri.encode(jid)}") { launchSingleTop = true }
           }
         },
       )
@@ -655,7 +664,7 @@ private fun AuthenticatedApp(
         bridgeConfig = bridgeConfig,
         bridgeStatus = bridgeStatus,
         isBusy = isBusy,
-        onBack = { navController.popBackStack() },
+        onBack = { safePopBack(ROUTE_LINKED_DEVICE) },
         onSaveBridgeConfig = { url, token -> vm.saveBridgeConfig(url, token) },
         onStartQrPairing = vm::startQrPairing,
         onRequestPairingCode = vm::requestPairingCode,

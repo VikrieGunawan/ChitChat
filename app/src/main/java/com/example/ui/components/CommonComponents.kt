@@ -25,6 +25,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Campaign
+import androidx.compose.material.icons.rounded.Group
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -60,16 +64,16 @@ fun UserAvatar(
   photoUrl: String?,
   size: Dp = 48.dp,
   cornerRadius: Dp = 18.dp,
+  isGroup: Boolean = false,
+  isChannel: Boolean = false,
   modifier: Modifier = Modifier,
 ) {
-  val initials = name.trim()
-    .split(" ")
-    .filter { it.isNotBlank() }
-    .take(2)
-    .joinToString("") { it.first().uppercaseChar().toString() }
-    .ifBlank { "?" }
-
   val shape = RoundedCornerShape(cornerRadius)
+  val placeholderIcon = when {
+    isChannel -> Icons.Rounded.Campaign
+    isGroup -> Icons.Rounded.Group
+    else -> Icons.Rounded.Person
+  }
   Box(
     modifier = modifier
       .size(size)
@@ -77,11 +81,11 @@ fun UserAvatar(
       .background(MaterialTheme.colorScheme.primaryContainer),
     contentAlignment = Alignment.Center,
   ) {
-    Text(
-      text = initials,
-      style = MaterialTheme.typography.titleMedium,
-      fontWeight = FontWeight.Bold,
-      color = MaterialTheme.colorScheme.onPrimaryContainer,
+    Icon(
+      imageVector = placeholderIcon,
+      contentDescription = name,
+      tint = MaterialTheme.colorScheme.onPrimaryContainer,
+      modifier = Modifier.size(size * 0.54f),
     )
     if (!photoUrl.isNullOrBlank()) {
       AsyncImage(
@@ -295,6 +299,8 @@ fun StatusRingAvatar(
   viewedSegments: Int,
   size: Dp = 54.dp,
   ringWidth: Dp = 2.8.dp,
+  isGroup: Boolean = false,
+  isChannel: Boolean = false,
   modifier: Modifier = Modifier,
 ) {
   val primary = MaterialTheme.colorScheme.primary
@@ -348,6 +354,8 @@ fun StatusRingAvatar(
       photoUrl = photoUrl,
       size = innerSize,
       cornerRadius = innerSize / 2f,
+      isGroup = isGroup,
+      isChannel = isChannel,
     )
   }
 }

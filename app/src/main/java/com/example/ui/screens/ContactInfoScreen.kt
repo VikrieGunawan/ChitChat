@@ -33,14 +33,19 @@ import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Group
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.Phone
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.Storefront
 import androidx.compose.material.icons.rounded.Unarchive
+import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -56,6 +61,10 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -77,6 +86,7 @@ import com.example.bridge.WaChat
 import com.example.bridge.WaContactInfo
 import com.example.bridge.WaSharedMedia
 import com.example.data.ConversationFlag
+import com.example.ui.components.FullscreenImageViewerDialog
 import com.example.ui.components.UserAvatar
 import com.example.ui.components.formatLastSeenMillis
 import com.example.ui.components.formatMillisRelativeTime
@@ -99,6 +109,7 @@ fun ContactInfoScreen(
 ) {
   BackHandler(onBack = onBack)
   val context = LocalContext.current
+  var previewImageUrl by remember { mutableStateOf<Pair<String, String>?>(null) }
 
   LaunchedEffect(chatJid) {
     if (chatJid.isNotBlank()) onLoadInfo(chatJid)
@@ -130,6 +141,15 @@ fun ContactInfoScreen(
   }
 
   val copyToast = stringResource(R.string.contact_info_copied)
+
+  val viewerTarget = previewImageUrl
+  if (viewerTarget != null) {
+    FullscreenImageViewerDialog(
+      imageUrl = viewerTarget.second,
+      contentDescription = viewerTarget.first,
+      onDismiss = { previewImageUrl = null },
+    )
+  }
 
   Scaffold(
     contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -183,12 +203,30 @@ fun ContactInfoScreen(
               .padding(horizontal = 20.dp, vertical = 22.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
           ) {
-            UserAvatar(
-              name = title,
-              photoUrl = avatarUrl,
-              size = 104.dp,
-              cornerRadius = 36.dp,
-            )
+            Box(
+              contentAlignment = Alignment.Center,
+              modifier = Modifier
+                .size(104.dp)
+                .clip(RoundedCornerShape(36.dp))
+                .then(
+                  if (!avatarUrl.isNullOrBlank()) {
+                    Modifier
+                      .clickable { previewImageUrl = title to avatarUrl }
+                      .testTag("contact_info_avatar")
+                  } else {
+                    Modifier
+                  }
+                ),
+            ) {
+              UserAvatar(
+                name = title,
+                photoUrl = avatarUrl,
+                size = 104.dp,
+                cornerRadius = 36.dp,
+                isGroup = isGroup,
+                isChannel = isChannel,
+              )
+            }
             Spacer(modifier = Modifier.height(14.dp))
             Text(
               text = title,
@@ -196,6 +234,33 @@ fun ContactInfoScreen(
               fontWeight = FontWeight.Bold,
               textAlign = TextAlign.Center,
             )
+            if (contactInfo?.isBusiness == true && !isGroup && !isChannel) {
+              Spacer(modifier = Modifier.height(6.dp))
+              Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                modifier = Modifier.testTag("contact_info_business_badge"),
+              ) {
+                Row(
+                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.Verified,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(15.dp),
+                  )
+                  Text(
+                    text = stringResource(R.string.contact_info_business_badge),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                  )
+                }
+              }
+            }
             val heroSubtitle = when {
               isChannel && followersCount > 0L -> stringResource(R.string.contact_info_followers_format, followersCount.toString())
               isGroup && membersCount > 0 -> stringResource(R.string.contact_info_members_format, membersCount)
@@ -354,7 +419,7 @@ fun ContactInfoScreen(
               color = MaterialTheme.colorScheme.primary,
             )
             Text(
-              text = aboutText.ifBlank { stringResource(R.string.contact_info_no_about) },
+              text = aboutText.ifBlank { if (isLoading) "" else stringResource(R.string.contact_info_no_about) },
               style = MaterialTheme.typography.bodyLarge,
               color = MaterialTheme.colorScheme.onSurface,
             )
@@ -375,6 +440,79 @@ fun ContactInfoScreen(
                   style = MaterialTheme.typography.labelMedium,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+              }
+            }
+          }
+        }
+      }
+
+      if (contactInfo?.isBusiness == true && !isGroup && !isChannel) {
+        val bCategory = contactInfo.businessCategory.orEmpty()
+        val bDesc = contactInfo.businessDescription.orEmpty()
+        val bWeb = contactInfo.businessWebsite.orEmpty()
+        val bEmail = contactInfo.businessEmail.orEmpty()
+        val bAddress = contactInfo.businessAddress.orEmpty()
+        if (bCategory.isNotBlank() || bDesc.isNotBlank() || bWeb.isNotBlank() || bEmail.isNotBlank() || bAddress.isNotBlank()) {
+          item {
+            Surface(
+              shape = RoundedCornerShape(22.dp),
+              color = MaterialTheme.colorScheme.surfaceContainerLow,
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("contact_info_business_card"),
+            ) {
+              Column(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  Icon(Icons.Rounded.Storefront, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                  Text(
+                    text = stringResource(R.string.contact_info_business_section),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                  )
+                }
+                if (bCategory.isNotBlank()) {
+                  Text(
+                    text = bCategory,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+                if (bDesc.isNotBlank() && bDesc != aboutText) {
+                  Text(
+                    text = bDesc,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                  )
+                }
+                if (bWeb.isNotBlank()) {
+                  BusinessDetailRow(
+                    icon = Icons.Rounded.Language,
+                    label = stringResource(R.string.contact_info_business_website),
+                    value = bWeb,
+                  )
+                }
+                if (bEmail.isNotBlank()) {
+                  BusinessDetailRow(
+                    icon = Icons.Rounded.Email,
+                    label = stringResource(R.string.contact_info_business_email),
+                    value = bEmail,
+                  )
+                }
+                if (bAddress.isNotBlank()) {
+                  BusinessDetailRow(
+                    icon = Icons.Rounded.LocationOn,
+                    label = stringResource(R.string.contact_info_business_address),
+                    value = bAddress,
+                  )
+                }
               }
             }
           }
@@ -456,9 +594,13 @@ fun ContactInfoScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
               ) {
                 mediaList.forEach { item ->
+                  val fullUrl = resolveMediaUrl(item.mediaUrl)
                   SharedMediaThumb(
                     item = item,
-                    fullUrl = resolveMediaUrl(item.mediaUrl),
+                    fullUrl = fullUrl,
+                    onClick = if ((item.mediaType == "image" || item.mediaType == "sticker") && !fullUrl.isNullOrBlank()) {
+                      { previewImageUrl = item.text.ifBlank { "Image" } to fullUrl }
+                    } else null,
                   )
                 }
               }
@@ -499,6 +641,7 @@ fun ContactInfoScreen(
                     photoUrl = resolveMediaUrl(group.avatarUrl),
                     size = 42.dp,
                     cornerRadius = 15.dp,
+                    isGroup = true,
                   )
                   Spacer(modifier = Modifier.width(12.dp))
                   Text(
@@ -576,11 +719,37 @@ private fun QuickActionPill(
 }
 
 @Composable
-private fun SharedMediaThumb(item: WaSharedMedia, fullUrl: String?) {
+private fun BusinessDetailRow(
+  icon: ImageVector,
+  label: String,
+  value: String,
+) {
+  Row(
+    verticalAlignment = Alignment.Top,
+    horizontalArrangement = Arrangement.spacedBy(10.dp),
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+    Column(modifier = Modifier.weight(1f)) {
+      Text(text = label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+      Text(text = value, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
+    }
+  }
+}
+
+@Composable
+private fun SharedMediaThumb(
+  item: WaSharedMedia,
+  fullUrl: String?,
+  onClick: (() -> Unit)? = null,
+) {
   Surface(
     shape = RoundedCornerShape(14.dp),
     color = MaterialTheme.colorScheme.surfaceContainerHighest,
-    modifier = Modifier.size(84.dp),
+    modifier = Modifier
+      .size(84.dp)
+      .clip(RoundedCornerShape(14.dp))
+      .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
   ) {
     when (item.mediaType) {
       "image", "sticker" -> {

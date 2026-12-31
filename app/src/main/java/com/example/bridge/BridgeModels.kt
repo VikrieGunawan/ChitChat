@@ -99,6 +99,7 @@ data class WaMessage(
   val replyToText: String? = null,
   val replyToSender: String? = null,
   val reactions: Map<String, String> = emptyMap(),
+  val localKey: String = "",
 )
 
 data class WaStatus(
@@ -154,6 +155,12 @@ data class WaContactInfo(
   val avatarUrl: String? = null,
   val isGroup: Boolean = false,
   val isChannel: Boolean = false,
+  val isBusiness: Boolean = false,
+  val businessCategory: String = "",
+  val businessDescription: String = "",
+  val businessWebsite: String = "",
+  val businessEmail: String = "",
+  val businessAddress: String = "",
   val groupParticipantsCount: Int = 0,
   val channelSubscribers: Long = 0L,
   val channelIsAdmin: Boolean = false,

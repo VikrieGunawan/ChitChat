@@ -70,6 +70,9 @@ class ChatViewModel(
   private val _isBusy = MutableStateFlow(false)
   val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
 
+  private val _isPostingStatus = MutableStateFlow(false)
+  val isPostingStatus: StateFlow<Boolean> = _isPostingStatus.asStateFlow()
+
   private val _bridgeStatus = MutableStateFlow(BridgeSessionStatus())
   val bridgeStatus: StateFlow<BridgeSessionStatus> = _bridgeStatus.asStateFlow()
 
@@ -285,13 +288,22 @@ class ChatViewModel(
         }
       }
       is BridgeEvent.ChatsSynced -> {
-        _waChats.value = event.chats
+        val viewing = _activeChatJid.value
+        _waChats.value = event.chats.map {
+          if (viewing != null && it.jid == viewing && it.unreadCount > 0) it.copy(unreadCount = 0) else it
+        }
         _chatsLoaded.value = true
       }
       is BridgeEvent.ChatUpdated -> {
+        val viewing = _activeChatJid.value
+        val updated = if (viewing != null && event.chat.jid == viewing && event.chat.unreadCount > 0) {
+          event.chat.copy(unreadCount = 0)
+        } else {
+          event.chat
+        }
         val current = _waChats.value.toMutableList()
-        val idx = current.indexOfFirst { it.jid == event.chat.jid }
-        if (idx >= 0) current[idx] = event.chat else current.add(event.chat)
+        val idx = current.indexOfFirst { it.jid == updated.jid }
+        if (idx >= 0) current[idx] = updated else current.add(updated)
         _waChats.value = current
       }
       is BridgeEvent.MessageReceived -> {
@@ -301,13 +313,22 @@ class ChatViewModel(
         if (existing.none { it.id == msg.id }) {
           existing.add(msg)
           existing.sortBy { it.timestamp }
-          map[msg.jid] = existing
+          map[msg.jid] = existing.distinctBy { it.id }
           _messagesByJid.value = map
         }
         val prefs = chatPreferences.value
         val chat = _waChats.value.firstOrNull { it.jid == msg.jid }
         val isMuted = chat?.muted == true
         val isViewing = _activeChatJid.value == msg.jid
+        if (isViewing && !msg.fromMe) {
+          _waChats.value = _waChats.value.map {
+            if (it.jid == msg.jid && it.unreadCount > 0) it.copy(unreadCount = 0) else it
+          }
+          val cfg = bridgeConfig.value
+          if (cfg.isConfigured && !msg.jid.endsWith("@newsletter")) {
+            viewModelScope.launch { bridgeClient.markChatRead(cfg, msg.jid) }
+          }
+        }
         if (!msg.fromMe && !isViewing && !isMuted && prefs.notificationsEnabled) {
           ChatNotificationManager.showMessageNotification(
             context = appContext,
@@ -328,7 +349,7 @@ class ChatViewModel(
         val list = map[msg.jid].orEmpty().toMutableList()
         val idx = list.indexOfFirst { it.id == msg.id }
         if (idx >= 0) {
-          list[idx] = msg
+          list[idx] = msg.copy(localKey = list[idx].localKey)
           map[msg.jid] = list
           _messagesByJid.value = map
         }
@@ -629,12 +650,26 @@ class ChatViewModel(
   private fun replacePendingMessage(jid: String, tempId: String, serverMsg: WaMessage?) {
     val map = _messagesByJid.value.toMutableMap()
     val list = map[jid].orEmpty().toMutableList()
-    list.removeAll { it.id == tempId }
-    if (serverMsg != null && list.none { it.id == serverMsg.id }) {
-      list.add(serverMsg)
+    val pendingIdx = list.indexOfFirst { it.id == tempId }
+    val stableKey = if (pendingIdx >= 0) list[pendingIdx].localKey.ifBlank { tempId } else tempId
+    if (serverMsg != null) {
+      val existingServerIdx = list.indexOfFirst { it.id == serverMsg.id }
+      if (existingServerIdx >= 0) {
+        if (pendingIdx >= 0) list.removeAt(pendingIdx)
+        val mergedIdx = list.indexOfFirst { it.id == serverMsg.id }
+        if (mergedIdx >= 0) {
+          list[mergedIdx] = serverMsg.copy(localKey = list[mergedIdx].localKey.ifBlank { stableKey })
+        }
+      } else if (pendingIdx >= 0) {
+        list[pendingIdx] = serverMsg.copy(localKey = stableKey)
+      } else {
+        list.add(serverMsg.copy(localKey = stableKey))
+      }
+    } else if (pendingIdx >= 0) {
+      list.removeAt(pendingIdx)
     }
     list.sortBy { it.timestamp }
-    map[jid] = list
+    map[jid] = list.distinctBy { it.id }
     _messagesByJid.value = map
     pendingPayloads.remove(tempId)
   }
@@ -686,6 +721,7 @@ class ChatViewModel(
       replyToId = replyTo?.id,
       replyToText = replyTo?.text,
       replyToSender = replyTo?.let { if (it.fromMe) "You" else it.senderName },
+      localKey = tempId,
     )
     pendingPayloads[tempId] = PendingSendPayload(
       jid = jid,
@@ -742,6 +778,7 @@ class ChatViewModel(
       replyToId = replyTo?.id,
       replyToText = replyTo?.text,
       replyToSender = replyTo?.let { if (it.fromMe) "You" else it.senderName },
+      localKey = tempId,
     )
     pendingPayloads[tempId] = PendingSendPayload(
       jid = jid,
@@ -911,15 +948,13 @@ class ChatViewModel(
     viewModelScope.launch {
       _isBusy.value = true
       bridgeClient.syncStickers(cfg)
-        .onSuccess { (starredFound, queued, list) ->
+        .onSuccess { (starredFound, downloaded, list) ->
           _waStickers.value = list
           _actionNotice.value = when {
-            queued > 0 -> "Syncing $queued starred stickers from WhatsApp"
-            starredFound > 0 -> "Starred stickers synced (${list.size})"
-            else -> "No starred stickers found. Star stickers first, then tap Sync."
+            downloaded > 0 -> "Synced $downloaded starred stickers (${list.size} total)"
+            starredFound > 0 -> "Found $starredFound starred stickers (${list.size} saved)"
+            else -> "No starred stickers found in synced chats. Star stickers first, then tap Sync."
           }
-          delay(1200L)
-          bridgeClient.fetchStickers(cfg).onSuccess { _waStickers.value = it }
         }
         .onFailure { _actionError.value = it.localizedMessage ?: "Failed to sync stickers." }
       _isBusy.value = false
@@ -1070,7 +1105,7 @@ class ChatViewModel(
       return
     }
     viewModelScope.launch {
-      _isBusy.value = true
+      _isPostingStatus.value = true
       bridgeClient.postStatus(
         config = cfg,
         text = text,
@@ -1091,7 +1126,7 @@ class ChatViewModel(
           onDone()
         }
         .onFailure { _actionError.value = it.localizedMessage ?: "Failed to post status." }
-      _isBusy.value = false
+      _isPostingStatus.value = false
     }
   }
 

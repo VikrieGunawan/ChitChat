@@ -41,6 +41,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Close
@@ -54,7 +55,6 @@ import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -91,6 +91,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -102,6 +103,7 @@ import com.example.bridge.InlineAudioPlayer
 import com.example.bridge.MediaIoHelper
 import com.example.bridge.PickedMediaPayload
 import com.example.bridge.VoiceNoteRecorder
+import com.example.ui.components.CrispCircleSpinner
 import com.example.ui.components.formatDuration
 import java.io.File
 import kotlinx.coroutines.delay
@@ -405,6 +407,7 @@ fun StatusEditorScreen(
                 textAlign = TextAlign.Center,
               ),
               cursorBrush = SolidColor(Color.White),
+              keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
               decorationBox = { inner ->
                 Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxWidth()) {
                   if (text.isEmpty()) {
@@ -661,6 +664,7 @@ fun StatusEditorScreen(
             onValueChange = { if (it.length <= 700) text = it },
             placeholder = { Text(stringResource(R.string.status_caption_hint), color = Color.White.copy(alpha = 0.7f)) },
             maxLines = 2,
+            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
             shape = RoundedCornerShape(24.dp),
             colors = OutlinedTextFieldDefaults.colors(
               focusedContainerColor = Color.Black.copy(alpha = 0.35f),
@@ -719,7 +723,7 @@ fun StatusEditorScreen(
           modifier = Modifier.testTag("post_story_button"),
         ) {
           if (isPosting) {
-            CircularProgressIndicator(color = Color.White, strokeWidth = 2.5.dp, modifier = Modifier.size(22.dp))
+            CrispCircleSpinner(color = Color.White, strokeWidth = 2.5.dp, modifier = Modifier.size(22.dp))
           } else {
             Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = stringResource(R.string.updates_post_button))
           }

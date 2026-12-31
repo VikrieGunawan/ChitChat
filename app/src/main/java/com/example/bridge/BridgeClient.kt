@@ -1,6 +1,9 @@
 package com.example.bridge
 
+import android.content.Context
+import java.io.File
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
@@ -140,14 +143,14 @@ class BridgeClient {
     body = JSONObject(),
   ).mapCatching { json ->
     val starredFound = json.optInt("starredFound", 0)
-    val queued = json.optInt("queued", 0)
+    val downloaded = json.optInt("downloaded", json.optInt("queued", 0))
     val arr = json.optJSONArray("stickers") ?: JSONArray()
     val list = buildList {
       for (i in 0 until arr.length()) {
         add(parseSticker(arr.getJSONObject(i)))
       }
     }
-    Triple(starredFound, queued, list)
+    Triple(starredFound, downloaded, list)
   }
 
   suspend fun downloadMedia(
@@ -774,6 +777,12 @@ class BridgeClient {
       avatarUrl = json.optString("avatarUrl").takeIf { it.isNotBlank() && it != "null" },
       isGroup = json.optBoolean("isGroup"),
       isChannel = json.optBoolean("isChannel"),
+      isBusiness = json.optBoolean("isBusiness", false),
+      businessCategory = json.optString("businessCategory"),
+      businessDescription = json.optString("businessDescription"),
+      businessWebsite = json.optString("businessWebsite"),
+      businessEmail = json.optString("businessEmail"),
+      businessAddress = json.optString("businessAddress"),
       groupParticipantsCount = json.optInt("groupParticipantsCount", 0),
       channelSubscribers = json.optLong("channelSubscribers", 0L),
       channelIsAdmin = json.optBoolean("channelIsAdmin", false),

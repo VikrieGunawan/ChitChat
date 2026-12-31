@@ -1,11 +1,5 @@
 package com.example.ui.components
 
-import android.graphics.Matrix
-import android.graphics.SurfaceTexture
-import android.media.AudioAttributes
-import android.media.MediaPlayer
-import android.view.Surface as AndroidSurface
-import android.view.TextureView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -20,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -43,8 +38,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -58,10 +53,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import coil.compose.AsyncImage
 import coil.compose.SubcomposeAsyncImage
 import com.example.R
 import com.example.bridge.InlineAudioPlayer
@@ -85,33 +78,11 @@ fun WaMediaContent(
   val isPendingUpload = message.fromMe && message.status == "pending"
 
   if (openImageViewer && !fullMediaUrl.isNullOrBlank()) {
-    Dialog(
-      onDismissRequest = { openImageViewer = false },
-      properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-      Box(
-        modifier = Modifier
-          .fillMaxSize()
-          .background(Color.Black.copy(alpha = 0.96f)),
-      ) {
-        AsyncImage(
-          model = fullMediaUrl,
-          contentDescription = message.text,
-          contentScale = ContentScale.Fit,
-          modifier = Modifier
-            .fillMaxSize()
-            .align(Alignment.Center),
-        )
-        IconButton(
-          onClick = { openImageViewer = false },
-          modifier = Modifier
-            .align(Alignment.TopEnd)
-            .padding(top = 16.dp, end = 12.dp),
-        ) {
-          Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.action_close), tint = Color.White)
-        }
-      }
-    }
+    FullscreenImageViewerDialog(
+      imageUrl = fullMediaUrl,
+      contentDescription = message.text.ifBlank { "Image" },
+      onDismiss = { openImageViewer = false },
+    )
   }
 
   if (openVideoViewer && !fullMediaUrl.isNullOrBlank()) {
@@ -120,6 +91,7 @@ fun WaMediaContent(
       properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
       var videoBuffering by remember(fullMediaUrl) { mutableStateOf(true) }
+      var videoProgress by remember(fullMediaUrl) { mutableFloatStateOf(0f) }
       var videoError by remember(fullMediaUrl) { mutableStateOf(false) }
       Box(
         modifier = Modifier
@@ -133,10 +105,12 @@ fun WaMediaContent(
             Text(stringResource(R.string.status_video_error), color = Color.White, style = MaterialTheme.typography.bodyMedium)
           }
         } else {
-          InlineDialogTextureVideoPlayer(
+          CachedVideoTexturePlayer(
             url = fullMediaUrl,
-            onReady = { videoBuffering = false },
-            onBuffering = { videoBuffering = it },
+            paused = false,
+            looping = true,
+            onDownloadProgress = { videoProgress = it },
+            onBufferingChanged = { videoBuffering = it },
             onError = {
               videoBuffering = false
               videoError = true
@@ -144,7 +118,24 @@ fun WaMediaContent(
             modifier = Modifier.fillMaxSize(),
           )
           if (videoBuffering) {
-            CircularProgressIndicator(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(44.dp))
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+              if (videoProgress in 0.01f..0.99f) {
+                CircularProgressIndicator(
+                  progress = { videoProgress },
+                  color = Color.White,
+                  trackColor = Color.White.copy(alpha = 0.28f),
+                  strokeWidth = 3.dp,
+                  modifier = Modifier.size(44.dp),
+                )
+                Text(
+                  text = "${(videoProgress * 100).toInt()}%",
+                  color = Color.White.copy(alpha = 0.9f),
+                  style = MaterialTheme.typography.labelMedium,
+                )
+              } else {
+                CrispCircleSpinner(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(44.dp))
+              }
+            }
           }
         }
         IconButton(
@@ -394,12 +385,11 @@ fun WaMediaContent(
         shape = RoundedCornerShape(14.dp),
         color = textColor.copy(alpha = 0.12f),
         modifier = Modifier
-          .fillMaxWidth()
+          .widthIn(min = 216.dp, max = 264.dp)
           .clip(RoundedCornerShape(14.dp)),
       ) {
         Row(
           modifier = Modifier
-            .fillMaxWidth()
             .padding(horizontal = 8.dp, vertical = 6.dp),
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -422,7 +412,7 @@ fun WaMediaContent(
           ) {
             Box(contentAlignment = Alignment.Center) {
               when {
-                isDownloading -> CircularProgressIndicator(color = textColor, strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
+                isDownloading -> CrispCircleSpinner(color = textColor, strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
                 needsDownload -> Icon(Icons.Rounded.Download, contentDescription = stringResource(R.string.media_tap_download), tint = textColor, modifier = Modifier.size(22.dp))
                 else -> Icon(
                   imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
@@ -439,7 +429,7 @@ fun WaMediaContent(
             tint = textColor.copy(alpha = 0.85f),
             modifier = Modifier.size(18.dp),
           )
-          Column(modifier = Modifier.weight(1f)) {
+          Column(modifier = Modifier.weight(1f, fill = false)) {
             Text(
               text = if (message.mediaType == "voice") "Voice note" else "Audio",
               style = MaterialTheme.typography.labelMedium,
@@ -467,7 +457,7 @@ fun WaMediaContent(
         LinearProgressIndicator(
           color = textColor,
           trackColor = textColor.copy(alpha = 0.25f),
-          modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)),
+          modifier = Modifier.widthIn(min = 216.dp, max = 264.dp).clip(RoundedCornerShape(4.dp)),
         )
       }
       Spacer(modifier = Modifier.height(4.dp))
@@ -477,7 +467,7 @@ fun WaMediaContent(
         shape = RoundedCornerShape(12.dp),
         color = textColor.copy(alpha = 0.12f),
         modifier = Modifier
-          .fillMaxWidth()
+          .widthIn(min = 210.dp, max = 268.dp)
           .clickable(enabled = needsDownload && !isDownloading, onClick = onDownloadClick),
       ) {
         Row(
@@ -543,109 +533,6 @@ private fun DownloadMediaOverlay(
       )
     }
   }
-}
-
-@Composable
-private fun InlineDialogTextureVideoPlayer(
-  url: String,
-  onReady: () -> Unit,
-  onBuffering: (Boolean) -> Unit,
-  onError: () -> Unit,
-  modifier: Modifier = Modifier,
-) {
-  var player by remember(url) { mutableStateOf<MediaPlayer?>(null) }
-
-  DisposableEffect(url) {
-    onDispose {
-      runCatching { player?.stop() }
-      runCatching { player?.release() }
-      player = null
-    }
-  }
-
-  AndroidView(
-    factory = { ctx ->
-      TextureView(ctx).apply {
-        val tv = this
-        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-          override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-            onBuffering(true)
-            runCatching {
-              val mp = MediaPlayer().apply {
-                setAudioAttributes(
-                  AudioAttributes.Builder()
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .build()
-                )
-                setDataSource(url)
-                setSurface(AndroidSurface(st))
-                isLooping = true
-                setOnVideoSizeChangedListener { _, vw, vh ->
-                  fitVideoCenter(tv, vw, vh)
-                }
-                setOnInfoListener { _, what, _ ->
-                  when (what) {
-                    MediaPlayer.MEDIA_INFO_BUFFERING_START -> onBuffering(true)
-                    MediaPlayer.MEDIA_INFO_BUFFERING_END,
-                    MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> onBuffering(false)
-                  }
-                  false
-                }
-                setOnPreparedListener { ready ->
-                  onReady()
-                  ready.start()
-                }
-                setOnErrorListener { _, _, _ ->
-                  onError()
-                  true
-                }
-                prepareAsync()
-              }
-              player = mp
-            }.onFailure {
-              onError()
-            }
-          }
-
-          override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
-            val mp = player ?: return
-            if (mp.videoWidth > 0 && mp.videoHeight > 0) fitVideoCenter(tv, mp.videoWidth, mp.videoHeight)
-          }
-
-          override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-            runCatching { player?.stop() }
-            runCatching { player?.release() }
-            player = null
-            return true
-          }
-
-          override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
-        }
-      }
-    },
-    modifier = modifier,
-  )
-}
-
-private fun fitVideoCenter(view: TextureView, videoWidth: Int, videoHeight: Int) {
-  val vw = view.width.toFloat()
-  val vh = view.height.toFloat()
-  if (vw <= 0f || vh <= 0f || videoWidth <= 0 || videoHeight <= 0) return
-  val videoAspect = videoWidth.toFloat() / videoHeight.toFloat()
-  val viewAspect = vw / vh
-  val sx: Float
-  val sy: Float
-  if (videoAspect > viewAspect) {
-    sx = 1f
-    sy = viewAspect / videoAspect
-  } else {
-    sx = videoAspect / viewAspect
-    sy = 1f
-  }
-  val matrix = Matrix()
-  matrix.setScale(sx, sy, vw / 2f, vh / 2f)
-  view.setTransform(matrix)
 }
 
 fun formatDuration(seconds: Int): String {

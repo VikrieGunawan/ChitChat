@@ -71,9 +71,11 @@ const channelFetchCooldown = new Map();
 const channelLastError = new Map();
 const lastServerUnreadAt = new Map();
 const blocklistCache = { set: new Set(), expiresAt: 0 };
+const businessProfileCache = new Map();
 const stickerDownloadsInFlight = new Set();
 const mediaDownloadsInFlight = new Map();
 const seenMessageIds = new Set();
+const lastLocalReadAt = new Map();
 
 let hasFfmpeg = false;
 try {
@@ -97,13 +99,91 @@ function storeRawMessage(msgId, jid, msg) {
   if (jid) rawMessages.set(`${jid}:${msgId}`, msg);
 }
 
-function runFfmpeg(args) {
+function runFfmpeg(args, timeoutMs = 45_000) {
   return new Promise((resolve, reject) => {
-    execFile("ffmpeg", args, { timeout: 25_000 }, (err) => {
+    execFile("ffmpeg", args, { timeout: timeoutMs }, (err) => {
       if (err) reject(err);
       else resolve();
     });
   });
+}
+
+function toNumericLong(val) {
+  if (val === null || val === undefined) return null;
+  if (typeof val === "number") return Number.isFinite(val) ? val : null;
+  if (typeof val === "string") {
+    const n = Number(val);
+    return Number.isFinite(n) ? n : null;
+  }
+  if (typeof val === "object") {
+    if (typeof val.toNumber === "function") {
+      try {
+        const n = val.toNumber();
+        return Number.isFinite(n) ? n : null;
+      } catch {
+        return null;
+      }
+    }
+    if (typeof val.low === "number") return val.low;
+  }
+  return null;
+}
+
+function parseMuteState(rawMute) {
+  if (rawMute === undefined) return undefined;
+  if (rawMute === null || rawMute === false) return false;
+  if (rawMute === true) return true;
+  const n = toNumericLong(rawMute);
+  if (n === null) return undefined;
+  if (n === -1) return true;
+  if (n === 0) return false;
+  const endMs = n > 1e11 ? n : n * 1000;
+  return endMs > Date.now();
+}
+
+async function ensureAndroidPlayableMp4(filePath, mediaId) {
+  if (!hasFfmpeg || !filePath || !fs.existsSync(filePath)) return filePath;
+  const dir = path.dirname(filePath);
+  const targetPath = path.join(dir, `${safeId(mediaId)}_playable.mp4`);
+  if (fs.existsSync(targetPath) && fs.statSync(targetPath).size > 1024) {
+    return targetPath;
+  }
+  try {
+    await runFfmpeg([
+      "-y",
+      "-i", filePath,
+      "-c:v", "libx264",
+      "-preset", "ultrafast",
+      "-crf", "27",
+      "-pix_fmt", "yuv420p",
+      "-vf", "scale='min(720,iw)':-2",
+      "-c:a", "aac",
+      "-b:a", "96k",
+      "-ac", "2",
+      "-movflags", "+faststart",
+      targetPath,
+    ], 60_000);
+    if (fs.existsSync(targetPath) && fs.statSync(targetPath).size > 1024) {
+      return targetPath;
+    }
+  } catch (err) {
+    console.warn(`Video transcode fallback for ${mediaId}:`, err?.message || err);
+    try {
+      await runFfmpeg([
+        "-y",
+        "-i", filePath,
+        "-c", "copy",
+        "-movflags", "+faststart",
+        targetPath,
+      ], 20_000);
+      if (fs.existsSync(targetPath) && fs.statSync(targetPath).size > 1024) {
+        return targetPath;
+      }
+    } catch {
+      try { fs.rmSync(targetPath, { force: true }); } catch {}
+    }
+  }
+  return filePath;
 }
 
 async function prepareWhatsAppVoiceBuffer(inputBuffer, rawMime) {
@@ -809,18 +889,27 @@ async function ensureMediaFile(mediaId, jidHint) {
         "downloadMediaMessage",
       );
       if (!buffer || buffer.length === 0) return null;
-      const info = await saveBufferMedia(mediaId, buffer, parsed.mimetype, parsed.mediaType);
+      let info = await saveBufferMedia(mediaId, buffer, parsed.mimetype, parsed.mediaType);
+      if (parsed.mediaType === "video") {
+        const playablePath = await ensureAndroidPlayableMp4(info.path, mediaId);
+        if (playablePath !== info.path && fs.existsSync(playablePath)) {
+          const stat = fs.statSync(playablePath);
+          info = { path: playablePath, mimetype: "video/mp4", size: stat.size };
+          store.mediaFiles.set(mediaId, info);
+          scheduleSave();
+        }
+      }
       const st = store.statuses.get(mediaId);
       if (st) {
         st.mediaDownloaded = true;
-        st.mediaSize = buffer.length;
+        st.mediaSize = info.size;
         broadcast("status_item", st);
       } else if (jidHint && store.messages.has(jidHint)) {
         const list = store.messages.get(jidHint);
         const m = list.find((item) => item.id === mediaId);
         if (m) {
           m.mediaDownloaded = true;
-          m.mediaSize = buffer.length;
+          m.mediaSize = info.size;
           broadcast("message_update", m);
         }
       }
@@ -838,14 +927,18 @@ async function ensureMediaFile(mediaId, jidHint) {
 }
 
 async function cacheStickerFromMessage(msgId, jid, rawMsg, parsed, fromMe) {
-  if (!msgId || stickerDownloadsInFlight.has(msgId)) return;
+  if (!msgId || stickerDownloadsInFlight.has(msgId)) return false;
   stickerDownloadsInFlight.add(msgId);
   try {
-    const info = await ensureMediaFile(msgId, jid);
-    if (!info?.path || !fs.existsSync(info.path)) return;
+    const existingCache = store.mediaFiles.get(msgId);
+    let info = existingCache?.path && fs.existsSync(existingCache.path) ? existingCache : null;
+    if (!info) {
+      info = await ensureMediaFile(msgId, jid);
+    }
+    if (!info?.path || !fs.existsSync(info.path)) return false;
     const buffer = fs.readFileSync(info.path);
-    if (!buffer.length) return;
-    const hash = parsed.sha256 || crypto.createHash("sha256").update(buffer).digest("hex").slice(0, 24);
+    if (!buffer.length) return false;
+    const hash = parsed?.sha256 || crypto.createHash("sha256").update(buffer).digest("hex").slice(0, 24);
     const id = `stk_${safeId(hash).slice(0, 28)}`;
     await saveBufferMedia(id, buffer, info.mimetype || "image/webp", "sticker");
     if (!store.stickers.has(id)) {
@@ -861,7 +954,10 @@ async function cacheStickerFromMessage(msgId, jid, rawMsg, parsed, fromMe) {
       scheduleSave();
       broadcast("sticker_added", entry);
     }
-  } catch {
+    return true;
+  } catch (err) {
+    console.warn(`cacheStickerFromMessage failed for ${msgId}:`, err?.message || err);
+    return false;
   } finally {
     stickerDownloadsInFlight.delete(msgId);
   }
@@ -1845,12 +1941,15 @@ async function startSocket({ resetAuth = false } = {}) {
         if (isGroupJid(jid) && ch.name) prev.name = ch.name;
         else if (!isGroupJid(jid)) prev.name = displayNameForJid(jid, ch.name || "", { allowFallback: true });
         if (typeof ch.unreadCount === "number" && ch.unreadCount >= 0) {
-          prev.unreadCount = ch.unreadCount;
+          if (ch.unreadCount > 0 || Date.now() - (lastLocalReadAt.get(jid) || 0) < 30_000 || lastServerUnreadAt.has(jid)) {
+            prev.unreadCount = ch.unreadCount;
+          }
           lastServerUnreadAt.set(jid, Date.now());
         }
         prev.archived = Boolean(ch.archived ?? prev.archived);
         prev.pinned = Boolean(ch.pinned || prev.pinned);
-        prev.muted = Boolean((ch.muteEndTime && ch.muteEndTime > Date.now() / 1000) || prev.muted);
+        const parsedMute = parseMuteState(ch.muteEndTime ?? ch.mute);
+        if (parsedMute !== undefined) prev.muted = parsedMute;
         if (ch.conversationTimestamp) {
           prev.lastMessageAt = Math.max(prev.lastMessageAt, toTimestampMs(ch.conversationTimestamp));
         }
@@ -1871,6 +1970,8 @@ async function startSocket({ resetAuth = false } = {}) {
         }
         if (typeof ch.archived === "boolean") prev.archived = ch.archived;
         if (typeof ch.pinned === "number" || typeof ch.pinned === "boolean") prev.pinned = Boolean(ch.pinned);
+        const parsedMute = parseMuteState(ch.muteEndTime ?? ch.mute);
+        if (parsedMute !== undefined) prev.muted = parsedMute;
         if (ch.name && prev.isGroup) prev.name = ch.name;
         if (ch.conversationTimestamp) {
           prev.lastMessageAt = Math.max(prev.lastMessageAt || 0, toTimestampMs(ch.conversationTimestamp));
@@ -1913,8 +2014,9 @@ async function startSocket({ resetAuth = false } = {}) {
         const incomingUnread = typeof ch.unreadCount === "number" && ch.unreadCount >= 0 ? ch.unreadCount : null;
         const resolvedUnread = incomingUnread === null
           ? (prev?.unreadCount || 0)
-          : (incomingUnread === 0 && (prev?.unreadCount || 0) > 0 && !lastServerUnreadAt.has(jid) ? prev.unreadCount : incomingUnread);
+          : incomingUnread;
         if (incomingUnread !== null) lastServerUnreadAt.set(jid, Date.now());
+        const parsedMute = parseMuteState(ch.muteEndTime ?? ch.mute);
         store.chats.set(jid, {
           jid,
           name,
@@ -1928,7 +2030,7 @@ async function startSocket({ resetAuth = false } = {}) {
           lastMessageAt: Math.max(prev?.lastMessageAt || 0, toTimestampMs(ch.conversationTimestamp)),
           pinned: Boolean(ch.pinned ?? prev?.pinned),
           archived: Boolean(ch.archived ?? prev?.archived),
-          muted: Boolean((ch.muteEndTime && ch.muteEndTime > Date.now() / 1000) || prev?.muted),
+          muted: parsedMute !== undefined ? parsedMute : Boolean(prev?.muted),
           avatarUrl: avatarEndpoint(jid),
         });
       }
@@ -1953,28 +2055,38 @@ async function startSocket({ resetAuth = false } = {}) {
     });
 
     sock.ev.on("messages.upsert", ({ messages, type }) => {
+      const incrementedChats = new Set();
       for (const m of messages || []) {
         const saved = recordMessage(m, { isHistory: false });
         const rawJid = stripDevice(m.key?.remoteJid || "");
         const jid = rawJid === "status@broadcast" ? rawJid : resolveCanonicalJid(rawJid);
-        const recentServerUnread = Date.now() - (lastServerUnreadAt.get(jid) || 0) < 3000;
         if (
           saved &&
           saved.__isNew &&
-          type === "notify" &&
+          (type === "notify" || type === "append") &&
           !m.key?.fromMe &&
-          !recentServerUnread &&
           jid &&
           jid !== "status@broadcast" &&
           !isChannelJid(jid) &&
           !isLidJid(jid)
         ) {
-          const chat = store.chats.get(jid);
-          if (chat) {
-            chat.unreadCount = (chat.unreadCount || 0) + 1;
-            store.chats.set(chat.jid, chat);
-            broadcast("chat_update", enrichChatSnapshot(chat));
+          const msgTs = toTimestampMs(m.messageTimestamp, Date.now());
+          const readAt = lastLocalReadAt.get(jid) || 0;
+          if (msgTs >= readAt - 2000) {
+            const chat = store.chats.get(jid);
+            if (chat) {
+              chat.unreadCount = (chat.unreadCount || 0) + 1;
+              store.chats.set(chat.jid, chat);
+              incrementedChats.add(chat.jid);
+            }
           }
+        }
+      }
+      if (incrementedChats.size > 0) {
+        scheduleSave();
+        for (const cj of incrementedChats) {
+          const chat = store.chats.get(cj);
+          if (chat) broadcast("chat_update", enrichChatSnapshot(chat));
         }
       }
     });
@@ -2335,6 +2447,8 @@ app.delete("/api/stickers/:id", requireAuth, (req, res) => {
 app.post("/api/stickers/sync", requireAuth, async (_req, res) => {
   let starredFound = 0;
   let queued = 0;
+  let downloaded = 0;
+  const jobs = [];
   for (const [jid, list] of store.messages.entries()) {
     for (const msg of list) {
       const sk = `${jid}:${msg.id}`;
@@ -2342,17 +2456,24 @@ app.post("/api/stickers/sync", requireAuth, async (_req, res) => {
       if (msg.mediaType === "sticker" && isStarred) {
         starredFound += 1;
         const raw = rawMessages.get(sk) || rawMessages.get(msg.id);
-        if (raw) {
+        const cached = isMediaCached(msg.id);
+        if (raw || cached) {
           queued += 1;
-          void cacheStickerFromMessage(msg.id, jid, raw, extractMediaAndText(raw.message), msg.fromMe);
+          const parsed = raw ? extractMediaAndText(raw.message) : { sha256: msg.sha256 || null };
+          jobs.push(cacheStickerFromMessage(msg.id, jid, raw || { messageTimestamp: msg.timestamp }, parsed, msg.fromMe));
         }
       }
     }
   }
+  const results = await Promise.allSettled(jobs);
+  for (const r of results) {
+    if (r.status === "fulfilled" && r.value) downloaded += 1;
+  }
+  console.log(`Starred sticker sync: starredFound=${starredFound}, queued=${queued}, downloaded=${downloaded}`);
   const stickers = Array.from(store.stickers.values())
     .filter((s) => s.savedByUser)
     .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
-  res.json({ ok: true, starredFound, queued, stickers });
+  res.json({ ok: true, starredFound, queued, downloaded, stickers });
 });
 
 app.get("/api/contacts", requireAuth, (_req, res) => {
@@ -2389,21 +2510,89 @@ app.get("/api/contacts/:jid/info", requireAuth, async (req, res) => {
   let groupDescription = "";
   let groupParticipantsCount = 0;
   let isBlocked = false;
+  let isBusiness = false;
+  let businessCategory = "";
+  let businessDescription = "";
+  let businessWebsite = "";
+  let businessEmail = "";
+  let businessAddress = "";
   let commonGroups = [];
 
   if (sock && connectionState === "connected") {
     if (!isGroup && !isChannel) {
+      const candidateJids = [jid];
+      const altLid = findMappedLidForPhone(jid);
+      if (altLid) candidateJids.push(altLid);
+
       if (typeof sock.fetchStatus === "function") {
-        try {
-          const st = await withTimeout(sock.fetchStatus(jid), 6000, "fetchStatus");
-          const entry = Array.isArray(st) ? st[0] : st;
-          const statusVal = entry?.status?.status ?? entry?.status;
-          if (typeof statusVal === "string") about = statusVal;
-          const setAt = entry?.setAt ?? entry?.status?.setAt;
-          if (setAt) aboutUpdatedAt = toTimestampMs(setAt, 0);
-        } catch {
+        for (const targetJid of candidateJids) {
+          if (about) break;
+          try {
+            const st = await withTimeout(sock.fetchStatus(targetJid), 6000, "fetchStatus");
+            const arr = Array.isArray(st) ? st : (st ? [st] : []);
+            for (const entry of arr) {
+              const rawVal =
+                typeof entry?.status?.status === "string"
+                  ? entry.status.status
+                  : (typeof entry?.status === "string"
+                    ? entry.status
+                    : (typeof entry?.about === "string" ? entry.about : ""));
+              if (rawVal.trim()) {
+                about = rawVal.trim();
+                const setAt = entry?.setAt ?? entry?.status?.setAt;
+                if (setAt) aboutUpdatedAt = toTimestampMs(setAt, 0);
+                break;
+              }
+            }
+          } catch (err) {
+            console.warn(`fetchStatus failed for ${targetJid}:`, err?.message || err);
+          }
         }
       }
+
+      const cachedBiz = businessProfileCache.get(jid);
+      if (cachedBiz && cachedBiz.expiresAt > Date.now()) {
+        isBusiness = cachedBiz.isBusiness;
+        businessCategory = cachedBiz.businessCategory;
+        businessDescription = cachedBiz.businessDescription;
+        businessWebsite = cachedBiz.businessWebsite;
+        businessEmail = cachedBiz.businessEmail;
+        businessAddress = cachedBiz.businessAddress;
+      } else if (typeof sock.getBusinessProfile === "function") {
+        try {
+          const bp = await withTimeout(sock.getBusinessProfile(jid), 5000, "getBusinessProfile");
+          if (bp && (bp.wid || bp.description || bp.category || bp.email || bp.address)) {
+            isBusiness = true;
+            businessCategory = String(bp.category || "").trim();
+            businessDescription = String(bp.description || "").trim();
+            businessEmail = String(bp.email || "").trim();
+            businessAddress = String(bp.address || "").trim();
+            const sites = Array.isArray(bp.website) ? bp.website : [];
+            businessWebsite = String(sites[0] || "").trim();
+          }
+          businessProfileCache.set(jid, {
+            isBusiness,
+            businessCategory,
+            businessDescription,
+            businessWebsite,
+            businessEmail,
+            businessAddress,
+            expiresAt: Date.now() + 10 * 60 * 1000,
+          });
+        } catch {
+          businessProfileCache.set(jid, {
+            isBusiness: false,
+            businessCategory: "",
+            businessDescription: "",
+            businessWebsite: "",
+            businessEmail: "",
+            businessAddress: "",
+            expiresAt: Date.now() + 10 * 60 * 1000,
+          });
+        }
+      }
+      if (!about && businessDescription) about = businessDescription;
+
       if (blocklistCache.expiresAt < Date.now() && typeof sock.fetchBlocklist === "function") {
         try {
           const list = await withTimeout(sock.fetchBlocklist(), 5000, "fetchBlocklist");
@@ -2462,6 +2651,12 @@ app.get("/api/contacts/:jid/info", requireAuth, async (req, res) => {
     avatarUrl: avatarEndpoint(jid),
     isGroup,
     isChannel,
+    isBusiness,
+    businessCategory,
+    businessDescription,
+    businessWebsite,
+    businessEmail,
+    businessAddress,
     groupParticipantsCount,
     channelSubscribers: Number(channel?.subscribers || 0),
     channelIsAdmin: Boolean(channel?.isAdmin),
@@ -2815,18 +3010,24 @@ app.post("/api/chats/:jid/media", requireAuth, async (req, res) => {
 
 app.post("/api/chats/:jid/read", requireAuth, async (req, res) => {
   const jid = resolveCanonicalJid(decodeURIComponent(req.params.jid));
+  lastLocalReadAt.set(jid, Date.now());
   const chat = store.chats.get(jid);
   if (chat) {
     chat.unreadCount = 0;
     store.chats.set(jid, chat);
     scheduleSave();
-    broadcast("chat_update", chat);
+    broadcast("chat_update", enrichChatSnapshot(chat));
   }
   if (sock && connectionState === "connected") {
+    const group = isGroupJid(jid);
     const unreadKeys = (store.messages.get(jid) || [])
       .filter((m) => !m.fromMe)
       .slice(-15)
-      .map((m) => ({ remoteJid: jid, id: m.id, fromMe: false }));
+      .map((m) => {
+        const key = { remoteJid: jid, id: m.id, fromMe: false };
+        if (group && m.senderId) key.participant = resolveCanonicalJid(m.senderId);
+        return key;
+      });
     if (unreadKeys.length > 0) {
       try {
         await sock.readMessages(unreadKeys);
@@ -2867,8 +3068,9 @@ app.patch("/api/chats/:jid", requireAuth, async (req, res) => {
     }
   }
   scheduleSave();
-  broadcast("chat_update", chat);
-  res.json({ chat });
+  const enriched = enrichChatSnapshot(chat);
+  broadcast("chat_update", enriched);
+  res.json({ chat: enriched });
 });
 
 app.post("/api/messages/:id/react", requireAuth, async (req, res) => {

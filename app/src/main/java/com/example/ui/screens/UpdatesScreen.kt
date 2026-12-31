@@ -288,7 +288,7 @@ fun UpdatesScreen(
               .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
           ) {
-            UserAvatar(name = channel.name, photoUrl = resolveMediaUrl(channel.avatarUrl), size = 48.dp, cornerRadius = 18.dp)
+            UserAvatar(name = channel.name, photoUrl = resolveMediaUrl(channel.avatarUrl), size = 48.dp, cornerRadius = 18.dp, isChannel = true)
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
               Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {

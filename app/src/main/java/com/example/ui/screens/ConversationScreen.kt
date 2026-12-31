@@ -9,7 +9,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -112,6 +111,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -129,6 +129,7 @@ import com.example.data.ConversationFlag
 import com.example.ui.components.EmojiStickerPanel
 import com.example.ui.components.EmptyStateView
 import com.example.ui.components.ExpressiveLoadingBox
+import com.example.ui.components.FullscreenImageViewerDialog
 import com.example.ui.components.UserAvatar
 import com.example.ui.components.WaMediaContent
 import com.example.ui.components.formatDuration
@@ -188,6 +189,7 @@ fun ConversationScreen(
   var playingAudioUrl by remember { mutableStateOf<String?>(null) }
   var isRecording by remember { mutableStateOf(false) }
   var recordingSeconds by remember { mutableIntStateOf(0) }
+  var openHeaderAvatar by remember { mutableStateOf(false) }
 
   val audioPlayer = remember { InlineAudioPlayer() }
   val recorder = remember(context) { VoiceNoteRecorder(context) }
@@ -268,7 +270,8 @@ fun ConversationScreen(
   val listState = rememberLazyListState()
   val visibleMessages = remember(messages, searchQuery) {
     val needle = searchQuery.trim().lowercase()
-    if (needle.isEmpty()) messages else messages.filter { it.text.lowercase().contains(needle) }
+    val filtered = if (needle.isEmpty()) messages else messages.filter { it.text.lowercase().contains(needle) }
+    filtered.distinctBy { it.localKey.ifBlank { it.id } }
   }
   val reversedMessages = remember(visibleMessages) { visibleMessages.asReversed() }
   val showScrollDown by remember {
@@ -295,6 +298,13 @@ fun ConversationScreen(
     else -> chat?.name ?: chatJid.substringBefore("@").ifBlank { "WhatsApp Chat" }
   }
   val headerAvatar = resolveMediaUrl(if (isChannel) channel?.avatarUrl else chat?.avatarUrl)
+  if (openHeaderAvatar && !headerAvatar.isNullOrBlank()) {
+    FullscreenImageViewerDialog(
+      imageUrl = headerAvatar,
+      contentDescription = chatTitle,
+      onDismiss = { openHeaderAvatar = false },
+    )
+  }
   val prevCount = remember(chatJid) { mutableIntStateOf(messages.size) }
   LaunchedEffect(messages.size) {
     if (messages.size > prevCount.intValue && listState.firstVisibleItemIndex <= 1 && searchQuery.isBlank()) {
@@ -430,13 +440,41 @@ fun ConversationScreen(
         title = {
           Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-              .clip(RoundedCornerShape(12.dp))
-              .clickable { onOpenContactInfo() }
-              .testTag("conversation_header_profile"),
+            modifier = Modifier.clip(RoundedCornerShape(12.dp)),
           ) {
-            UserAvatar(name = chatTitle, photoUrl = headerAvatar, size = 38.dp, cornerRadius = 14.dp)
+            Box(
+              contentAlignment = Alignment.Center,
+              modifier = Modifier
+                .size(38.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .then(
+                  if (!headerAvatar.isNullOrBlank()) {
+                    Modifier
+                      .clickable { openHeaderAvatar = true }
+                      .testTag("conversation_header_avatar")
+                  } else {
+                    Modifier.clickable { onOpenContactInfo() }
+                  }
+                ),
+            ) {
+              UserAvatar(
+                name = chatTitle,
+                photoUrl = headerAvatar,
+                size = 38.dp,
+                cornerRadius = 14.dp,
+                isGroup = chat?.isGroup == true,
+                isChannel = isChannel,
+              )
+            }
             Spacer(modifier = Modifier.width(10.dp))
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              modifier = Modifier
+                .clip(RoundedCornerShape(10.dp))
+                .clickable { onOpenContactInfo() }
+                .padding(vertical = 2.dp, horizontal = 2.dp)
+                .testTag("conversation_header_profile"),
+            ) {
             val subtitle: String? = when {
               isChannel -> if (channel?.isAdmin == true) {
                 "Channel · Admin"
@@ -477,6 +515,7 @@ fun ConversationScreen(
                   )
                 }
               }
+            }
             }
           }
         },
@@ -699,7 +738,10 @@ fun ConversationScreen(
               contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
               verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-              items(items = reversedMessages.indices.toList(), key = { reversedMessages[it].id }) { revIndex ->
+              items(
+                items = reversedMessages.indices.toList(),
+                key = { idx -> reversedMessages[idx].localKey.ifBlank { reversedMessages[idx].id } },
+              ) { revIndex ->
                 val message = reversedMessages[revIndex]
                 val originalIndex = visibleMessages.lastIndex - revIndex
                 val prev = if (originalIndex > 0) visibleMessages[originalIndex - 1] else null
@@ -707,7 +749,7 @@ fun ConversationScreen(
                 val showDateHeader = currentDay.isNotEmpty() && currentDay != dayLabelMillis(prev?.timestamp ?: 0L)
                 val isStarred = "$chatJid:${message.id}" in preferences.starredMessageIds || message.starred
 
-                Column(modifier = Modifier.animateItem()) {
+                Column {
                   if (showDateHeader) {
                     Box(
                       modifier = Modifier
@@ -785,9 +827,7 @@ private fun WaMessageBubble(
 ) {
   val isStickerOnly = message.mediaType == "sticker"
   val isVisualMedia = message.mediaType == "image" || message.mediaType == "video"
-  val hasCaption = message.text.isNotBlank() &&
-    !(message.mediaType in listOf("image", "video", "voice", "audio", "document") &&
-      message.text in listOf("Photo", "Video", "Voice note", "Audio", message.fileName))
+  val hasCaption = message.text.isNotBlank() && !isMediaPlaceholderText(message)
   val fullBleedNoFooter = isVisualMedia && !hasCaption
   val bubbleColor = when {
     isStickerOnly -> Color.Transparent
@@ -813,19 +853,18 @@ private fun WaMessageBubble(
       shape = shape,
       color = bubbleColor,
       modifier = Modifier
-        .widthIn(max = if (isVisualMedia) 288.dp else 304.dp)
+        .widthIn(max = if (isVisualMedia) 268.dp else 304.dp)
         .clip(shape)
         .combinedClickable(
           onClick = { if (message.status == "failed" && message.fromMe) onRetryClick() },
           onLongClick = onLongPress,
-        )
-        .animateContentSize(spring(stiffness = Spring.StiffnessMediumLow)),
+        ),
     ) {
       Column(
-        modifier = if (isVisualMedia || isStickerOnly) {
-          Modifier
-        } else {
-          Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+        modifier = when {
+          isVisualMedia -> Modifier.width(268.dp)
+          isStickerOnly -> Modifier
+          else -> Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
         },
       ) {
         if (showSenderLabel && !isStickerOnly && message.senderName.isNotBlank()) {
@@ -894,7 +933,9 @@ private fun WaMessageBubble(
         if (!isStickerOnly && !fullBleedNoFooter) {
           Column(
             modifier = if (isVisualMedia) {
-              Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+              Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 6.dp)
             } else {
               Modifier
             },
@@ -908,7 +949,7 @@ private fun WaMessageBubble(
             }
             Box(
               modifier = Modifier
-                .fillMaxWidth()
+                .align(Alignment.End)
                 .padding(top = 3.dp),
               contentAlignment = Alignment.CenterEnd,
             ) {
@@ -976,32 +1017,54 @@ private fun WaMessageStatusRow(
       Text(text = time, style = MaterialTheme.typography.labelSmall, color = tint)
     }
     if (message.fromMe) {
-      when (message.status) {
-        "pending" -> Icon(
-          imageVector = Icons.Rounded.Schedule,
-          contentDescription = stringResource(R.string.message_pending),
-          tint = tint,
-          modifier = Modifier.size(13.dp),
-        )
-        "failed" -> Icon(
-          imageVector = Icons.Rounded.ErrorOutline,
-          contentDescription = stringResource(R.string.message_failed_retry),
-          tint = MaterialTheme.colorScheme.errorContainer,
-          modifier = Modifier.size(14.dp),
-        )
-        else -> {
-          val isRead = message.status == "read"
-          val isDelivered = message.status == "delivered" || isRead
-          Icon(
-            imageVector = if (isDelivered) Icons.Rounded.DoneAll else Icons.Rounded.Done,
-            contentDescription = if (isRead) "Read" else if (isDelivered) "Delivered" else "Sent",
-            tint = if (showReadTicks && isRead) readTint else tint,
+      Box(
+        modifier = Modifier.size(15.dp),
+        contentAlignment = Alignment.Center,
+      ) {
+        when (message.status) {
+          "pending" -> Icon(
+            imageVector = Icons.Rounded.Schedule,
+            contentDescription = stringResource(R.string.message_pending),
+            tint = tint,
+            modifier = Modifier.size(13.dp),
+          )
+          "failed" -> Icon(
+            imageVector = Icons.Rounded.ErrorOutline,
+            contentDescription = stringResource(R.string.message_failed_retry),
+            tint = MaterialTheme.colorScheme.errorContainer,
             modifier = Modifier.size(14.dp),
           )
+          else -> {
+            val isRead = message.status == "read"
+            val isDelivered = message.status == "delivered" || isRead
+            Icon(
+              imageVector = if (isDelivered) Icons.Rounded.DoneAll else Icons.Rounded.Done,
+              contentDescription = if (isRead) "Read" else if (isDelivered) "Delivered" else "Sent",
+              tint = if (showReadTicks && isRead) readTint else tint,
+              modifier = Modifier.size(14.dp),
+            )
+          }
         }
       }
     }
   }
+}
+
+private fun isMediaPlaceholderText(message: WaMessage): Boolean {
+  if (message.mediaType == "text" || message.mediaType == "location" || message.mediaType == "contact") return false
+  val raw = message.text.trim()
+  if (raw.isEmpty()) return true
+  if (!message.fileName.isNullOrBlank() && raw.equals(message.fileName.trim(), ignoreCase = true)) return true
+  val normalized = raw.removeSurrounding("[", "]").trim().lowercase()
+  return normalized in setOf(
+    "photo", "image", "picture", "gambar", "foto",
+    "video",
+    "audio", "voice", "voice note", "voice message", "ptt", "pesan suara",
+    "sticker", "stiker",
+    "document", "file", "dokumen",
+    "gif", "animation",
+    "media",
+  )
 }
 
 @Composable
@@ -1117,7 +1180,10 @@ private fun WaComposerBar(
               }
             }
           },
-          keyboardOptions = KeyboardOptions(imeAction = if (enterToSend) ImeAction.Send else ImeAction.Default),
+          keyboardOptions = KeyboardOptions(
+            capitalization = KeyboardCapitalization.Sentences,
+            imeAction = if (enterToSend) ImeAction.Send else ImeAction.Default,
+          ),
           keyboardActions = KeyboardActions(onSend = { if (enterToSend) onSend() }),
           shape = RoundedCornerShape(26.dp),
           colors = OutlinedTextFieldDefaults.colors(

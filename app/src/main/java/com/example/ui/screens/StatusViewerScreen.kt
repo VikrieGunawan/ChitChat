@@ -1,11 +1,5 @@
 package com.example.ui.screens
 
-import android.graphics.Matrix
-import android.graphics.SurfaceTexture
-import android.media.AudioAttributes
-import android.media.MediaPlayer
-import android.view.Surface as AndroidSurface
-import android.view.TextureView
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -34,6 +28,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
@@ -52,6 +47,7 @@ import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -79,17 +75,19 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.SubcomposeAsyncImage
 import com.example.R
 import com.example.bridge.InlineAudioPlayer
 import com.example.bridge.WaStatus
 import com.example.bridge.WaStatusGroup
+import com.example.ui.components.CachedVideoTexturePlayer
+import com.example.ui.components.CrispCircleSpinner
 import com.example.ui.components.UserAvatar
 import com.example.ui.components.formatDuration
 import com.example.ui.components.formatMillisRelativeTime
@@ -119,10 +117,17 @@ fun StatusViewerScreen(
   onAddMoreStatus: () -> Unit,
   onBack: () -> Unit,
 ) {
-  BackHandler(onBack = onBack)
+  var didPop by remember { mutableStateOf(false) }
+  val safeExit = {
+    if (!didPop) {
+      didPop = true
+      onBack()
+    }
+  }
+  BackHandler(onBack = safeExit)
 
   if (group == null || group.items.isEmpty()) {
-    LaunchedEffect(Unit) { onBack() }
+    LaunchedEffect(Unit) { safeExit() }
     return
   }
 
@@ -148,6 +153,7 @@ fun StatusViewerScreen(
   var retryNonce by remember(status.id) { mutableIntStateOf(0) }
   var isImageLoading by remember(status.id) { mutableStateOf(status.mediaType == "image") }
   var isVideoBuffering by remember(status.id) { mutableStateOf(status.mediaType == "video") }
+  var videoDownloadProgress by remember(status.id) { mutableFloatStateOf(0f) }
   var videoError by remember(status.id) { mutableStateOf(false) }
   var audioPlaying by remember(status.id) { mutableStateOf(false) }
   var replyText by remember(status.id) { mutableStateOf("") }
@@ -207,7 +213,7 @@ fun StatusViewerScreen(
             val targetId = status.id
             val lastItem = items.size <= 1
             onDeleteStatus(targetId) {
-              if (lastItem) onBack()
+              if (lastItem) safeExit()
               else if (safeIndex >= items.lastIndex) currentIndex = (items.lastIndex - 1).coerceAtLeast(0)
             }
           },
@@ -243,7 +249,7 @@ fun StatusViewerScreen(
     if (safeIndex < items.lastIndex) {
       currentIndex = safeIndex + 1
     } else {
-      onBack()
+      safeExit()
     }
   }
 
@@ -273,7 +279,7 @@ fun StatusViewerScreen(
               if (offset.x < size.width * 0.3f) {
                 if (safeIndex > 0) currentIndex = safeIndex - 1
               } else {
-                if (safeIndex < items.lastIndex) currentIndex = safeIndex + 1 else onBack()
+                if (safeIndex < items.lastIndex) currentIndex = safeIndex + 1 else safeExit()
               }
             },
           )
@@ -286,7 +292,7 @@ fun StatusViewerScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp),
           ) {
-            CircularProgressIndicator(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(44.dp))
+            CrispCircleSpinner(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(44.dp))
             Text(
               text = stringResource(R.string.status_downloading_media),
               style = MaterialTheme.typography.bodyMedium,
@@ -330,7 +336,7 @@ fun StatusViewerScreen(
                 verticalArrangement = Arrangement.Center,
                 modifier = Modifier.fillMaxSize(),
               ) {
-                CircularProgressIndicator(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(42.dp))
+                CrispCircleSpinner(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(42.dp))
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(
                   text = stringResource(R.string.status_downloading_media),
@@ -374,9 +380,11 @@ fun StatusViewerScreen(
             }
           } else {
             val playUrl = if (retryNonce > 0) "$mediaUrl&r=$retryNonce" else mediaUrl
-            StatusTextureVideoPlayer(
+            CachedVideoTexturePlayer(
               url = playUrl,
               paused = isPaused || isTypingReply || replyText.isNotBlank() || showDeleteDialog,
+              looping = false,
+              onDownloadProgress = { videoDownloadProgress = it },
               onPrepared = { durationMs ->
                 isVideoBuffering = false
                 if (durationMs > 1000L) mediaDurationMs = durationMs
@@ -387,7 +395,7 @@ fun StatusViewerScreen(
                 videoError = true
               },
               onCompleted = {
-                if (safeIndex < items.lastIndex) currentIndex = safeIndex + 1 else onBack()
+                if (safeIndex < items.lastIndex) currentIndex = safeIndex + 1 else safeExit()
               },
               modifier = Modifier.fillMaxSize(),
             )
@@ -395,13 +403,37 @@ fun StatusViewerScreen(
               Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.padding(horizontal = 40.dp),
               ) {
-                CircularProgressIndicator(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(44.dp))
-                Text(
-                  text = stringResource(R.string.status_downloading_media),
-                  style = MaterialTheme.typography.bodySmall,
-                  color = Color.White.copy(alpha = 0.85f),
-                )
+                if (videoDownloadProgress in 0.01f..0.99f) {
+                  CircularProgressIndicator(
+                    progress = { videoDownloadProgress },
+                    color = Color.White,
+                    trackColor = Color.White.copy(alpha = 0.28f),
+                    strokeWidth = 3.dp,
+                    modifier = Modifier.size(46.dp),
+                  )
+                  LinearProgressIndicator(
+                    progress = { videoDownloadProgress },
+                    color = Color.White,
+                    trackColor = Color.White.copy(alpha = 0.25f),
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .clip(RoundedCornerShape(4.dp)),
+                  )
+                  Text(
+                    text = "${stringResource(R.string.status_downloading_media)} ${(videoDownloadProgress * 100).toInt()}%",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.White.copy(alpha = 0.9f),
+                  )
+                } else {
+                  CrispCircleSpinner(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(44.dp))
+                  Text(
+                    text = stringResource(R.string.status_downloading_media),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.White.copy(alpha = 0.85f),
+                  )
+                }
               }
             }
           }
@@ -531,7 +563,7 @@ fun StatusViewerScreen(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        IconButton(onClick = onBack, modifier = Modifier.testTag("status_viewer_back_button")) {
+        IconButton(onClick = safeExit, modifier = Modifier.testTag("status_viewer_back_button")) {
           Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.action_back), tint = Color.White)
         }
         UserAvatar(
@@ -612,6 +644,7 @@ fun StatusViewerScreen(
             },
             placeholder = { Text(stringResource(R.string.status_reply_hint), color = Color.White.copy(alpha = 0.72f)) },
             singleLine = true,
+            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
             shape = RoundedCornerShape(26.dp),
             colors = OutlinedTextFieldDefaults.colors(
               focusedContainerColor = Color.Black.copy(alpha = 0.45f),
@@ -651,130 +684,4 @@ fun StatusViewerScreen(
       }
     }
   }
-}
-
-@Composable
-private fun SubcomposeAsyncImageContentCompat(painter: androidx.compose.ui.graphics.painter.Painter) {
-  androidx.compose.foundation.Image(
-    painter = painter,
-    contentDescription = null,
-    contentScale = ContentScale.Fit,
-    modifier = Modifier.fillMaxSize(),
-  )
-}
-
-@Composable
-private fun StatusTextureVideoPlayer(
-  url: String,
-  paused: Boolean,
-  onPrepared: (Long) -> Unit,
-  onBufferingChanged: (Boolean) -> Unit,
-  onError: () -> Unit,
-  onCompleted: () -> Unit,
-  modifier: Modifier = Modifier,
-) {
-  var player by remember(url) { mutableStateOf<MediaPlayer?>(null) }
-
-  LaunchedEffect(paused, player) {
-    val mp = player ?: return@LaunchedEffect
-    runCatching {
-      if (paused && mp.isPlaying) mp.pause()
-      else if (!paused && !mp.isPlaying) mp.start()
-    }
-  }
-
-  DisposableEffect(url) {
-    onDispose {
-      runCatching { player?.stop() }
-      runCatching { player?.release() }
-      player = null
-    }
-  }
-
-  AndroidView(
-    factory = { ctx ->
-      TextureView(ctx).apply {
-        val textureView = this
-        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-          override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-            onBufferingChanged(true)
-            runCatching {
-              val mp = MediaPlayer().apply {
-                setAudioAttributes(
-                  AudioAttributes.Builder()
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .build()
-                )
-                setDataSource(url)
-                setSurface(AndroidSurface(st))
-                isLooping = false
-                setOnVideoSizeChangedListener { _, vw, vh ->
-                  applyCenterFitTransform(textureView, vw, vh)
-                }
-                setOnInfoListener { _, what, _ ->
-                  when (what) {
-                    MediaPlayer.MEDIA_INFO_BUFFERING_START -> onBufferingChanged(true)
-                    MediaPlayer.MEDIA_INFO_BUFFERING_END,
-                    MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> onBufferingChanged(false)
-                  }
-                  false
-                }
-                setOnPreparedListener { ready ->
-                  onPrepared(ready.duration.toLong())
-                  if (!paused) ready.start()
-                }
-                setOnCompletionListener { onCompleted() }
-                setOnErrorListener { _, _, _ ->
-                  onError()
-                  true
-                }
-                prepareAsync()
-              }
-              player = mp
-            }.onFailure {
-              onError()
-            }
-          }
-
-          override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
-            val mp = player ?: return
-            if (mp.videoWidth > 0 && mp.videoHeight > 0) {
-              applyCenterFitTransform(textureView, mp.videoWidth, mp.videoHeight)
-            }
-          }
-
-          override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-            runCatching { player?.stop() }
-            runCatching { player?.release() }
-            player = null
-            return true
-          }
-
-          override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
-        }
-      }
-    },
-    modifier = modifier,
-  )
-}
-
-private fun applyCenterFitTransform(view: TextureView, videoWidth: Int, videoHeight: Int) {
-  val viewWidth = view.width.toFloat()
-  val viewHeight = view.height.toFloat()
-  if (viewWidth <= 0f || viewHeight <= 0f || videoWidth <= 0 || videoHeight <= 0) return
-  val videoAspect = videoWidth.toFloat() / videoHeight.toFloat()
-  val viewAspect = viewWidth / viewHeight
-  val scaleX: Float
-  val scaleY: Float
-  if (videoAspect > viewAspect) {
-    scaleX = 1f
-    scaleY = viewAspect / videoAspect
-  } else {
-    scaleX = videoAspect / viewAspect
-    scaleY = 1f
-  }
-  val matrix = Matrix()
-  matrix.setScale(scaleX, scaleY, viewWidth / 2f, viewHeight / 2f)
-  view.setTransform(matrix)
 }
