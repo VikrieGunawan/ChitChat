@@ -5,15 +5,9 @@ import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.media.AudioAttributes
 import android.media.MediaPlayer
+import android.util.Log
 import android.view.Surface as AndroidSurface
 import android.view.TextureView
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -24,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.runtime.Composable
@@ -33,19 +28,17 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -53,7 +46,6 @@ import androidx.compose.ui.window.DialogProperties
 import coil.compose.SubcomposeAsyncImage
 import com.example.R
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
@@ -71,39 +63,7 @@ private val videoHttpClient: OkHttpClient by lazy {
     .build()
 }
 
-@Composable
-fun CrispCircleSpinner(
-  color: Color = Color.White,
-  strokeWidth: Dp = 2.5.dp,
-  modifier: Modifier = Modifier.size(22.dp),
-) {
-  val transition = rememberInfiniteTransition(label = "crisp_spinner")
-  val angle by transition.animateFloat(
-    initialValue = 0f,
-    targetValue = 360f,
-    animationSpec = infiniteRepeatable(
-      animation = tween(durationMillis = 850, easing = LinearEasing),
-      repeatMode = RepeatMode.Restart,
-    ),
-    label = "spinner_angle",
-  )
-  Canvas(modifier = modifier) {
-    drawArc(
-      color = color.copy(alpha = 0.25f),
-      startAngle = 0f,
-      sweepAngle = 360f,
-      useCenter = false,
-      style = Stroke(width = strokeWidth.toPx(), cap = StrokeCap.Round),
-    )
-    drawArc(
-      color = color,
-      startAngle = angle,
-      sweepAngle = 100f,
-      useCenter = false,
-      style = Stroke(width = strokeWidth.toPx(), cap = StrokeCap.Round),
-    )
-  }
-}
+private const val VIDEO_TAG = "ChitChatVideo"
 
 @Composable
 fun FullscreenImageViewerDialog(
@@ -158,7 +118,12 @@ fun FullscreenImageViewerDialog(
         contentScale = ContentScale.Fit,
         loading = {
           Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            CrispCircleSpinner(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(38.dp))
+            CircularProgressIndicator(
+              color = Color.White,
+              trackColor = Color.Transparent,
+              strokeWidth = 3.dp,
+              modifier = Modifier.size(38.dp),
+            )
           }
         },
         modifier = Modifier
@@ -190,25 +155,40 @@ fun FullscreenImageViewerDialog(
 suspend fun downloadVideoToCache(
   context: Context,
   url: String,
+  forceRefresh: Boolean = false,
   onProgress: (Float) -> Unit,
 ): Result<File> = withContext(Dispatchers.IO) {
   runCatching {
     val dir = File(context.cacheDir, "chitchat_videos").apply { mkdirs() }
-    val cleanKey = url.substringBefore("&r=")
+    val cleanKey = url.substringBefore("&r=").substringBefore("?r=")
     val hash = MessageDigest.getInstance("SHA-256")
       .digest(cleanKey.toByteArray(Charsets.UTF_8))
       .joinToString("") { "%02x".format(it) }
       .take(24)
     val target = File(dir, "$hash.mp4")
-    if (target.exists() && target.length() > 1024L) {
+    val shouldRefresh = forceRefresh || url.contains("&r=")
+    if (!shouldRefresh && target.exists() && target.length() > 1024L) {
+      Log.d(VIDEO_TAG, "Using cached video ${target.name} (${target.length()} bytes)")
       onProgress(1f)
       return@runCatching target
     }
+    if (shouldRefresh && target.exists()) {
+      target.delete()
+    }
     val tmp = File(dir, "$hash.tmp")
-    val request = Request.Builder().url(url).build()
+    val request = Request.Builder()
+      .url(url)
+      .header("ngrok-skip-browser-warning", "1")
+      .build()
     videoHttpClient.newCall(request).execute().use { response ->
+      val contentType = response.header("Content-Type").orEmpty().lowercase()
+      Log.d(VIDEO_TAG, "HTTP ${response.code} ct=$contentType len=${response.body?.contentLength()} url=${cleanKey.take(100)}")
       if (!response.isSuccessful) {
-        throw IllegalStateException("Video HTTP ${response.code}")
+        val errText = runCatching { response.body?.string()?.take(120) }.getOrNull().orEmpty()
+        throw IllegalStateException("HTTP ${response.code}${if (errText.isNotBlank()) ": $errText" else ""}")
+      }
+      if (contentType.contains("text/html") || contentType.contains("application/json")) {
+        throw IllegalStateException("Invalid response type: $contentType")
       }
       val body = response.body ?: throw IllegalStateException("Empty video response")
       val total = body.contentLength()
@@ -231,15 +211,18 @@ suspend fun downloadVideoToCache(
     }
     if (tmp.length() <= 1024L) {
       tmp.delete()
-      throw IllegalStateException("Downloaded video file is empty")
+      throw IllegalStateException("Downloaded video file is empty (${tmp.length()}B)")
     }
     if (target.exists()) target.delete()
     if (!tmp.renameTo(target)) {
       tmp.copyTo(target, overwrite = true)
       tmp.delete()
     }
+    Log.d(VIDEO_TAG, "Downloaded video ${target.name} (${target.length()} bytes)")
     onProgress(1f)
     target
+  }.onFailure { err ->
+    Log.e(VIDEO_TAG, "downloadVideoToCache failed: ${err.message}", err)
   }
 }
 
@@ -251,13 +234,15 @@ fun CachedVideoTexturePlayer(
   onDownloadProgress: (Float) -> Unit = {},
   onBufferingChanged: (Boolean) -> Unit = {},
   onPrepared: (Long) -> Unit = {},
-  onError: () -> Unit = {},
+  onError: (String) -> Unit = {},
   onCompleted: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
+  val currentPaused by rememberUpdatedState(paused)
   var localFile by remember(url) { mutableStateOf<File?>(null) }
   var player by remember(url) { mutableStateOf<MediaPlayer?>(null) }
+  var surfaceRef by remember(url) { mutableStateOf<AndroidSurface?>(null) }
   var surfaceTextureReady by remember(url) { mutableStateOf<SurfaceTexture?>(null) }
   var textureViewRef by remember(url) { mutableStateOf<TextureView?>(null) }
 
@@ -269,9 +254,9 @@ fun CachedVideoTexturePlayer(
     }
     result
       .onSuccess { file -> localFile = file }
-      .onFailure {
+      .onFailure { err ->
         onBufferingChanged(false)
-        onError()
+        onError(err.message ?: "Download failed")
       }
   }
 
@@ -289,38 +274,44 @@ fun CachedVideoTexturePlayer(
     val tv = textureViewRef ?: return@LaunchedEffect
     if (player != null) return@LaunchedEffect
     runCatching {
-      FileInputStream(file).use { fis ->
-        val mp = MediaPlayer().apply {
-          setAudioAttributes(
-            AudioAttributes.Builder()
-              .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-              .setUsage(AudioAttributes.USAGE_MEDIA)
-              .build()
-          )
-          setDataSource(fis.fd)
-          setSurface(AndroidSurface(st))
-          isLooping = looping
-          setOnVideoSizeChangedListener { _, vw, vh ->
-            applyVideoCenterFit(tv, vw, vh)
-          }
-          setOnPreparedListener { ready ->
-            onBufferingChanged(false)
-            onPrepared(ready.duration.toLong())
-            if (!paused) ready.start()
-          }
-          setOnCompletionListener { onCompleted() }
-          setOnErrorListener { _, _, _ ->
-            onBufferingChanged(false)
-            onError()
-            true
-          }
-          prepareAsync()
+      val androidSurface = AndroidSurface(st)
+      surfaceRef = androidSurface
+      val mp = MediaPlayer().apply {
+        setAudioAttributes(
+          AudioAttributes.Builder()
+            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .build()
+        )
+        setDataSource(file.absolutePath)
+        setSurface(androidSurface)
+        isLooping = looping
+        setOnVideoSizeChangedListener { _, vw, vh ->
+          applyVideoCenterFit(tv, vw, vh)
         }
-        player = mp
+        setOnPreparedListener { ready ->
+          onBufferingChanged(false)
+          onPrepared(ready.duration.toLong())
+          if (!currentPaused) ready.start()
+        }
+        setOnCompletionListener { onCompleted() }
+        setOnErrorListener { _, what, extra ->
+          val reason = "MediaPlayer error ($what, $extra)"
+          Log.e(VIDEO_TAG, "$reason file=${file.name} size=${file.length()}")
+          runCatching { file.delete() }
+          onBufferingChanged(false)
+          onError(reason)
+          true
+        }
+        prepareAsync()
       }
-    }.onFailure {
+      player = mp
+    }.onFailure { err ->
+      val reason = err.message ?: "Player init failed"
+      Log.e(VIDEO_TAG, "MediaPlayer init failed for ${file.name}: $reason", err)
+      runCatching { file.delete() }
       onBufferingChanged(false)
-      onError()
+      onError(reason)
     }
   }
 
@@ -328,7 +319,9 @@ fun CachedVideoTexturePlayer(
     onDispose {
       runCatching { player?.stop() }
       runCatching { player?.release() }
+      runCatching { surfaceRef?.release() }
       player = null
+      surfaceRef = null
       surfaceTextureReady = null
       textureViewRef = null
     }
@@ -353,7 +346,9 @@ fun CachedVideoTexturePlayer(
           override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
             runCatching { player?.stop() }
             runCatching { player?.release() }
+            runCatching { surfaceRef?.release() }
             player = null
+            surfaceRef = null
             surfaceTextureReady = null
             return true
           }

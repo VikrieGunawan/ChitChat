@@ -1,9 +1,6 @@
 package com.example.bridge
 
-import android.content.Context
-import java.io.File
 import java.net.URLEncoder
-import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
@@ -476,7 +473,9 @@ class BridgeClient {
         "ws://" + config.normalizedUrl.removePrefix("http://").removePrefix("HTTP://")
     }
     val tokenQuery = if (config.apiToken.isNotBlank()) "?token=${encodeSegment(config.apiToken)}" else ""
-    val requestBuilder = Request.Builder().url("$wsBase/ws$tokenQuery")
+    val requestBuilder = Request.Builder()
+      .url("$wsBase/ws$tokenQuery")
+      .header("ngrok-skip-browser-warning", "1")
     if (config.apiToken.isNotBlank()) {
       requestBuilder.header("Authorization", "Bearer ${config.apiToken}")
     }
@@ -511,7 +510,9 @@ class BridgeClient {
       return@withContext Result.failure(IllegalStateException("Configure your WhatsApp bridge server URL first."))
     }
     runCatching {
-      val builder = Request.Builder().url("${config.normalizedUrl}$path")
+      val builder = Request.Builder()
+        .url("${config.normalizedUrl}$path")
+        .header("ngrok-skip-browser-warning", "1")
       if (config.apiToken.isNotBlank()) {
         builder.header("Authorization", "Bearer ${config.apiToken}")
       }

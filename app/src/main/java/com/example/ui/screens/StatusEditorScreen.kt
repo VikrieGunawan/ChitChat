@@ -55,10 +55,12 @@ import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -103,7 +105,6 @@ import com.example.bridge.InlineAudioPlayer
 import com.example.bridge.MediaIoHelper
 import com.example.bridge.PickedMediaPayload
 import com.example.bridge.VoiceNoteRecorder
-import com.example.ui.components.CrispCircleSpinner
 import com.example.ui.components.formatDuration
 import java.io.File
 import kotlinx.coroutines.delay
@@ -717,13 +718,24 @@ fun StatusEditorScreen(
               }
             }
           },
-          containerColor = if (canPost) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.25f),
+          containerColor = if (canPost || isPosting) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.25f),
           contentColor = Color.White,
           shape = CircleShape,
+          elevation = FloatingActionButtonDefaults.elevation(
+            defaultElevation = 0.dp,
+            pressedElevation = 0.dp,
+            focusedElevation = 0.dp,
+            hoveredElevation = 0.dp,
+          ),
           modifier = Modifier.testTag("post_story_button"),
         ) {
           if (isPosting) {
-            CrispCircleSpinner(color = Color.White, strokeWidth = 2.5.dp, modifier = Modifier.size(22.dp))
+            CircularProgressIndicator(
+              color = Color.White,
+              trackColor = Color.Transparent,
+              strokeWidth = 2.5.dp,
+              modifier = Modifier.size(22.dp),
+            )
           } else {
             Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = stringResource(R.string.updates_post_button))
           }

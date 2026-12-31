@@ -101,7 +101,6 @@ fun UserAvatar(
 @Composable
 fun ExpressiveLoadingBox(modifier: Modifier = Modifier) {
   val primary = MaterialTheme.colorScheme.primary
-  val container = MaterialTheme.colorScheme.primaryContainer
   val transition = rememberInfiniteTransition(label = "expressive_loader")
   val rotation by transition.animateFloat(
     initialValue = 0f,
@@ -126,25 +125,15 @@ fun ExpressiveLoadingBox(modifier: Modifier = Modifier) {
     modifier = modifier.fillMaxSize(),
     contentAlignment = Alignment.Center,
   ) {
-    Canvas(modifier = Modifier.size(44.dp)) {
+    Canvas(modifier = Modifier.size(34.dp)) {
       val s = size.minDimension * pulse
       val topLeft = Offset((size.width - s) / 2f, (size.height - s) / 2f)
       rotate(rotation) {
         drawRoundRect(
-          color = container,
+          color = primary,
           topLeft = topLeft,
           size = Size(s, s),
-          cornerRadius = CornerRadius(s * 0.34f, s * 0.34f),
-        )
-      }
-      val inner = s * 0.56f
-      val innerTopLeft = Offset((size.width - inner) / 2f, (size.height - inner) / 2f)
-      rotate(-rotation * 0.75f) {
-        drawRoundRect(
-          color = primary,
-          topLeft = innerTopLeft,
-          size = Size(inner, inner),
-          cornerRadius = CornerRadius(inner * 0.38f, inner * 0.38f),
+          cornerRadius = CornerRadius(s * 0.36f, s * 0.36f),
         )
       }
     }

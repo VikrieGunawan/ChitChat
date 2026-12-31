@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.StickyNote2
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -40,6 +41,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -51,6 +53,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -93,6 +96,8 @@ fun WaMediaContent(
       var videoBuffering by remember(fullMediaUrl) { mutableStateOf(true) }
       var videoProgress by remember(fullMediaUrl) { mutableFloatStateOf(0f) }
       var videoError by remember(fullMediaUrl) { mutableStateOf(false) }
+      var videoErrorDetail by remember(fullMediaUrl) { mutableStateOf("") }
+      var videoRetryNonce by remember(fullMediaUrl) { mutableIntStateOf(0) }
       Box(
         modifier = Modifier
           .fillMaxSize()
@@ -100,19 +105,52 @@ fun WaMediaContent(
         contentAlignment = Alignment.Center,
       ) {
         if (videoError) {
-          Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(horizontal = 24.dp),
+          ) {
             Icon(Icons.Rounded.BrokenImage, contentDescription = null, tint = Color.White.copy(alpha = 0.7f), modifier = Modifier.size(48.dp))
-            Text(stringResource(R.string.status_video_error), color = Color.White, style = MaterialTheme.typography.bodyMedium)
+            Text(stringResource(R.string.chat_video_error), color = Color.White, style = MaterialTheme.typography.bodyMedium)
+            if (videoErrorDetail.isNotBlank()) {
+              Text(
+                text = videoErrorDetail,
+                color = Color.White.copy(alpha = 0.72f),
+                style = MaterialTheme.typography.labelSmall,
+                textAlign = TextAlign.Center,
+              )
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            Button(
+              onClick = {
+                videoError = false
+                videoErrorDetail = ""
+                videoBuffering = true
+                videoRetryNonce += 1
+              },
+              shape = RoundedCornerShape(18.dp),
+            ) {
+              Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text(stringResource(R.string.action_retry))
+            }
           }
         } else {
+          val playUrl = if (videoRetryNonce > 0) {
+            val sep = if (fullMediaUrl.contains("?")) "&" else "?"
+            "${fullMediaUrl}${sep}r=$videoRetryNonce"
+          } else {
+            fullMediaUrl
+          }
           CachedVideoTexturePlayer(
-            url = fullMediaUrl,
+            url = playUrl,
             paused = false,
             looping = true,
             onDownloadProgress = { videoProgress = it },
             onBufferingChanged = { videoBuffering = it },
-            onError = {
+            onError = { reason ->
               videoBuffering = false
+              videoErrorDetail = reason
               videoError = true
             },
             modifier = Modifier.fillMaxSize(),
@@ -123,7 +161,7 @@ fun WaMediaContent(
                 CircularProgressIndicator(
                   progress = { videoProgress },
                   color = Color.White,
-                  trackColor = Color.White.copy(alpha = 0.28f),
+                  trackColor = Color.Transparent,
                   strokeWidth = 3.dp,
                   modifier = Modifier.size(44.dp),
                 )
@@ -133,7 +171,12 @@ fun WaMediaContent(
                   style = MaterialTheme.typography.labelMedium,
                 )
               } else {
-                CrispCircleSpinner(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(44.dp))
+                CircularProgressIndicator(
+                  color = Color.White,
+                  trackColor = Color.Transparent,
+                  strokeWidth = 3.dp,
+                  modifier = Modifier.size(44.dp),
+                )
               }
             }
           }
@@ -412,7 +455,12 @@ fun WaMediaContent(
           ) {
             Box(contentAlignment = Alignment.Center) {
               when {
-                isDownloading -> CrispCircleSpinner(color = textColor, strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
+                isDownloading -> CircularProgressIndicator(
+                  color = textColor,
+                  trackColor = Color.Transparent,
+                  strokeWidth = 2.dp,
+                  modifier = Modifier.size(20.dp),
+                )
                 needsDownload -> Icon(Icons.Rounded.Download, contentDescription = stringResource(R.string.media_tap_download), tint = textColor, modifier = Modifier.size(22.dp))
                 else -> Icon(
                   imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,

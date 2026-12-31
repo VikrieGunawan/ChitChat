@@ -87,7 +87,6 @@ import com.example.bridge.InlineAudioPlayer
 import com.example.bridge.WaStatus
 import com.example.bridge.WaStatusGroup
 import com.example.ui.components.CachedVideoTexturePlayer
-import com.example.ui.components.CrispCircleSpinner
 import com.example.ui.components.UserAvatar
 import com.example.ui.components.formatDuration
 import com.example.ui.components.formatMillisRelativeTime
@@ -155,6 +154,7 @@ fun StatusViewerScreen(
   var isVideoBuffering by remember(status.id) { mutableStateOf(status.mediaType == "video") }
   var videoDownloadProgress by remember(status.id) { mutableFloatStateOf(0f) }
   var videoError by remember(status.id) { mutableStateOf(false) }
+  var videoErrorDetail by remember(status.id) { mutableStateOf("") }
   var audioPlaying by remember(status.id) { mutableStateOf(false) }
   var replyText by remember(status.id) { mutableStateOf("") }
   var isTypingReply by remember { mutableStateOf(false) }
@@ -167,6 +167,7 @@ fun StatusViewerScreen(
     audioPlayer.stop()
     audioPlaying = false
     videoError = false
+    videoErrorDetail = ""
     mediaDownloadFailed = false
     mediaDurationMs = when (status.mediaType) {
       "video", "voice", "audio" -> if (status.durationSeconds > 0) status.durationSeconds * 1000L else 15_000L
@@ -292,7 +293,12 @@ fun StatusViewerScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp),
           ) {
-            CrispCircleSpinner(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(44.dp))
+            CircularProgressIndicator(
+              color = Color.White,
+              trackColor = Color.Transparent,
+              strokeWidth = 3.dp,
+              modifier = Modifier.size(44.dp),
+            )
             Text(
               text = stringResource(R.string.status_downloading_media),
               style = MaterialTheme.typography.bodyMedium,
@@ -336,7 +342,12 @@ fun StatusViewerScreen(
                 verticalArrangement = Arrangement.Center,
                 modifier = Modifier.fillMaxSize(),
               ) {
-                CrispCircleSpinner(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(42.dp))
+                CircularProgressIndicator(
+                  color = Color.White,
+                  trackColor = Color.Transparent,
+                  strokeWidth = 3.dp,
+                  modifier = Modifier.size(42.dp),
+                )
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(
                   text = stringResource(R.string.status_downloading_media),
@@ -365,11 +376,24 @@ fun StatusViewerScreen(
         }
         status.mediaType == "video" && !mediaUrl.isNullOrBlank() -> {
           if (videoError) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+              horizontalAlignment = Alignment.CenterHorizontally,
+              verticalArrangement = Arrangement.spacedBy(10.dp),
+              modifier = Modifier.padding(horizontal = 24.dp),
+            ) {
               Icon(Icons.Rounded.BrokenImage, contentDescription = null, tint = Color.White.copy(alpha = 0.7f), modifier = Modifier.size(48.dp))
               Text(stringResource(R.string.status_video_error), color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.bodyMedium)
+              if (videoErrorDetail.isNotBlank()) {
+                Text(
+                  text = videoErrorDetail,
+                  color = Color.White.copy(alpha = 0.7f),
+                  style = MaterialTheme.typography.labelSmall,
+                  textAlign = TextAlign.Center,
+                )
+              }
               Button(onClick = {
                 videoError = false
+                videoErrorDetail = ""
                 isVideoBuffering = true
                 retryNonce += 1
               }) {
@@ -379,7 +403,12 @@ fun StatusViewerScreen(
               }
             }
           } else {
-            val playUrl = if (retryNonce > 0) "$mediaUrl&r=$retryNonce" else mediaUrl
+            val playUrl = if (retryNonce > 0) {
+              val sep = if (mediaUrl.contains("?")) "&" else "?"
+              "${mediaUrl}${sep}r=$retryNonce"
+            } else {
+              mediaUrl
+            }
             CachedVideoTexturePlayer(
               url = playUrl,
               paused = isPaused || isTypingReply || replyText.isNotBlank() || showDeleteDialog,
@@ -390,8 +419,9 @@ fun StatusViewerScreen(
                 if (durationMs > 1000L) mediaDurationMs = durationMs
               },
               onBufferingChanged = { isVideoBuffering = it },
-              onError = {
+              onError = { reason ->
                 isVideoBuffering = false
+                videoErrorDetail = reason
                 videoError = true
               },
               onCompleted = {
@@ -409,7 +439,7 @@ fun StatusViewerScreen(
                   CircularProgressIndicator(
                     progress = { videoDownloadProgress },
                     color = Color.White,
-                    trackColor = Color.White.copy(alpha = 0.28f),
+                    trackColor = Color.Transparent,
                     strokeWidth = 3.dp,
                     modifier = Modifier.size(46.dp),
                   )
@@ -427,7 +457,12 @@ fun StatusViewerScreen(
                     color = Color.White.copy(alpha = 0.9f),
                   )
                 } else {
-                  CrispCircleSpinner(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(44.dp))
+                  CircularProgressIndicator(
+                    color = Color.White,
+                    trackColor = Color.Transparent,
+                    strokeWidth = 3.dp,
+                    modifier = Modifier.size(44.dp),
+                  )
                   Text(
                     text = stringResource(R.string.status_downloading_media),
                     style = MaterialTheme.typography.bodySmall,

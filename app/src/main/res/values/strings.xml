@@ -206,6 +206,7 @@
     <string name="status_text_hint">Type a status</string>
     <string name="status_reply_hint">Reply to status...</string>
     <string name="status_video_error">Unable to play video status</string>
+    <string name="chat_video_error">Unable to play video</string>
     <string name="status_add_another">Add status</string>
     <string name="status_font_style">Style</string>
     <string name="status_voice_tap_record">Tap to record (max 30s)</string>

@@ -21,6 +21,25 @@ import makeWASocket, {
   useMultiFileAuthState,
 } from "@whiskeysockets/baileys";
 
+const recentLogs = [];
+const MAX_LOGS = 250;
+function pushLog(level, args) {
+  const text = args
+    .map((a) => {
+      if (typeof a === "string") return a;
+      try { return JSON.stringify(a); } catch { return String(a); }
+    })
+    .join(" ");
+  recentLogs.push({ ts: Date.now(), level, text: text.slice(0, 600) });
+  if (recentLogs.length > MAX_LOGS) recentLogs.splice(0, recentLogs.length - MAX_LOGS);
+}
+const origLog = console.log.bind(console);
+const origWarn = console.warn.bind(console);
+const origError = console.error.bind(console);
+console.log = (...args) => { pushLog("info", args); origLog(...args); };
+console.warn = (...args) => { pushLog("warn", args); origWarn(...args); };
+console.error = (...args) => { pushLog("error", args); origError(...args); };
+
 process.on("unhandledRejection", (reason) => {
   const msg = reason?.message || String(reason || "unknown");
   console.warn("Ignored unhandledRejection:", msg);
@@ -66,6 +85,10 @@ let startingSocket = false;
 let socketReadyWaiters = [];
 
 const rawMessages = new Map();
+const stickerRawMessages = new Map();
+const transcodeAttemptedIds = new Set();
+const typingClearTimers = new Map();
+const TYPING_TTL_MS = 4000;
 const avatarCache = new Map();
 const channelFetchCooldown = new Map();
 const channelLastError = new Map();
@@ -85,8 +108,20 @@ try {
   hasFfmpeg = false;
 }
 
-function storeRawMessage(msgId, jid, msg) {
+function storeRawMessage(msgId, jid, msg, isSticker = false) {
   if (!msgId || !msg) return;
+  if (isSticker) {
+    stickerRawMessages.set(msgId, msg);
+    if (jid) stickerRawMessages.set(`${jid}:${msgId}`, msg);
+    if (stickerRawMessages.size > 1500) {
+      let removed = 0;
+      for (const k of stickerRawMessages.keys()) {
+        stickerRawMessages.delete(k);
+        removed += 1;
+        if (removed >= 250) break;
+      }
+    }
+  }
   if (rawMessages.size > 4000) {
     let removed = 0;
     for (const k of rawMessages.keys()) {
@@ -97,6 +132,58 @@ function storeRawMessage(msgId, jid, msg) {
   }
   rawMessages.set(msgId, msg);
   if (jid) rawMessages.set(`${jid}:${msgId}`, msg);
+}
+
+function findRawMessage(msgId, jidHint) {
+  if (!msgId) return null;
+  const direct =
+    (jidHint ? stickerRawMessages.get(`${jidHint}:${msgId}`) : null) ||
+    stickerRawMessages.get(msgId) ||
+    (jidHint ? rawMessages.get(`${jidHint}:${msgId}`) : null) ||
+    rawMessages.get(`status@broadcast:${msgId}`) ||
+    rawMessages.get(msgId);
+  if (direct) return direct;
+  const suffix = `:${msgId}`;
+  for (const [k, v] of stickerRawMessages.entries()) {
+    if (k.endsWith(suffix)) return v;
+  }
+  for (const [k, v] of rawMessages.entries()) {
+    if (k.endsWith(suffix)) return v;
+  }
+  return null;
+}
+
+function setTypingState(jid, isTyping) {
+  if (!jid || isLidJid(jid)) return;
+  const prevTimer = typingClearTimers.get(jid);
+  if (prevTimer) {
+    clearTimeout(prevTimer);
+    typingClearTimers.delete(jid);
+  }
+  if (isTyping) {
+    store.typing.set(jid, Date.now());
+    const timer = setTimeout(() => {
+      typingClearTimers.delete(jid);
+      if (store.typing.has(jid)) {
+        store.typing.delete(jid);
+        broadcast("typing", { jid, typing: false });
+      }
+    }, TYPING_TTL_MS);
+    typingClearTimers.set(jid, timer);
+  } else {
+    store.typing.delete(jid);
+  }
+}
+
+function isDefaultWhatsAppBio(raw) {
+  const normalized = String(raw || "").trim().toLowerCase().replace(/\u2019/g, "'");
+  return (
+    !normalized ||
+    normalized === "hey there! i am using whatsapp." ||
+    normalized === "hey there! i'm using whatsapp." ||
+    normalized === "hey there! i am using whatsapp" ||
+    normalized === "hey there! i'm using whatsapp"
+  );
 }
 
 function runFfmpeg(args, timeoutMs = 45_000) {
@@ -142,13 +229,20 @@ function parseMuteState(rawMute) {
 }
 
 async function ensureAndroidPlayableMp4(filePath, mediaId) {
-  if (!hasFfmpeg || !filePath || !fs.existsSync(filePath)) return filePath;
+  if (!filePath || !fs.existsSync(filePath)) return filePath;
+  if (!hasFfmpeg) {
+    console.warn(`ffmpeg not installed — serving raw video for ${mediaId}`);
+    return filePath;
+  }
   const dir = path.dirname(filePath);
   const targetPath = path.join(dir, `${safeId(mediaId)}_playable.mp4`);
+  const tmpPath = path.join(dir, `${safeId(mediaId)}_playable.tmp.mp4`);
   if (fs.existsSync(targetPath) && fs.statSync(targetPath).size > 1024) {
     return targetPath;
   }
+  try { fs.rmSync(tmpPath, { force: true }); } catch {}
   try {
+    console.log(`Transcoding video ${mediaId} for Android playback...`);
     await runFfmpeg([
       "-y",
       "-i", filePath,
@@ -161,26 +255,32 @@ async function ensureAndroidPlayableMp4(filePath, mediaId) {
       "-b:a", "96k",
       "-ac", "2",
       "-movflags", "+faststart",
-      targetPath,
-    ], 60_000);
-    if (fs.existsSync(targetPath) && fs.statSync(targetPath).size > 1024) {
+      tmpPath,
+    ], 120_000);
+    if (fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 1024) {
+      fs.renameSync(tmpPath, targetPath);
+      console.log(`Transcoded video ${mediaId}: ${fs.statSync(targetPath).size} bytes`);
       return targetPath;
     }
   } catch (err) {
     console.warn(`Video transcode fallback for ${mediaId}:`, err?.message || err);
+    try { fs.rmSync(tmpPath, { force: true }); } catch {}
     try {
       await runFfmpeg([
         "-y",
         "-i", filePath,
         "-c", "copy",
         "-movflags", "+faststart",
-        targetPath,
-      ], 20_000);
-      if (fs.existsSync(targetPath) && fs.statSync(targetPath).size > 1024) {
+        tmpPath,
+      ], 30_000);
+      if (fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 1024) {
+        fs.renameSync(tmpPath, targetPath);
+        console.log(`Faststart copy video ${mediaId}: ${fs.statSync(targetPath).size} bytes`);
         return targetPath;
       }
-    } catch {
-      try { fs.rmSync(targetPath, { force: true }); } catch {}
+    } catch (copyErr) {
+      console.warn(`Video faststart copy failed for ${mediaId}:`, copyErr?.message || copyErr);
+      try { fs.rmSync(tmpPath, { force: true }); } catch {}
     }
   }
   return filePath;
@@ -560,8 +660,13 @@ function serverStatusPayload() {
     callsCount: store.calls.length,
     contactsCount: buildDeduplicatedContacts().length,
     stickersCount: store.stickers.size,
+    hasFfmpeg,
   };
 }
+
+app.get("/api/logs", requireAuth, (_req, res) => {
+  res.json({ hasFfmpeg, logs: recentLogs });
+});
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: "/ws" });
@@ -859,20 +964,34 @@ async function saveBufferMedia(id, buffer, mimetype, mediaType) {
   return info;
 }
 
-async function ensureMediaFile(mediaId, jidHint) {
+async function ensureMediaFile(mediaId, jidHint, { force = false } = {}) {
   const cached = store.mediaFiles.get(mediaId);
-  if (cached?.path && fs.existsSync(cached.path) && fs.statSync(cached.path).size > 0) return cached;
+  if (!force && cached?.path && fs.existsSync(cached.path) && fs.statSync(cached.path).size > 0) {
+    const isVideo = String(cached.mimetype || "").startsWith("video/") || store.statuses.get(mediaId)?.mediaType === "video";
+    if (isVideo && hasFfmpeg && !cached.path.endsWith("_playable.mp4") && !transcodeAttemptedIds.has(mediaId)) {
+      transcodeAttemptedIds.add(mediaId);
+      const playablePath = await ensureAndroidPlayableMp4(cached.path, mediaId);
+      if (playablePath !== cached.path && fs.existsSync(playablePath)) {
+        const stat = fs.statSync(playablePath);
+        const updated = { path: playablePath, mimetype: "video/mp4", size: stat.size };
+        store.mediaFiles.set(mediaId, updated);
+        scheduleSave();
+        return updated;
+      }
+    }
+    return cached;
+  }
 
   const flightKey = mediaId;
   if (mediaDownloadsInFlight.has(flightKey)) {
     return mediaDownloadsInFlight.get(flightKey);
   }
 
-  const rawMsg =
-    (jidHint ? rawMessages.get(`${jidHint}:${mediaId}`) : null) ||
-    rawMessages.get(`status@broadcast:${mediaId}`) ||
-    rawMessages.get(mediaId);
-  if (!rawMsg || !sock) return null;
+  const rawMsg = findRawMessage(mediaId, jidHint);
+  if (!rawMsg || !sock) {
+    console.warn(`ensureMediaFile miss for ${mediaId} (jid=${jidHint || "none"}): hasRaw=${Boolean(rawMsg)} hasSock=${Boolean(sock)}`);
+    return null;
+  }
   const parsed = extractMediaAndText(rawMsg.message);
   if (!parsed.hasMedia) return null;
 
@@ -891,6 +1010,7 @@ async function ensureMediaFile(mediaId, jidHint) {
       if (!buffer || buffer.length === 0) return null;
       let info = await saveBufferMedia(mediaId, buffer, parsed.mimetype, parsed.mediaType);
       if (parsed.mediaType === "video") {
+        transcodeAttemptedIds.add(mediaId);
         const playablePath = await ensureAndroidPlayableMp4(info.path, mediaId);
         if (playablePath !== info.path && fs.existsSync(playablePath)) {
           const stat = fs.statSync(playablePath);
@@ -1209,7 +1329,7 @@ function buildDeduplicatedChats() {
     const effectiveTs = Math.max(Number(chat.lastMessageAt || 0), Number(latestMsg?.timestamp || 0));
     const existing = merged.get(key);
     const pres = store.presence.get(canonJid);
-    const isTyping = now - (store.typing.get(canonJid) || 0) < 12000;
+    const isTyping = now - (store.typing.get(canonJid) || 0) < TYPING_TTL_MS;
     const isOnline = Boolean(pres?.online && now - (pres?.updatedAt || 0) < 180_000);
     const normalized = {
       ...chat,
@@ -1430,7 +1550,7 @@ function recordMessage(msg, { isHistory = false } = {}) {
   if (isStarred) store.starredMessageIds.add(starKey);
 
   if (parsed.hasMedia) {
-    storeRawMessage(msgId, jid, msg);
+    storeRawMessage(msgId, jid, msg, parsed.mediaType === "sticker");
     if (parsed.mediaType === "sticker" && jid !== "status@broadcast" && isStarred) {
       void cacheStickerFromMessage(msgId, jid, msg, parsed, fromMe);
     }
@@ -1605,7 +1725,7 @@ function enrichChatSnapshot(chat) {
     ...chat,
     jid: canonJid,
     avatarUrl: avatarEndpoint(canonJid),
-    typing: now - (store.typing.get(canonJid) || 0) < 12000,
+    typing: now - (store.typing.get(canonJid) || 0) < TYPING_TTL_MS,
     online: Boolean(pres?.online && now - (pres?.updatedAt || 0) < 180_000),
     lastSeen: Number(pres?.lastSeen || 0),
   };
@@ -1940,9 +2060,20 @@ async function startSocket({ resetAuth = false } = {}) {
         };
         if (isGroupJid(jid) && ch.name) prev.name = ch.name;
         else if (!isGroupJid(jid)) prev.name = displayNameForJid(jid, ch.name || "", { allowFallback: true });
-        if (typeof ch.unreadCount === "number" && ch.unreadCount >= 0) {
-          if (ch.unreadCount > 0 || Date.now() - (lastLocalReadAt.get(jid) || 0) < 30_000 || lastServerUnreadAt.has(jid)) {
-            prev.unreadCount = ch.unreadCount;
+        const incomingUnread = toNumericLong(ch.unreadCount);
+        if (incomingUnread !== null && incomingUnread >= 0) {
+          const prevUnread = Number(prev.unreadCount || 0);
+          if (incomingUnread === 0) {
+            if (prevUnread > 0 && Date.now() - (lastLocalReadAt.get(jid) || 0) < 30_000) {
+              prev.unreadCount = 0;
+            } else if (!lastServerUnreadAt.has(jid)) {
+              prev.unreadCount = 0;
+            }
+          } else {
+            prev.unreadCount = Math.max(prevUnread, incomingUnread);
+          }
+          if (prev.unreadCount !== prevUnread) {
+            console.log(`Unread upsert ${jid}: ${prevUnread} -> ${prev.unreadCount} (raw=${incomingUnread})`);
           }
           lastServerUnreadAt.set(jid, Date.now());
         }
@@ -1964,8 +2095,17 @@ async function startSocket({ resetAuth = false } = {}) {
         const jid = resolveCanonicalJid(ch?.id || "");
         if (!jid || isLidJid(jid) || !store.chats.has(jid)) continue;
         const prev = store.chats.get(jid);
-        if (typeof ch.unreadCount === "number" && ch.unreadCount >= 0) {
-          prev.unreadCount = ch.unreadCount;
+        const incomingUnread = toNumericLong(ch.unreadCount);
+        if (incomingUnread !== null && incomingUnread >= 0) {
+          const prevUnread = Number(prev.unreadCount || 0);
+          if (incomingUnread === 0) {
+            prev.unreadCount = 0;
+          } else {
+            prev.unreadCount = Math.max(prevUnread, incomingUnread);
+          }
+          if (prev.unreadCount !== prevUnread) {
+            console.log(`Unread update ${jid}: ${prevUnread} -> ${prev.unreadCount} (raw=${incomingUnread})`);
+          }
           lastServerUnreadAt.set(jid, Date.now());
         }
         if (typeof ch.archived === "boolean") prev.archived = ch.archived;
@@ -2011,11 +2151,18 @@ async function startSocket({ resetAuth = false } = {}) {
         const name = isGroupJid(jid)
           ? (ch.name || prev?.name || "WhatsApp Group")
           : displayNameForJid(jid, ch.name || "", { allowFallback: true });
-        const incomingUnread = typeof ch.unreadCount === "number" && ch.unreadCount >= 0 ? ch.unreadCount : null;
+        const parsedUnread = toNumericLong(ch.unreadCount);
+        const incomingUnread = parsedUnread !== null && parsedUnread >= 0 ? parsedUnread : null;
+        const prevUnread = Number(prev?.unreadCount || 0);
         const resolvedUnread = incomingUnread === null
-          ? (prev?.unreadCount || 0)
-          : incomingUnread;
-        if (incomingUnread !== null) lastServerUnreadAt.set(jid, Date.now());
+          ? prevUnread
+          : (incomingUnread > 0 ? Math.max(prevUnread, incomingUnread) : prevUnread);
+        if (incomingUnread !== null) {
+          if (resolvedUnread !== prevUnread) {
+            console.log(`Unread history ${jid}: ${prevUnread} -> ${resolvedUnread} (raw=${incomingUnread})`);
+          }
+          lastServerUnreadAt.set(jid, Date.now());
+        }
         const parsedMute = parseMuteState(ch.muteEndTime ?? ch.mute);
         store.chats.set(jid, {
           jid,
@@ -2060,6 +2207,10 @@ async function startSocket({ resetAuth = false } = {}) {
         const saved = recordMessage(m, { isHistory: false });
         const rawJid = stripDevice(m.key?.remoteJid || "");
         const jid = rawJid === "status@broadcast" ? rawJid : resolveCanonicalJid(rawJid);
+        if (!m.key?.fromMe && jid && jid !== "status@broadcast" && !isLidJid(jid) && store.typing.has(jid)) {
+          setTypingState(jid, false);
+          broadcast("typing", { jid, typing: false });
+        }
         if (
           saved &&
           saved.__isNew &&
@@ -2131,7 +2282,20 @@ async function startSocket({ resetAuth = false } = {}) {
           continue;
         }
         const jid = resolveCanonicalJid(rawRemote);
-        if (!jid || !store.messages.has(jid)) continue;
+        if (!jid) continue;
+        if (typeof item.update?.starred === "boolean") {
+          const sk = `${jid}:${id}`;
+          console.log(`Star update received from WA: jid=${jid} id=${id} starred=${item.update.starred}`);
+          if (item.update.starred) {
+            store.starredMessageIds.add(sk);
+          } else {
+            store.starredMessageIds.delete(sk);
+          }
+        }
+        if (!store.messages.has(jid)) {
+          scheduleSave();
+          continue;
+        }
         const list = store.messages.get(jid);
         const found = list.find((m) => m.id === id);
         if (!found) continue;
@@ -2143,7 +2307,7 @@ async function startSocket({ resetAuth = false } = {}) {
           if (item.update.starred) {
             store.starredMessageIds.add(sk);
             if (found.mediaType === "sticker") {
-              const raw = rawMessages.get(sk) || rawMessages.get(id);
+              const raw = findRawMessage(id, jid);
               if (raw) void cacheStickerFromMessage(id, jid, raw, extractMediaAndText(raw.message), found.fromMe);
             }
           } else {
@@ -2215,8 +2379,7 @@ async function startSocket({ resetAuth = false } = {}) {
         updatedAt: Date.now(),
       };
       store.presence.set(cleanId, nextPres);
-      if (anyTyping) store.typing.set(cleanId, Date.now());
-      else store.typing.delete(cleanId);
+      setTypingState(cleanId, anyTyping);
       broadcast("presence", {
         jid: cleanId,
         typing: anyTyping,
@@ -2356,15 +2519,20 @@ app.get("/api/avatar/:jid", requireAuth, async (req, res) => {
 app.get("/api/media/:id", requireAuth, async (req, res) => {
   const id = decodeURIComponent(req.params.id);
   const rawJid = req.query.jid ? String(req.query.jid) : "";
+  const force = req.query.force === "1" || req.query.r !== undefined;
   const jidHint = rawJid === "status@broadcast" ? "status@broadcast" : (rawJid ? resolveCanonicalJid(rawJid) : null);
-  const info = await ensureMediaFile(id, jidHint);
+  const info = await ensureMediaFile(id, jidHint, { force });
   if (!info?.path || !fs.existsSync(info.path)) {
+    console.warn(`GET /api/media/${id} -> 404 (jid=${jidHint || "none"}, force=${force})`);
     return res.status(404).json({ error: "Media unavailable." });
   }
   const stat = fs.statSync(info.path);
   const total = stat.size;
   const mediaType = store.statuses.get(id)?.mediaType || "";
   const mime = cleanMimeForHttp(info.mimetype, mediaType);
+  if (mediaType === "video" || mime.startsWith("video/")) {
+    console.log(`GET /api/media/${id} -> 200 mime=${mime} size=${total} path=${path.basename(info.path)} range=${req.headers.range || "none"}`);
+  }
   res.setHeader("Content-Type", mime);
   res.setHeader("Accept-Ranges", "bytes");
   res.setHeader("Cache-Control", "public, max-age=86400");
@@ -2445,18 +2613,29 @@ app.delete("/api/stickers/:id", requireAuth, (req, res) => {
 });
 
 app.post("/api/stickers/sync", requireAuth, async (_req, res) => {
+  let totalMessages = 0;
+  let totalStickersInHistory = 0;
   let starredFound = 0;
+  let rawAvailable = 0;
+  let cachedStickersOnDisk = 0;
   let queued = 0;
   let downloaded = 0;
+  let downloadErrors = 0;
   const jobs = [];
   for (const [jid, list] of store.messages.entries()) {
     for (const msg of list) {
+      totalMessages += 1;
+      if (msg.mediaType === "sticker") {
+        totalStickersInHistory += 1;
+      }
       const sk = `${jid}:${msg.id}`;
       const isStarred = Boolean(msg.starred || store.starredMessageIds.has(sk));
       if (msg.mediaType === "sticker" && isStarred) {
         starredFound += 1;
-        const raw = rawMessages.get(sk) || rawMessages.get(msg.id);
+        const raw = findRawMessage(msg.id, jid);
         const cached = isMediaCached(msg.id);
+        if (raw) rawAvailable += 1;
+        if (cached) cachedStickersOnDisk += 1;
         if (raw || cached) {
           queued += 1;
           const parsed = raw ? extractMediaAndText(raw.message) : { sha256: msg.sha256 || null };
@@ -2468,12 +2647,28 @@ app.post("/api/stickers/sync", requireAuth, async (_req, res) => {
   const results = await Promise.allSettled(jobs);
   for (const r of results) {
     if (r.status === "fulfilled" && r.value) downloaded += 1;
+    else downloadErrors += 1;
   }
-  console.log(`Starred sticker sync: starredFound=${starredFound}, queued=${queued}, downloaded=${downloaded}`);
+  console.log(
+    `Starred sticker sync: totalMessages=${totalMessages}, totalStickers=${totalStickersInHistory}, starredSet=${store.starredMessageIds.size}, starredStickers=${starredFound}, rawAvailable=${rawAvailable}, cached=${cachedStickersOnDisk}, queued=${queued}, downloaded=${downloaded}, errors=${downloadErrors}`,
+  );
   const stickers = Array.from(store.stickers.values())
     .filter((s) => s.savedByUser)
     .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
-  res.json({ ok: true, starredFound, queued, downloaded, stickers });
+  res.json({
+    ok: true,
+    totalMessages,
+    totalStickersInHistory,
+    starredMessagesTotal: store.starredMessageIds.size,
+    starredFound,
+    rawAvailable,
+    cachedStickersOnDisk,
+    queued,
+    downloaded,
+    downloadErrors,
+    hasFfmpeg,
+    stickers,
+  });
 });
 
 app.get("/api/contacts", requireAuth, (_req, res) => {
@@ -2592,6 +2787,7 @@ app.get("/api/contacts/:jid/info", requireAuth, async (req, res) => {
         }
       }
       if (!about && businessDescription) about = businessDescription;
+      if (isDefaultWhatsAppBio(about)) about = "";
 
       if (blocklistCache.expiresAt < Date.now() && typeof sock.fetchBlocklist === "function") {
         try {
@@ -3116,7 +3312,7 @@ app.post("/api/messages/:id/star", requireAuth, async (req, res) => {
   if (star) {
     store.starredMessageIds.add(sk);
     if (target.mediaType === "sticker") {
-      const raw = rawMessages.get(sk) || rawMessages.get(messageId);
+      const raw = findRawMessage(messageId, jid);
       if (raw) void cacheStickerFromMessage(messageId, jid, raw, extractMediaAndText(raw.message), target.fromMe);
     }
   } else {

@@ -129,8 +129,9 @@ fun ContactInfoScreen(
   val isArchived = chat?.archived ?: contactInfo?.archived ?: false
   val online = contactInfo?.online ?: chat?.online ?: false
   val lastSeen = maxOf(contactInfo?.lastSeen ?: 0L, chat?.lastSeen ?: 0L)
-  val aboutText = contactInfo?.about?.takeIf { it.isNotBlank() }
+  val rawAbout = contactInfo?.about?.takeIf { it.isNotBlank() }
     ?: channel?.description.orEmpty()
+  val aboutText = if (!isGroup && !isChannel && isDefaultWhatsAppBio(rawAbout)) "" else rawAbout
   val membersCount = contactInfo?.groupParticipantsCount ?: 0
   val followersCount = maxOf(contactInfo?.channelSubscribers ?: 0L, channel?.subscribers ?: 0L)
 
@@ -401,45 +402,50 @@ fun ContactInfoScreen(
         }
       }
 
-      item {
-        Surface(
-          shape = RoundedCornerShape(22.dp),
-          color = MaterialTheme.colorScheme.surfaceContainerLow,
-          modifier = Modifier.fillMaxWidth(),
-        ) {
-          Column(
-            modifier = Modifier
-              .fillMaxWidth()
-              .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+      val showAboutCard = aboutText.isNotBlank() || (isChannel && channel != null)
+      if (showAboutCard) {
+        item {
+          Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            modifier = Modifier.fillMaxWidth(),
           ) {
-            Text(
-              text = stringResource(if (isGroup || isChannel) R.string.contact_info_description else R.string.contact_info_about),
-              style = MaterialTheme.typography.labelLarge,
-              color = MaterialTheme.colorScheme.primary,
-            )
-            Text(
-              text = aboutText.ifBlank { if (isLoading) "" else stringResource(R.string.contact_info_no_about) },
-              style = MaterialTheme.typography.bodyLarge,
-              color = MaterialTheme.colorScheme.onSurface,
-            )
-            val updatedAt = contactInfo?.aboutUpdatedAt ?: 0L
-            if (updatedAt > 0L) {
+            Column(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+              verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
               Text(
-                text = formatMillisRelativeTime(updatedAt),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                text = stringResource(if (isGroup || isChannel) R.string.contact_info_description else R.string.contact_info_about),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
               )
-            }
-            if (isChannel && channel != null) {
-              Spacer(modifier = Modifier.height(4.dp))
-              Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Icon(Icons.Rounded.Campaign, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+              if (aboutText.isNotBlank()) {
                 Text(
-                  text = if (channel.isAdmin) "Admin · Can post updates" else "Follower · Read-only",
-                  style = MaterialTheme.typography.labelMedium,
+                  text = aboutText,
+                  style = MaterialTheme.typography.bodyLarge,
+                  color = MaterialTheme.colorScheme.onSurface,
+                )
+              }
+              val updatedAt = contactInfo?.aboutUpdatedAt ?: 0L
+              if (updatedAt > 0L && aboutText.isNotBlank()) {
+                Text(
+                  text = formatMillisRelativeTime(updatedAt),
+                  style = MaterialTheme.typography.labelSmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+              }
+              if (isChannel && channel != null) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                  Icon(Icons.Rounded.Campaign, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+                  Text(
+                    text = if (channel.isAdmin) "Admin · Can post updates" else "Follower · Read-only",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
               }
             }
           }
@@ -800,4 +806,13 @@ private fun OptionRow(
     Text(label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
     Text(trailing, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
   }
+}
+
+private fun isDefaultWhatsAppBio(raw: String): Boolean {
+  val normalized = raw.trim().lowercase().replace('\u2019', '\'')
+  return normalized.isBlank() ||
+    normalized == "hey there! i am using whatsapp." ||
+    normalized == "hey there! i'm using whatsapp." ||
+    normalized == "hey there! i am using whatsapp" ||
+    normalized == "hey there! i'm using whatsapp"
 }

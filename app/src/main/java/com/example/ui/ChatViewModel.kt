@@ -127,6 +127,7 @@ class ChatViewModel(
   )
 
   private val pendingPayloads = mutableMapOf<String, PendingSendPayload>()
+  private val typingClearJobs = mutableMapOf<String, Job>()
 
   private var wsJob: Job? = null
   private var pollJob: Job? = null
@@ -320,6 +321,9 @@ class ChatViewModel(
         val chat = _waChats.value.firstOrNull { it.jid == msg.jid }
         val isMuted = chat?.muted == true
         val isViewing = _activeChatJid.value == msg.jid
+        if (!msg.fromMe) {
+          updateChatTyping(msg.jid, false)
+        }
         if (isViewing && !msg.fromMe) {
           _waChats.value = _waChats.value.map {
             if (it.jid == msg.jid && it.unreadCount > 0) it.copy(unreadCount = 0) else it
@@ -395,9 +399,7 @@ class ChatViewModel(
         }
       }
       is BridgeEvent.TypingChanged -> {
-        _waChats.value = _waChats.value.map { chat ->
-          if (chat.jid == event.jid) chat.copy(typing = event.typing) else chat
-        }
+        updateChatTyping(event.jid, event.typing)
       }
       is BridgeEvent.PresenceChanged -> {
         _waChats.value = _waChats.value.map { chat ->
@@ -411,6 +413,7 @@ class ChatViewModel(
             chat
           }
         }
+        scheduleTypingAutoClear(event.jid, event.typing)
         val info = _contactInfo.value
         if (info != null && info.jid == event.jid) {
           _contactInfo.value = info.copy(
@@ -418,6 +421,26 @@ class ChatViewModel(
             lastSeen = if (event.lastSeen > 0L) event.lastSeen else info.lastSeen,
           )
         }
+      }
+    }
+  }
+
+  private fun updateChatTyping(jid: String, typing: Boolean) {
+    _waChats.value = _waChats.value.map { chat ->
+      if (chat.jid == jid) chat.copy(typing = typing) else chat
+    }
+    scheduleTypingAutoClear(jid, typing)
+  }
+
+  private fun scheduleTypingAutoClear(jid: String, typing: Boolean) {
+    typingClearJobs.remove(jid)?.cancel()
+    if (typing) {
+      typingClearJobs[jid] = viewModelScope.launch {
+        delay(4500L)
+        _waChats.value = _waChats.value.map { chat ->
+          if (chat.jid == jid && chat.typing) chat.copy(typing = false) else chat
+        }
+        typingClearJobs.remove(jid)
       }
     }
   }
@@ -642,7 +665,7 @@ class ChatViewModel(
     }
     typingJob = viewModelScope.launch {
       bridgeClient.sendTyping(cfg, jid, true)
-      delay(4000L)
+      delay(2500L)
       bridgeClient.sendTyping(cfg, jid, false)
     }
   }
