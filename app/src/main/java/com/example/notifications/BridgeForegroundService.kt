@@ -30,6 +30,8 @@ class BridgeForegroundService : Service() {
   private val bridgeClient = BridgeClient()
   private var listenJob: Job? = null
   private val chatsCache = HashMap<String, WaChat>()
+  @Volatile
+  private var cachedPrefs: com.example.data.ChatPreferences? = null
 
   override fun onBind(intent: Intent?): IBinder? = null
 
@@ -93,63 +95,77 @@ class BridgeForegroundService : Service() {
 
   private suspend fun runListenerLoop() {
     val prefsStore = UserPreferences(applicationContext)
-    var backoffMs = 3000L
-    while (true) {
-      val cfg = runCatching { prefsStore.getBridgeConfigSnapshot() }.getOrNull()
-      val prefs = runCatching { prefsStore.chatPreferences.first() }.getOrNull()
-      if (cfg == null || !cfg.isConfigured || prefs?.notificationsEnabled != true) {
-        stopSelf()
-        return
+    cachedPrefs = runCatching { prefsStore.chatPreferences.first() }.getOrNull()
+    val prefsJob = serviceScope.launch {
+      prefsStore.chatPreferences.collect { latest ->
+        cachedPrefs = latest
       }
-      bridgeClient.fetchChats(cfg).onSuccess { list ->
-        synchronized(chatsCache) {
-          list.forEach { chatsCache[it.jid] = it }
+    }
+    var backoffMs = 1000L
+    try {
+      while (true) {
+        val cfg = runCatching { prefsStore.getBridgeConfigSnapshot() }.getOrNull()
+        val prefs = cachedPrefs
+        if (cfg == null || !cfg.isConfigured || prefs?.notificationsEnabled != true) {
+          stopSelf()
+          return
         }
-      }
-      runCatching {
-        bridgeClient.observeEvents(cfg).collect { event ->
-          backoffMs = 3000L
-          when (event) {
-            is BridgeEvent.ChatsSynced -> synchronized(chatsCache) {
-              event.chats.forEach { chatsCache[it.jid] = it }
+        serviceScope.launch {
+          bridgeClient.fetchChats(cfg).onSuccess { list ->
+            synchronized(chatsCache) {
+              list.forEach { chatsCache[it.jid] = it }
             }
-            is BridgeEvent.ChatUpdated -> synchronized(chatsCache) {
-              chatsCache[event.chat.jid] = event.chat
-            }
-            is BridgeEvent.MessageReceived -> {
-              val msg = event.message
-              if (msg.fromMe) return@collect
-              val latestPrefs = runCatching { prefsStore.chatPreferences.first() }.getOrNull() ?: return@collect
-              if (!latestPrefs.notificationsEnabled) return@collect
-              val chat = synchronized(chatsCache) { chatsCache[msg.jid] }
-              if (chat?.muted == true) return@collect
-              if (!ActiveChatTracker.shouldNotifyMessage(msg.jid, msg.id)) return@collect
-              val isGroup = msg.jid.endsWith("@g.us")
-              val isChannel = msg.jid.endsWith("@newsletter")
-              val avatarPath = chat?.avatarUrl
-              ChatNotificationManager.showMessageNotification(
-                context = applicationContext,
-                conversationId = msg.jid,
-                peerUid = msg.jid,
-                peerName = chat?.name?.takeIf { it.isNotBlank() } ?: msg.senderName,
-                senderName = msg.senderName,
-                messageText = msg.text,
-                showPreview = latestPrefs.showNotificationPreview,
-                enableDirectReply = latestPrefs.directReplyEnabled && !isChannel,
-                vibrate = latestPrefs.vibrateOnMessage,
-                timestampMillis = msg.timestamp,
-                avatarUrl = cfg.resolveMediaUrl(avatarPath),
-                isGroup = isGroup,
-                isChannel = isChannel,
-                isMuted = chat?.muted == true,
-              )
-            }
-            else -> Unit
           }
         }
+        runCatching {
+          bridgeClient.observeEvents(cfg).collect { event ->
+            backoffMs = 1000L
+            when (event) {
+              is BridgeEvent.ChatsSynced -> synchronized(chatsCache) {
+                event.chats.forEach { chatsCache[it.jid] = it }
+              }
+              is BridgeEvent.ChatUpdated -> synchronized(chatsCache) {
+                chatsCache[event.chat.jid] = event.chat
+              }
+              is BridgeEvent.MessageReceived -> {
+                val msg = event.message
+                if (msg.fromMe) return@collect
+                val latestPrefs = cachedPrefs ?: return@collect
+                if (!latestPrefs.notificationsEnabled) return@collect
+                val chat = synchronized(chatsCache) { chatsCache[msg.jid] }
+                if (chat?.muted == true) return@collect
+                if (!ActiveChatTracker.shouldNotifyMessage(msg.jid, msg.id)) return@collect
+                val isGroup = msg.jid.endsWith("@g.us")
+                val isChannel = msg.jid.endsWith("@newsletter")
+                val avatarPath = chat?.avatarUrl
+                val previewText = if (msg.isViewOnce) "Photo" else msg.text
+                ChatNotificationManager.showMessageNotification(
+                  context = applicationContext,
+                  conversationId = msg.jid,
+                  peerUid = msg.jid,
+                  peerName = chat?.name?.takeIf { it.isNotBlank() } ?: msg.senderName,
+                  senderName = msg.senderName,
+                  messageText = previewText,
+                  showPreview = latestPrefs.showNotificationPreview,
+                  enableDirectReply = latestPrefs.directReplyEnabled && !isChannel,
+                  vibrate = latestPrefs.vibrateOnMessage,
+                  timestampMillis = msg.timestamp,
+                  avatarUrl = cfg.resolveMediaUrl(avatarPath),
+                  isGroup = isGroup,
+                  isChannel = isChannel,
+                  isMuted = chat?.muted == true,
+                  unreadCount = chat?.unreadCount ?: 1,
+                )
+              }
+              else -> Unit
+            }
+          }
+        }
+        delay(backoffMs)
+        backoffMs = (backoffMs * 2).coerceAtMost(15_000L)
       }
-      delay(backoffMs)
-      backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
+    } finally {
+      prefsJob.cancel()
     }
   }
 

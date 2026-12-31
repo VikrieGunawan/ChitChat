@@ -260,4 +260,12 @@
     <string name="status_link_open_contact">View contact</string>
     <string name="status_music_preview">Music</string>
     <string name="status_muted_header">Muted updates</string>
+    <string name="status_link_channel_label">Channel</string>
+    <string name="status_link_open_channel">View channel</string>
+    <string name="view_once_photo">Photo</string>
+    <string name="view_once_opened">Opened</string>
+    <string name="view_once_title">View once photo</string>
+    <string name="view_once_opening">Opening photo...</string>
+    <string name="view_once_error">Unable to open view once photo</string>
+    <string name="view_once_hint">This photo disappears after you close it.</string>
 </resources>

@@ -99,6 +99,8 @@ const stickerDownloadsInFlight = new Set();
 const mediaDownloadsInFlight = new Map();
 const seenMessageIds = new Set();
 const lastLocalReadAt = new Map();
+const unreadNotifyIdsByChat = new Map();
+const channelPreviewCache = new Map();
 
 let hasFfmpeg = false;
 try {
@@ -1024,6 +1026,13 @@ function extractMediaAndText(message) {
   if (inner.extendedTextMessage?.text) {
     return { text: inner.extendedTextMessage.text, mediaType: "text", mimetype: null, fileName: null, ptt: false, seconds: 0, hasMedia: false, sha256: null };
   }
+  const isViewOnceWrapped = Boolean(
+    message?.viewOnceMessage ||
+    message?.viewOnceMessageV2 ||
+    message?.viewOnceMessageV2Extension ||
+    inner?.imageMessage?.viewOnce ||
+    inner?.videoMessage?.viewOnce,
+  );
   if (inner.imageMessage) {
     const imgW = Number(inner.imageMessage.width || 0);
     const imgH = Number(inner.imageMessage.height || 0);
@@ -1040,6 +1049,7 @@ function extractMediaAndText(message) {
       fileSize: imgLen,
       hasMedia: true,
       isHd: imgW >= 1600 || imgH >= 1600 || imgLen >= 1_200_000,
+      isViewOnce: isViewOnceWrapped,
       sha256: inner.imageMessage.fileSha256 ? Buffer.from(inner.imageMessage.fileSha256).toString("hex") : null,
     };
   }
@@ -1892,6 +1902,8 @@ function recordMessage(msg, { isHistory = false } = {}) {
     replyToId: reply.replyToId,
     replyToText: reply.replyToText,
     replyToSender: reply.replyToSender,
+    isViewOnce: Boolean(parsed.isViewOnce && parsed.mediaType === "image"),
+    viewOnceOpened: false,
     reactions: {},
   };
 
@@ -1909,7 +1921,7 @@ function recordMessage(msg, { isHistory = false } = {}) {
     ),
   );
   let mergedIntoHdPair = false;
-  if (!existingById && !isMediaEcho && parsed.mediaType === "image") {
+  if (!existingById && !isMediaEcho && parsed.mediaType === "image" && !parsed.isViewOnce) {
     const newRatio = normalized.width > 0 && normalized.height > 0 ? normalized.width / normalized.height : 0;
     const newCap = (normalized.text || "").trim().toLowerCase();
     const pair = list.find((m) => {
@@ -2391,17 +2403,24 @@ async function startSocket({ resetAuth = false } = {}) {
         const incomingUnread = toNumericLong(ch.unreadCount);
         if (incomingUnread !== null && incomingUnread >= 0) {
           const prevUnread = Number(prev.unreadCount || 0);
+          const localSet = unreadNotifyIdsByChat.get(jid);
+          const localCount = localSet ? localSet.size : 0;
           if (incomingUnread === 0) {
             if (prevUnread > 0 && Date.now() - (lastLocalReadAt.get(jid) || 0) < 30_000) {
               prev.unreadCount = 0;
+              unreadNotifyIdsByChat.delete(jid);
             } else if (!lastServerUnreadAt.has(jid)) {
               prev.unreadCount = 0;
+              unreadNotifyIdsByChat.delete(jid);
+            } else if (!prev.isGroup) {
+              prev.unreadCount = 0;
+              unreadNotifyIdsByChat.delete(jid);
             }
           } else {
-            prev.unreadCount = incomingUnread;
+            prev.unreadCount = prev.isGroup ? Math.max(incomingUnread, localCount) : Math.max(incomingUnread, localCount > 1 ? localCount : incomingUnread);
           }
           if (prev.unreadCount !== prevUnread) {
-            console.log(`Unread upsert ${jid}: ${prevUnread} -> ${prev.unreadCount} (raw=${incomingUnread})`);
+            console.log(`Unread upsert ${jid}: ${prevUnread} -> ${prev.unreadCount} (raw=${incomingUnread} local=${localCount})`);
           }
           lastServerUnreadAt.set(jid, Date.now());
         }
@@ -2426,9 +2445,18 @@ async function startSocket({ resetAuth = false } = {}) {
         const incomingUnread = toNumericLong(ch.unreadCount);
         if (incomingUnread !== null && incomingUnread >= 0) {
           const prevUnread = Number(prev.unreadCount || 0);
-          prev.unreadCount = incomingUnread;
+          const localSet = unreadNotifyIdsByChat.get(jid);
+          const localCount = localSet ? localSet.size : 0;
+          if (incomingUnread === 0) {
+            prev.unreadCount = 0;
+            unreadNotifyIdsByChat.delete(jid);
+          } else {
+            prev.unreadCount = prev.isGroup
+              ? Math.max(incomingUnread, localCount)
+              : Math.max(incomingUnread, localCount);
+          }
           if (prev.unreadCount !== prevUnread) {
-            console.log(`Unread update ${jid}: ${prevUnread} -> ${prev.unreadCount} (raw=${incomingUnread})`);
+            console.log(`Unread update ${jid}: ${prevUnread} -> ${prev.unreadCount} (raw=${incomingUnread} local=${localCount})`);
           }
           lastServerUnreadAt.set(jid, Date.now());
         }
@@ -2548,15 +2576,24 @@ async function startSocket({ resetAuth = false } = {}) {
           const countKey = `${jid}:${saved.id}`;
           const msgTs = toTimestampMs(m.messageTimestamp, Date.now());
           const readAt = lastLocalReadAt.get(jid) || 0;
-          const serverUpdatedRecently = Date.now() - (lastServerUnreadAt.get(jid) || 0) < 2500;
-          if (!countedUnreadMessageIds.has(countKey) && msgTs >= readAt - 2000 && !serverUpdatedRecently) {
+          if (!countedUnreadMessageIds.has(countKey) && msgTs >= readAt - 2000) {
             if (countedUnreadMessageIds.size > 10_000) countedUnreadMessageIds.clear();
             countedUnreadMessageIds.add(countKey);
+            let localSet = unreadNotifyIdsByChat.get(jid);
+            if (!localSet) {
+              localSet = new Set();
+              unreadNotifyIdsByChat.set(jid, localSet);
+            }
+            localSet.add(saved.id);
             const chat = store.chats.get(jid);
             if (chat) {
-              chat.unreadCount = Number(chat.unreadCount || 0) + 1;
-              store.chats.set(chat.jid, chat);
-              incrementedChats.add(chat.jid);
+              const prevUnread = Number(chat.unreadCount || 0);
+              const nextUnread = Math.max(prevUnread + (prevUnread === 0 && Date.now() - (lastServerUnreadAt.get(jid) || 0) < 1500 ? 0 : 1), localSet.size);
+              if (nextUnread !== prevUnread) {
+                chat.unreadCount = nextUnread;
+                store.chats.set(chat.jid, chat);
+                incrementedChats.add(chat.jid);
+              }
             }
           }
         }
@@ -2628,7 +2665,15 @@ async function startSocket({ resetAuth = false } = {}) {
         const found = list.find((m) => m.id === id);
         if (!found) continue;
         if (item.update?.status === 3 && found.status !== "read") found.status = "delivered";
-        if (item.update?.status >= 4) found.status = "read";
+        if (item.update?.status >= 4) {
+          found.status = "read";
+          if (found.isViewOnce && !found.fromMe && !found.viewOnceOpened) {
+            found.viewOnceOpened = true;
+            found.mediaUrl = null;
+            found.mediaDownloaded = false;
+            removeMediaById(found.id);
+          }
+        }
         if (typeof item.update?.starred === "boolean") {
           found.starred = item.update.starred;
           const sk = `${jid}:${id}`;
@@ -2673,8 +2718,15 @@ async function startSocket({ resetAuth = false } = {}) {
         const list = store.messages.get(jid);
         const found = list.find((m) => m.id === id);
         if (!found) continue;
-        if (receipt.readTimestamp || receipt.playedTimestamp) found.status = "read";
-        else if (receipt.receiptTimestamp && found.status !== "read") found.status = "delivered";
+        if (receipt.readTimestamp || receipt.playedTimestamp) {
+          found.status = "read";
+          if (found.isViewOnce && !found.fromMe && !found.viewOnceOpened) {
+            found.viewOnceOpened = true;
+            found.mediaUrl = null;
+            found.mediaDownloaded = false;
+            removeMediaById(found.id);
+          }
+        } else if (receipt.receiptTimestamp && found.status !== "read") found.status = "delivered";
         const chat = store.chats.get(jid);
         if (chat && found.fromMe && list[list.length - 1]?.id === id) {
           chat.lastMessageStatus = found.status;
@@ -3604,6 +3656,7 @@ app.post("/api/chats/:jid/media", requireAuth, async (req, res) => {
 app.post("/api/chats/:jid/read", requireAuth, async (req, res) => {
   const jid = resolveCanonicalJid(decodeURIComponent(req.params.jid));
   lastLocalReadAt.set(jid, Date.now());
+  unreadNotifyIdsByChat.delete(jid);
   const chat = store.chats.get(jid);
   if (chat) {
     chat.unreadCount = 0;
@@ -3874,6 +3927,111 @@ app.get("/api/link-preview", requireAuth, async (req, res) => {
     res.json(data);
   } catch {
     res.json({ url: cacheKey, title: parsed.hostname.replace(/^www\./, ""), description: "", imageUrl: null, siteName: parsed.hostname.replace(/^www\./, "") });
+  }
+});
+
+app.get("/api/channel-preview", requireAuth, async (req, res) => {
+  const code = String(req.query?.code || "").trim().replace(/[^A-Za-z0-9_-]/g, "");
+  if (!code) return res.status(400).json({ error: "Missing invite code." });
+  const cached = channelPreviewCache.get(code);
+  if (cached && Date.now() - cached.at < 30 * 60_000) {
+    return res.json(cached.data);
+  }
+  if (!sock || connectionState !== "connected" || typeof sock.newsletterMetadata !== "function") {
+    return res.status(503).json({ error: "WhatsApp device is not linked." });
+  }
+  try {
+    const meta = await withTimeout(sock.newsletterMetadata("invite", code), 8000, "newsletter invite");
+    const tm = meta?.thread_metadata || meta || {};
+    const jid = resolveCanonicalJid(meta?.id || tm?.id || "");
+    const name = String(tm?.name?.text || meta?.name || "WhatsApp Channel").trim();
+    const description = String(tm?.description?.text || meta?.description || "").trim();
+    const subscribers = Number(tm?.subscribers_count || meta?.subscribers || 0);
+    const rawPic = tm?.picture?.direct_path || tm?.preview?.direct_path || "";
+    const picUrl = rawPic
+      ? (String(rawPic).startsWith("http") ? String(rawPic) : `https://pps.whatsapp.net${rawPic}`)
+      : (jid ? avatarEndpoint(jid) : null);
+    const existing = jid ? store.channels.get(jid) : null;
+    if (jid) {
+      store.channels.set(jid, {
+        jid,
+        name: name || existing?.name || jid.split("@")[0],
+        description: description || existing?.description || "",
+        subscribers: subscribers || existing?.subscribers || 0,
+        following: existing ? Boolean(existing.following) : false,
+        lastPost: existing?.lastPost || "",
+        lastPostAt: existing?.lastPostAt || 0,
+        avatarUrl: existing?.avatarUrl || picUrl || avatarEndpoint(jid),
+        role: existing?.role || "SUBSCRIBER",
+        isAdmin: Boolean(existing?.isAdmin),
+      });
+      scheduleSave();
+    }
+    const data = {
+      code,
+      jid,
+      name,
+      description,
+      subscribers,
+      avatarUrl: existing?.avatarUrl || picUrl,
+      following: Boolean(existing?.following),
+    };
+    if (channelPreviewCache.size > 100) channelPreviewCache.clear();
+    channelPreviewCache.set(code, { at: Date.now(), data });
+    res.json(data);
+  } catch (err) {
+    console.warn("channel-preview error:", code, err?.message || err);
+    res.status(404).json({ error: "Channel preview unavailable." });
+  }
+});
+
+app.post("/api/messages/:id/open-view-once", requireAuth, async (req, res) => {
+  const messageId = decodeURIComponent(req.params.id);
+  const jid = resolveCanonicalJid(String(req.body?.jid || ""));
+  const list = store.messages.get(jid) || [];
+  const target = list.find((m) => m.id === messageId);
+  if (!target) return res.status(404).json({ error: "Message not found." });
+  if (!target.isViewOnce) return res.status(400).json({ error: "Not a view once message." });
+  if (target.viewOnceOpened) {
+    return res.status(410).json({ error: "Already opened.", message: target });
+  }
+  try {
+    const fileInfo = await ensureMediaFile(target.id, jid);
+    if (!fileInfo?.path || !fs.existsSync(fileInfo.path)) {
+      return res.status(502).json({ error: "Unable to download view once media." });
+    }
+    const bytes = fs.readFileSync(fileInfo.path);
+    const dataBase64 = bytes.toString("base64");
+    const mimeType = cleanMimeForHttp(fileInfo.mimeType || target.mimeType, "image");
+
+    target.viewOnceOpened = true;
+    target.mediaUrl = null;
+    target.mediaDownloaded = false;
+    removeMediaById(target.id);
+    scheduleSave();
+    broadcast("message_update", target);
+
+    if (sock && connectionState === "connected" && !target.fromMe) {
+      const key = { remoteJid: jid, id: target.id, fromMe: false };
+      if (isGroupJid(jid) && target.senderId && !target.senderId.endsWith("@g.us")) {
+        key.participant = target.senderId;
+      }
+      try {
+        await sock.readMessages([key]);
+      } catch (err) {
+        console.warn("view-once readMessages skipped:", err?.message || err);
+      }
+      if (typeof sock.sendReceipt === "function") {
+        try {
+          await sock.sendReceipt(jid, key.participant, [target.id], "read");
+        } catch {
+        }
+      }
+    }
+    res.json({ ok: true, dataBase64, mimeType, message: target });
+  } catch (err) {
+    console.warn("open-view-once failed:", messageId, err?.message || err);
+    res.status(500).json({ error: err?.message || "Failed to open view once photo." });
   }
 });
 

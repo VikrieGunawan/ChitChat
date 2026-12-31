@@ -13,6 +13,7 @@ import com.example.bridge.WaChannel
 import com.example.bridge.WaChat
 import com.example.bridge.WaContact
 import com.example.bridge.WaContactInfo
+import com.example.bridge.WaChannelPreview
 import com.example.bridge.WaLinkPreview
 import com.example.bridge.WaMessage
 import com.example.bridge.WaStatus
@@ -376,7 +377,7 @@ class ChatViewModel(
             peerUid = msg.jid,
             peerName = chat?.name ?: matchedChannel?.name ?: msg.senderName,
             senderName = msg.senderName,
-            messageText = msg.text,
+            messageText = if (msg.isViewOnce) "Photo" else msg.text,
             showPreview = prefs.showNotificationPreview,
             enableDirectReply = prefs.directReplyEnabled && !isChannel,
             vibrate = prefs.vibrateOnMessage,
@@ -385,6 +386,7 @@ class ChatViewModel(
             isGroup = isGroup,
             isChannel = isChannel,
             isMuted = isMuted,
+            unreadCount = chat?.unreadCount ?: 1,
           )
         } else if (!msg.fromMe) {
           ActiveChatTracker.markMessageSeen(msg.jid, msg.id)
@@ -1187,6 +1189,66 @@ class ChatViewModel(
       bridgeClient.fetchLinkPreview(cfg, url)
         .onSuccess { onResult(it) }
         .onFailure { onResult(null) }
+    }
+  }
+
+  fun fetchChannelPreview(inviteCode: String, onResult: (WaChannelPreview?) -> Unit) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) {
+      onResult(null)
+      return
+    }
+    viewModelScope.launch {
+      bridgeClient.fetchChannelPreview(cfg, inviteCode)
+        .onSuccess { preview ->
+          if (preview.jid.isNotBlank() && _waChannels.value.none { it.jid == preview.jid }) {
+            _waChannels.value = _waChannels.value + WaChannel(
+              jid = preview.jid,
+              name = preview.name,
+              description = preview.description,
+              subscribers = preview.subscribers,
+              following = preview.following,
+              avatarUrl = preview.avatarUrl,
+            )
+          }
+          onResult(preview)
+        }
+        .onFailure { onResult(null) }
+    }
+  }
+
+  fun openViewOncePhoto(
+    jid: String,
+    messageId: String,
+    onResult: (ByteArray?, String?, String?) -> Unit,
+  ) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) {
+      onResult(null, null, "Bridge server not configured.")
+      return
+    }
+    viewModelScope.launch {
+      bridgeClient.openViewOncePhoto(cfg, jid, messageId)
+        .onSuccess { res ->
+          val bytes = runCatching { android.util.Base64.decode(res.dataBase64, android.util.Base64.DEFAULT) }.getOrNull()
+          val map = _messagesByJid.value.toMutableMap()
+          map[jid] = map[jid].orEmpty().map {
+            if (it.id == messageId) {
+              res.message ?: it.copy(viewOnceOpened = true, mediaUrl = null, mediaDownloaded = false)
+            } else {
+              it
+            }
+          }
+          _messagesByJid.value = map
+          if (bytes != null && bytes.isNotEmpty()) {
+            onResult(bytes, res.mimeType, null)
+          } else {
+            onResult(null, null, "Unable to decode photo.")
+          }
+        }
+        .onFailure { err ->
+          onResult(null, null, err.localizedMessage ?: "Unable to open view once photo.")
+        }
     }
   }
 

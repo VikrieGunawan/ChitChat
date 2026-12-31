@@ -4,7 +4,9 @@ import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -58,10 +60,14 @@ import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LooksOne
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Mood
+import androidx.compose.material.icons.rounded.MotionPhotosOff
 import androidx.compose.material.icons.rounded.NotificationsOff
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Schedule
@@ -122,18 +128,28 @@ import com.example.bridge.InlineAudioPlayer
 import com.example.bridge.MediaIoHelper
 import com.example.bridge.VoiceNoteRecorder
 import com.example.bridge.WaChannel
+import androidx.compose.ui.layout.ContentScale
+import coil.compose.SubcomposeAsyncImage
+import com.example.bridge.WaChannelPreview
 import com.example.bridge.WaChat
+import com.example.bridge.WaLinkPreview
 import com.example.bridge.WaMessage
 import com.example.bridge.WaSticker
 import com.example.data.ChatPreferences
 import com.example.data.ConversationFlag
+import com.example.ui.components.DetectedLink
+import com.example.ui.components.DetectedLinkKind
 import com.example.ui.components.EmojiStickerPanel
 import com.example.ui.components.EmptyStateView
 import com.example.ui.components.ExpressiveLoadingBox
 import com.example.ui.components.FullscreenImageViewerDialog
 import com.example.ui.components.UserAvatar
+import com.example.ui.components.ViewOncePhotoDialog
 import com.example.ui.components.WaMediaContent
+import com.example.ui.components.extractLinkHost
+import com.example.ui.components.extractSupportedLink
 import com.example.ui.components.formatDuration
+import com.example.ui.components.formatFollowerCount
 import com.example.ui.components.formatLastSeenMillis
 import com.example.ui.components.formatMillisMessageTime
 import java.text.SimpleDateFormat
@@ -175,6 +191,11 @@ fun ConversationScreen(
   onDownloadHdMedia: (WaMessage) -> Unit = {},
   initialUnreadCount: Int = 0,
   onRetryPending: (WaMessage) -> Unit = {},
+  onFetchLinkPreview: (String, (WaLinkPreview?) -> Unit) -> Unit = { _, _ -> },
+  onFetchChannelPreview: (String, (WaChannelPreview?) -> Unit) -> Unit = { _, _ -> },
+  onOpenChannel: (String) -> Unit = {},
+  onOpenContactByPhone: (String) -> Unit = {},
+  onOpenViewOnce: (WaMessage, (ByteArray?, String?, String?) -> Unit) -> Unit = { _, cb -> cb(null, null, null) },
 ) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
@@ -193,6 +214,10 @@ fun ConversationScreen(
   var isRecording by remember { mutableStateOf(false) }
   var recordingSeconds by remember { mutableIntStateOf(0) }
   var openHeaderAvatar by remember { mutableStateOf(false) }
+  var viewOnceVisible by remember { mutableStateOf(false) }
+  var viewOnceLoading by remember { mutableStateOf(false) }
+  var viewOnceBytes by remember { mutableStateOf<ByteArray?>(null) }
+  var viewOnceError by remember { mutableStateOf<String?>(null) }
 
   val audioPlayer = remember { InlineAudioPlayer() }
   val recorder = remember(context) { VoiceNoteRecorder(context) }
@@ -451,6 +476,19 @@ fun ConversationScreen(
         TextButton(onClick = { selectedMessage = null }) {
           Text(stringResource(R.string.action_close))
         }
+      },
+    )
+  }
+
+  if (viewOnceVisible) {
+    ViewOncePhotoDialog(
+      isLoading = viewOnceLoading,
+      imageBytes = viewOnceBytes,
+      errorText = viewOnceError,
+      onDismiss = {
+        viewOnceVisible = false
+        viewOnceBytes = null
+        viewOnceError = null
       },
     )
   }
@@ -840,6 +878,7 @@ fun ConversationScreen(
                     fullMediaUrl = resolveMediaUrl(message.mediaUrl),
                     fullHdMediaUrl = resolveMediaUrl(message.hdMediaUrl),
                     showSenderLabel = (chat?.isGroup == true || isChannel) && !message.fromMe,
+                    allowLinkPreview = chat?.isGroup != true && !isChannel,
                     isStarred = isStarred,
                     isDownloading = message.id in downloadingMediaIds,
                     isDownloadingHd = !message.hdMediaId.isNullOrBlank() && message.hdMediaId in downloadingMediaIds,
@@ -848,8 +887,26 @@ fun ConversationScreen(
                     audioPlayer = audioPlayer,
                     playingUrl = playingAudioUrl,
                     onPlayingUrlChange = { playingAudioUrl = it },
+                    resolveMediaUrl = resolveMediaUrl,
                     onDownloadClick = { onDownloadMedia(message) },
                     onDownloadHdClick = { onDownloadHdMedia(message) },
+                    onOpenViewOnceClick = {
+                      if (message.isViewOnce && !message.viewOnceOpened) {
+                        viewOnceBytes = null
+                        viewOnceError = null
+                        viewOnceLoading = true
+                        viewOnceVisible = true
+                        onOpenViewOnce(message) { bytes, _, err ->
+                          viewOnceLoading = false
+                          viewOnceBytes = bytes
+                          viewOnceError = err
+                        }
+                      }
+                    },
+                    onFetchLinkPreview = onFetchLinkPreview,
+                    onFetchChannelPreview = onFetchChannelPreview,
+                    onOpenChannel = onOpenChannel,
+                    onOpenContactByPhone = onOpenContactByPhone,
                     onRetryClick = { onRetryPending(message) },
                     onLongPress = { selectedMessage = message },
                   )
@@ -886,6 +943,7 @@ private fun WaMessageBubble(
   fullMediaUrl: String?,
   fullHdMediaUrl: String?,
   showSenderLabel: Boolean,
+  allowLinkPreview: Boolean = false,
   isStarred: Boolean,
   isDownloading: Boolean,
   isDownloadingHd: Boolean,
@@ -894,15 +952,40 @@ private fun WaMessageBubble(
   audioPlayer: InlineAudioPlayer,
   playingUrl: String?,
   onPlayingUrlChange: (String?) -> Unit,
+  resolveMediaUrl: (String?) -> String? = { it },
   onDownloadClick: () -> Unit,
   onDownloadHdClick: () -> Unit,
+  onOpenViewOnceClick: () -> Unit = {},
+  onFetchLinkPreview: (String, (WaLinkPreview?) -> Unit) -> Unit = { _, _ -> },
+  onFetchChannelPreview: (String, (WaChannelPreview?) -> Unit) -> Unit = { _, _ -> },
+  onOpenChannel: (String) -> Unit = {},
+  onOpenContactByPhone: (String) -> Unit = {},
   onRetryClick: () -> Unit,
   onLongPress: () -> Unit,
 ) {
+  val context = LocalContext.current
   val isStickerOnly = message.mediaType == "sticker"
-  val isVisualMedia = message.mediaType == "image" || message.mediaType == "video"
-  val hasCaption = message.text.isNotBlank() && !isMediaPlaceholderText(message)
+  val isViewOncePhoto = message.isViewOnce
+  val isVisualMedia = !isViewOncePhoto && (message.mediaType == "image" || message.mediaType == "video")
+  val hasCaption = !isViewOncePhoto && message.text.isNotBlank() && !isMediaPlaceholderText(message)
   val fullBleedNoFooter = isVisualMedia && !hasCaption
+  val detectedLink = remember(message.id, message.text, allowLinkPreview, message.mediaType) {
+    if (allowLinkPreview && message.mediaType == "text") extractSupportedLink(message.text) else null
+  }
+  var linkPreview by remember(message.id, detectedLink?.url) { mutableStateOf<WaLinkPreview?>(null) }
+  var channelPreview by remember(message.id, detectedLink?.channelCode) { mutableStateOf<WaChannelPreview?>(null) }
+  LaunchedEffect(message.id, detectedLink?.url) {
+    linkPreview = null
+    channelPreview = null
+    val link = detectedLink ?: return@LaunchedEffect
+    when (link.kind) {
+      DetectedLinkKind.WEB -> onFetchLinkPreview(link.url) { linkPreview = it }
+      DetectedLinkKind.CHANNEL -> link.channelCode?.let { code ->
+        onFetchChannelPreview(code) { channelPreview = it }
+      }
+      DetectedLinkKind.CONTACT -> Unit
+    }
+  }
   val bubbleColor = when {
     isStickerOnly -> Color.Transparent
     message.fromMe -> MaterialTheme.colorScheme.primaryContainer
@@ -982,7 +1065,33 @@ private fun WaMessageBubble(
             }
           }
         }
-        if (message.mediaType != "text" && message.mediaType != "location" && message.mediaType != "contact") {
+        if (isViewOncePhoto) {
+          Row(
+            modifier = Modifier
+              .clip(RoundedCornerShape(12.dp))
+              .clickable(enabled = !message.viewOnceOpened) { onOpenViewOnceClick() }
+              .padding(vertical = 4.dp, horizontal = 2.dp)
+              .testTag("view_once_message_row"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(
+              imageVector = if (message.viewOnceOpened) Icons.Rounded.MotionPhotosOff else Icons.Rounded.LooksOne,
+              contentDescription = null,
+              tint = if (message.viewOnceOpened) textColor.copy(alpha = 0.55f) else MaterialTheme.colorScheme.primary,
+              modifier = Modifier.size(22.dp),
+            )
+            Text(
+              text = stringResource(if (message.viewOnceOpened) R.string.view_once_opened else R.string.view_once_photo),
+              style = MaterialTheme.typography.bodyLarge.copy(
+                fontSize = textSize,
+                fontStyle = if (message.viewOnceOpened) FontStyle.Italic else FontStyle.Normal,
+                fontWeight = if (message.viewOnceOpened) FontWeight.Normal else FontWeight.Medium,
+              ),
+              color = if (message.viewOnceOpened) textColor.copy(alpha = 0.65f) else textColor,
+            )
+          }
+        } else if (message.mediaType != "text" && message.mediaType != "location" && message.mediaType != "contact") {
           WaMediaContent(
             message = message,
             fullMediaUrl = fullMediaUrl,
@@ -1007,6 +1116,32 @@ private fun WaMessageBubble(
               }
             } else null,
           )
+        }
+        if (detectedLink != null && !isStickerOnly && !isViewOncePhoto) {
+          ChatLinkPreviewCard(
+            link = detectedLink,
+            preview = linkPreview,
+            channelPreview = channelPreview,
+            textColor = textColor,
+            resolveMediaUrl = resolveMediaUrl,
+            onClick = {
+              when (detectedLink.kind) {
+                DetectedLinkKind.CONTACT -> detectedLink.contactPhone?.let { onOpenContactByPhone(it) }
+                DetectedLinkKind.CHANNEL -> {
+                  val jid = channelPreview?.jid
+                  if (!jid.isNullOrBlank()) {
+                    onOpenChannel(jid)
+                  } else {
+                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(detectedLink.url))) }
+                  }
+                }
+                DetectedLinkKind.WEB -> {
+                  runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(detectedLink.url))) }
+                }
+              }
+            },
+          )
+          Spacer(modifier = Modifier.height(6.dp))
         }
         if (!isStickerOnly && !fullBleedNoFooter) {
           Column(
@@ -1069,6 +1204,132 @@ private fun WaMessageBubble(
           text = message.reactions.values.distinct().joinToString(" "),
           fontSize = 13.sp,
           modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun ChatLinkPreviewCard(
+  link: DetectedLink,
+  preview: WaLinkPreview?,
+  channelPreview: WaChannelPreview?,
+  textColor: Color,
+  resolveMediaUrl: (String?) -> String?,
+  onClick: () -> Unit,
+) {
+  val thumbUrl = when (link.kind) {
+    DetectedLinkKind.CHANNEL -> resolveMediaUrl(channelPreview?.avatarUrl)
+    DetectedLinkKind.WEB -> resolveMediaUrl(preview?.imageUrl)
+    DetectedLinkKind.CONTACT -> null
+  }
+  val title = when (link.kind) {
+    DetectedLinkKind.CONTACT -> "+${link.contactPhone.orEmpty()}"
+    DetectedLinkKind.CHANNEL -> channelPreview?.name?.takeIf { it.isNotBlank() } ?: "WhatsApp Channel"
+    DetectedLinkKind.WEB -> preview?.title?.takeIf { it.isNotBlank() } ?: extractLinkHost(link.url)
+  }
+  val subtitle = when (link.kind) {
+    DetectedLinkKind.CONTACT -> stringResource(R.string.status_link_open_contact)
+    DetectedLinkKind.CHANNEL -> when {
+      (channelPreview?.subscribers ?: 0L) > 0L ->
+        "${formatFollowerCount(channelPreview!!.subscribers)} followers"
+      !channelPreview?.description.isNullOrBlank() -> channelPreview!!.description
+      else -> stringResource(R.string.status_link_open_channel)
+    }
+    DetectedLinkKind.WEB -> preview?.description?.takeIf { it.isNotBlank() } ?: link.url
+  }
+  val siteLabel = when (link.kind) {
+    DetectedLinkKind.CONTACT -> null
+    DetectedLinkKind.CHANNEL -> stringResource(R.string.status_link_channel_label)
+    DetectedLinkKind.WEB -> preview?.siteName?.takeIf { it.isNotBlank() } ?: extractLinkHost(link.url)
+  }
+
+  Surface(
+    onClick = onClick,
+    shape = RoundedCornerShape(12.dp),
+    color = textColor.copy(alpha = 0.08f),
+    modifier = Modifier
+      .fillMaxWidth()
+      .padding(bottom = 2.dp)
+      .testTag("chat_link_preview_card"),
+  ) {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      when {
+        link.kind == DetectedLinkKind.CONTACT -> {
+          Box(
+            modifier = Modifier
+              .size(40.dp)
+              .clip(RoundedCornerShape(10.dp))
+              .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)),
+            contentAlignment = Alignment.Center,
+          ) {
+            Icon(Icons.Rounded.Person, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
+          }
+        }
+        !thumbUrl.isNullOrBlank() -> {
+          SubcomposeAsyncImage(
+            model = thumbUrl,
+            contentDescription = title,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+              .size(46.dp)
+              .clip(RoundedCornerShape(8.dp)),
+          )
+        }
+        link.kind == DetectedLinkKind.CHANNEL -> {
+          Box(
+            modifier = Modifier
+              .size(40.dp)
+              .clip(RoundedCornerShape(10.dp))
+              .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)),
+            contentAlignment = Alignment.Center,
+          ) {
+            Icon(Icons.Rounded.Campaign, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
+          }
+        }
+        else -> {
+          Box(
+            modifier = Modifier
+              .size(40.dp)
+              .clip(RoundedCornerShape(10.dp))
+              .background(textColor.copy(alpha = 0.12f)),
+            contentAlignment = Alignment.Center,
+          ) {
+            Icon(Icons.Rounded.Link, contentDescription = null, tint = textColor, modifier = Modifier.size(20.dp))
+          }
+        }
+      }
+      Column(modifier = Modifier.weight(1f)) {
+        if (!siteLabel.isNullOrBlank()) {
+          Text(
+            text = siteLabel,
+            style = MaterialTheme.typography.labelSmall,
+            color = textColor.copy(alpha = 0.65f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+        Text(
+          text = title,
+          style = MaterialTheme.typography.labelLarge,
+          color = textColor,
+          fontWeight = FontWeight.SemiBold,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+          text = subtitle,
+          style = MaterialTheme.typography.bodySmall,
+          color = textColor.copy(alpha = 0.78f),
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
         )
       }
     }

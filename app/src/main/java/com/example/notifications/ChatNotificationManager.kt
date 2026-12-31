@@ -16,13 +16,20 @@ import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.os.Build
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.StyleSpan
 import android.util.LruCache
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
 import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
+import androidx.core.content.LocusIdCompat
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
 import com.example.MainActivity
 import com.example.R
@@ -75,13 +82,18 @@ object ChatNotificationManager {
     val isGroup: Boolean,
     val isChannel: Boolean,
     val isMuted: Boolean,
+    val unreadCount: Int,
     val lines: MutableList<CachedLine>,
   )
 
   private val historyLock = Any()
   private val activeConversations = LinkedHashMap<String, ActiveConversation>()
+  private val fallbackAvatarCache = HashMap<String, Bitmap>()
+  @Volatile
+  private var channelReady = false
 
   fun ensureChannel(context: Context, vibrate: Boolean = true) {
+    if (channelReady) return
     val manager = context.getSystemService(NotificationManager::class.java) ?: return
     if (manager.getNotificationChannel(CHANNEL_ID) == null) {
       val channel = NotificationChannel(
@@ -112,6 +124,7 @@ object ChatNotificationManager {
       }
       manager.createNotificationChannel(serviceChannel)
     }
+    channelReady = true
   }
 
   fun hasNotificationPermission(context: Context): Boolean {
@@ -143,6 +156,7 @@ object ChatNotificationManager {
     isGroup: Boolean = conversationId.endsWith("@g.us"),
     isChannel: Boolean = conversationId.endsWith("@newsletter"),
     isMuted: Boolean = false,
+    unreadCount: Int = 0,
   ) {
     if (!hasNotificationPermission(context)) return
     ensureChannel(context, vibrate)
@@ -168,6 +182,7 @@ object ChatNotificationManager {
           isGroup = isGroup,
           isChannel = isChannel,
           isMuted = isMuted,
+          unreadCount = unreadCount,
           lines = mutableListOf(),
         )
       }
@@ -176,6 +191,7 @@ object ChatNotificationManager {
         isGroup = isGroup,
         isChannel = isChannel,
         isMuted = isMuted,
+        unreadCount = maxOf(unreadCount, entry.lines.size + 1),
       )
       updated.lines.add(CachedLine(resolvedSender, contentBody, timestampMillis))
       if (updated.lines.size > MAX_MESSAGES_PER_CONVERSATION) {
@@ -188,6 +204,7 @@ object ChatNotificationManager {
     }
 
     val cachedAvatar = avatarUrl?.let { avatarCache.get(it) }
+    val displayAvatar = cachedAvatar ?: getFallbackAvatarBitmap(conversationId, isGroup)
     postConversationNotification(
       context = appContext,
       conversationId = conversationId,
@@ -196,7 +213,7 @@ object ChatNotificationManager {
       lines = snapshotLines,
       enableDirectReply = enableDirectReply && !isChannel,
       vibrate = vibrate,
-      avatarBitmap = cachedAvatar,
+      avatarBitmap = displayAvatar,
       isGroup = isGroup,
       isChannel = isChannel,
       isMuted = isMuted,
@@ -205,7 +222,7 @@ object ChatNotificationManager {
 
     if (cachedAvatar == null && !avatarUrl.isNullOrBlank()) {
       notifyScope.launch {
-        val loaded = loadCircularAvatar(avatarUrl)
+        val loaded = loadRoundedAvatar(avatarUrl)
         if (loaded != null) {
           val latestLines = synchronized(historyLock) {
             activeConversations[conversationId]?.lines?.toList()
@@ -254,26 +271,54 @@ object ChatNotificationManager {
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
-    val selfPerson = Person.Builder().setName("You").build()
-    val avatarIcon = avatarBitmap?.let { IconCompat.createWithBitmap(it) }
+    val selfPerson = Person.Builder().setName("You").setKey("self").build()
+    val avatarIcon = IconCompat.createWithBitmap(avatarBitmap ?: getFallbackAvatarBitmap(conversationId, isGroup))
+    val conversationPerson = Person.Builder()
+      .setName(title)
+      .setKey(conversationId)
+      .setIcon(avatarIcon)
+      .build()
+
+    runCatching {
+      val shortcutIntent = Intent(context, MainActivity::class.java).apply {
+        action = Intent.ACTION_VIEW
+        putExtra(EXTRA_CONVERSATION_ID, conversationId)
+        putExtra(EXTRA_PEER_UID, peerUid)
+      }
+      val shortcut = ShortcutInfoCompat.Builder(context, conversationId)
+        .setShortLabel(title.take(24).ifBlank { "Chat" })
+        .setLongLabel(title.take(40).ifBlank { "Chat" })
+        .setIcon(avatarIcon)
+        .setIntent(shortcutIntent)
+        .setLongLived(true)
+        .setPerson(conversationPerson)
+        .build()
+      ShortcutManagerCompat.pushDynamicShortcut(context, shortcut)
+    }
+
     val style = NotificationCompat.MessagingStyle(selfPerson)
       .setConversationTitle(if (isGroup || isChannel) title else null)
       .setGroupConversation(isGroup)
 
     lines.forEach { line ->
-      val personBuilder = Person.Builder().setName(line.senderName.ifBlank { title })
-      if (!isGroup && avatarIcon != null) {
-        personBuilder.setIcon(avatarIcon)
-      }
+      val personBuilder = Person.Builder()
+        .setName(line.senderName.ifBlank { title })
+        .setKey(if (isGroup) "${conversationId}:${line.senderName}" else conversationId)
+        .setIcon(avatarIcon)
       style.addMessage(line.text, line.timestampMillis, personBuilder.build())
     }
 
+    val latestTimestamp = lines.lastOrNull()?.timestampMillis ?: System.currentTimeMillis()
     val latestText = lines.lastOrNull()?.text.orEmpty()
     val builder = NotificationCompat.Builder(context, CHANNEL_ID)
       .setSmallIcon(R.drawable.ic_stat_chitchat)
       .setContentTitle(title)
       .setContentText(latestText)
+      .setWhen(latestTimestamp)
+      .setShowWhen(true)
       .setStyle(style)
+      .setShortcutId(conversationId)
+      .setLocusId(LocusIdCompat(conversationId))
       .setCategory(NotificationCompat.CATEGORY_MESSAGE)
       .setPriority(NotificationCompat.PRIORITY_HIGH)
       .setGroup(GROUP_KEY_MESSAGES)
@@ -282,11 +327,42 @@ object ChatNotificationManager {
       .setAutoCancel(true)
       .setContentIntent(openPendingIntent)
 
-    if ((isGroup || isChannel) && avatarBitmap != null) {
-      builder.setLargeIcon(avatarBitmap)
-    }
     if (!vibrate) {
       builder.setSilent(true)
+    }
+
+    if (enableDirectReply) {
+      val remoteInput = RemoteInput.Builder(KEY_TEXT_REPLY)
+        .setLabel(context.getString(R.string.notification_reply_hint))
+        .build()
+      val replyIntent = Intent(context, ReplyReceiver::class.java).apply {
+        action = ACTION_REPLY
+        `package` = context.packageName
+        putExtra(EXTRA_CONVERSATION_ID, conversationId)
+        putExtra(EXTRA_PEER_UID, peerUid)
+        putExtra(EXTRA_PEER_NAME, title)
+        putExtra(EXTRA_NOTIFICATION_ID, notificationId)
+      }
+      val mutableFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        PendingIntent.FLAG_MUTABLE
+      } else {
+        0
+      }
+      val replyPendingIntent = PendingIntent.getBroadcast(
+        context,
+        notificationId + 2,
+        replyIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or mutableFlag,
+      )
+      val replyAction = NotificationCompat.Action.Builder(
+        android.R.drawable.ic_menu_send,
+        context.getString(R.string.action_reply),
+        replyPendingIntent,
+      )
+        .addRemoteInput(remoteInput)
+        .setAllowGeneratedReplies(true)
+        .build()
+      builder.addAction(replyAction)
     }
 
     val markReadIntent = Intent(context, ReplyReceiver::class.java).apply {
@@ -331,40 +407,6 @@ object ChatNotificationManager {
       )
     }
 
-    if (enableDirectReply) {
-      val remoteInput = RemoteInput.Builder(KEY_TEXT_REPLY)
-        .setLabel(context.getString(R.string.notification_reply_hint))
-        .build()
-      val replyIntent = Intent(context, ReplyReceiver::class.java).apply {
-        action = ACTION_REPLY
-        `package` = context.packageName
-        putExtra(EXTRA_CONVERSATION_ID, conversationId)
-        putExtra(EXTRA_PEER_UID, peerUid)
-        putExtra(EXTRA_PEER_NAME, title)
-        putExtra(EXTRA_NOTIFICATION_ID, notificationId)
-      }
-      val mutableFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        PendingIntent.FLAG_MUTABLE
-      } else {
-        0
-      }
-      val replyPendingIntent = PendingIntent.getBroadcast(
-        context,
-        notificationId + 2,
-        replyIntent,
-        PendingIntent.FLAG_UPDATE_CURRENT or mutableFlag,
-      )
-      val replyAction = NotificationCompat.Action.Builder(
-        android.R.drawable.ic_menu_send,
-        context.getString(R.string.action_reply),
-        replyPendingIntent,
-      )
-        .addRemoteInput(remoteInput)
-        .setAllowGeneratedReplies(true)
-        .build()
-      builder.addAction(replyAction)
-    }
-
     try {
       NotificationManagerCompat.from(context).notify(notificationId, builder.build())
     } catch (_: SecurityException) {
@@ -379,16 +421,23 @@ object ChatNotificationManager {
       NotificationManagerCompat.from(context).cancel(SUMMARY_NOTIFICATION_ID)
       return
     }
-    val totalMessages = conversations.sumOf { it.lines.size }
+    val totalMessages = conversations.sumOf { maxOf(it.unreadCount, it.lines.size) }
     val inbox = NotificationCompat.InboxStyle()
     conversations.takeLast(6).asReversed().forEach { conv ->
       val last = conv.lines.lastOrNull() ?: return@forEach
-      val lineText = if (conv.isGroup && last.senderName.isNotBlank() && last.senderName != conv.peerName) {
-        "${conv.peerName} (${last.senderName}): ${last.text}"
+      val convCount = maxOf(conv.unreadCount, conv.lines.size)
+      val header = if (convCount > 1) "${conv.peerName} ($convCount)" else conv.peerName
+      val preview = if (conv.isGroup && last.senderName.isNotBlank() && last.senderName != conv.peerName) {
+        "${last.senderName}: ${last.text}"
       } else {
-        "${conv.peerName}: ${last.text}"
+        last.text
       }
-      inbox.addLine(lineText)
+      val formatted = SpannableStringBuilder(header).apply {
+        setSpan(StyleSpan(Typeface.BOLD), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        append("  ")
+        append(preview)
+      }
+      inbox.addLine(formatted)
     }
     val summaryText = if (totalMessages == 1) {
       context.getString(R.string.notification_summary_one, totalMessages)
@@ -407,10 +456,13 @@ object ChatNotificationManager {
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
+    val latestTime = conversations.maxOfOrNull { it.lines.lastOrNull()?.timestampMillis ?: 0L } ?: System.currentTimeMillis()
     val summary = NotificationCompat.Builder(context, CHANNEL_ID)
       .setSmallIcon(R.drawable.ic_stat_chitchat)
       .setContentTitle(context.getString(R.string.notification_summary_title))
       .setContentText(summaryText)
+      .setWhen(latestTime)
+      .setShowWhen(true)
       .setStyle(inbox)
       .setNumber(totalMessages)
       .setGroup(GROUP_KEY_MESSAGES)
@@ -466,7 +518,43 @@ object ChatNotificationManager {
     postSummaryNotification(context)
   }
 
-  private fun loadCircularAvatar(url: String): Bitmap? {
+  private fun getFallbackAvatarBitmap(seed: String, isGroup: Boolean): Bitmap {
+    val key = "$seed:$isGroup"
+    synchronized(fallbackAvatarCache) {
+      fallbackAvatarCache[key]?.let { return it }
+    }
+    val palettes = listOf(
+      0xFF0E3A2A.toInt() to 0xFF34D399.toInt(),
+      0xFF3C1C2E.toInt() to 0xFFF48FB1.toInt(),
+      0xFF103642.toInt() to 0xFF4DD0E1.toInt(),
+      0xFF28284A.toInt() to 0xFFA5B4FC.toInt(),
+      0xFF3B2B16.toInt() to 0xFFFBBF24.toInt(),
+    )
+    val idx = (seed.hashCode() and 0x7fffffff) % palettes.size
+    val (bgColor, fgColor) = palettes[idx]
+    val size = 144
+    val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(out)
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = bgColor }
+    val rect = RectF(0f, 0f, size.toFloat(), size.toFloat())
+    canvas.drawRoundRect(rect, size * 0.28f, size * 0.28f, paint)
+    paint.color = fgColor
+    if (isGroup) {
+      canvas.drawCircle(size * 0.37f, size * 0.39f, size * 0.11f, paint)
+      canvas.drawCircle(size * 0.63f, size * 0.39f, size * 0.11f, paint)
+      canvas.drawArc(RectF(size * 0.17f, size * 0.54f, size * 0.57f, size * 0.86f), 180f, 180f, true, paint)
+      canvas.drawArc(RectF(size * 0.43f, size * 0.54f, size * 0.83f, size * 0.86f), 180f, 180f, true, paint)
+    } else {
+      canvas.drawCircle(size * 0.5f, size * 0.36f, size * 0.15f, paint)
+      canvas.drawArc(RectF(size * 0.22f, size * 0.56f, size * 0.78f, size * 0.94f), 180f, 180f, true, paint)
+    }
+    synchronized(fallbackAvatarCache) {
+      fallbackAvatarCache[key] = out
+    }
+    return out
+  }
+
+  private fun loadRoundedAvatar(url: String): Bitmap? {
     return runCatching {
       val req = Request.Builder()
         .url(url)

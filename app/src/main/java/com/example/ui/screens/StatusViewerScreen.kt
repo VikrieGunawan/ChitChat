@@ -117,25 +117,24 @@ import androidx.compose.ui.unit.sp
 import coil.compose.SubcomposeAsyncImage
 import com.example.R
 import com.example.bridge.InlineAudioPlayer
+import com.example.bridge.WaChannelPreview
 import com.example.bridge.WaLinkPreview
 import com.example.bridge.WaStatus
 import com.example.bridge.WaStatusGroup
 import com.example.ui.components.CachedVideoTexturePlayer
+import com.example.ui.components.DetectedLink
+import com.example.ui.components.DetectedLinkKind
 import com.example.ui.components.UserAvatar
+import com.example.ui.components.extractLinkHost
+import com.example.ui.components.extractSupportedLink
 import com.example.ui.components.formatDuration
+import com.example.ui.components.formatFollowerCount
 import com.example.ui.components.formatMillisRelativeTime
 import kotlinx.coroutines.delay
 
 private val CustomAudiencePurple = Color(0xFF9C4DF4)
 private const val CUSTOM_AUDIENCE_FAQ_URL =
   "https://faq.whatsapp.com/2086758242102995/?cms_platform=android&locale=en_US"
-private val StatusUrlRegex = Regex(
-  pattern = """(https?://[^\s<>"]+|wa\.me/\d+|api\.whatsapp\.com/send\?[^\s<>"]+|tel:\+?\d+)""",
-  option = RegexOption.IGNORE_CASE,
-)
-private val WaMeRegex = Regex("""wa\.me/(\d+)""", RegexOption.IGNORE_CASE)
-private val WaApiPhoneRegex = Regex("""api\.whatsapp\.com/send\?[^#\s]*phone=(\+?\d+)""", RegexOption.IGNORE_CASE)
-private val TelRegex = Regex("""^tel:(\+?\d+)$""", RegexOption.IGNORE_CASE)
 
 internal fun statusTextFontSize(length: Int): TextUnit = when {
   length > 200 -> 17.sp
@@ -151,43 +150,6 @@ internal fun statusTextLineHeight(length: Int): TextUnit = when {
 
 private fun extractPhoneDigits(jid: String): String =
   jid.substringBefore("@").filter { it.isDigit() }
-
-private fun extractStatusLink(text: String): String? {
-  val matches = StatusUrlRegex.findAll(text)
-  for (match in matches) {
-    val raw = match.value.trimEnd('.', ',', '!', '?', ';', ':', ')', '"', '\'', ']')
-    if (raw.contains("chat.whatsapp.com/", ignoreCase = true)) continue
-    return when {
-      raw.startsWith("http://", ignoreCase = true) ||
-        raw.startsWith("https://", ignoreCase = true) ||
-        raw.startsWith("tel:", ignoreCase = true) -> raw
-      else -> "https://$raw"
-    }
-  }
-  return null
-}
-
-private fun extractContactPhoneFromLink(url: String?): String? {
-  if (url.isNullOrBlank()) return null
-  WaMeRegex.find(url)?.groupValues?.getOrNull(1)?.let { digits ->
-    if (digits.isNotEmpty()) return digits
-  }
-  WaApiPhoneRegex.find(url)?.groupValues?.getOrNull(1)?.filter { it.isDigit() }?.let { digits ->
-    if (digits.isNotEmpty()) return digits
-  }
-  TelRegex.find(url)?.groupValues?.getOrNull(1)?.filter { it.isDigit() }?.let { digits ->
-    if (digits.isNotEmpty()) return digits
-  }
-  return null
-}
-
-private fun extractHostLabel(url: String): String {
-  return try {
-    Uri.parse(url).host?.removePrefix("www.").orEmpty().ifBlank { url }
-  } catch (_: Exception) {
-    url
-  }
-}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -206,6 +168,8 @@ fun StatusViewerScreen(
   onHideSender: (String, () -> Unit) -> Unit = { _, _ -> },
   onNotify: (String) -> Unit = {},
   onFetchLinkPreview: (String, (WaLinkPreview?) -> Unit) -> Unit = { _, _ -> },
+  onFetchChannelPreview: (String, (WaChannelPreview?) -> Unit) -> Unit = { _, _ -> },
+  onOpenChannel: (String) -> Unit = {},
   onNextGroup: () -> Unit = {},
   onAddMoreStatus: () -> Unit,
   onBack: () -> Unit,
@@ -254,9 +218,9 @@ fun StatusViewerScreen(
   val musicArtworkUrl = resolveMediaUrl(status.musicArtworkUrl)
   val isKeyboardOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
-  val detectedLink = remember(status.id, status.text) { extractStatusLink(status.text) }
-  val contactLinkPhone = remember(detectedLink) { extractContactPhoneFromLink(detectedLink) }
-  var linkPreview by remember(status.id, detectedLink) { mutableStateOf<WaLinkPreview?>(null) }
+  val detectedLink = remember(status.id, status.text) { extractSupportedLink(status.text) }
+  var linkPreview by remember(status.id, detectedLink?.url) { mutableStateOf<WaLinkPreview?>(null) }
+  var channelPreview by remember(status.id, detectedLink?.channelCode) { mutableStateOf<WaChannelPreview?>(null) }
 
   var isPaused by remember { mutableStateOf(false) }
   var progress by remember(status.id) { mutableFloatStateOf(0f) }
@@ -281,12 +245,21 @@ fun StatusViewerScreen(
   val audienceEmoji = status.audienceEmoji?.takeIf { it.isNotBlank() } ?: "💚"
   val senderPhoneDigits = remember(group.senderJid) { extractPhoneDigits(group.senderJid) }
 
-  LaunchedEffect(status.id, detectedLink, contactLinkPhone) {
+  LaunchedEffect(status.id, detectedLink?.url) {
     linkPreview = null
-    if (!detectedLink.isNullOrBlank() && contactLinkPhone == null) {
-      onFetchLinkPreview(detectedLink) { preview ->
+    channelPreview = null
+    val link = detectedLink ?: return@LaunchedEffect
+    when (link.kind) {
+      DetectedLinkKind.WEB -> onFetchLinkPreview(link.url) { preview ->
         linkPreview = preview
       }
+      DetectedLinkKind.CHANNEL -> {
+        val code = link.channelCode ?: return@LaunchedEffect
+        onFetchChannelPreview(code) { preview ->
+          channelPreview = preview
+        }
+      }
+      DetectedLinkKind.CONTACT -> Unit
     }
   }
 
@@ -1141,19 +1114,33 @@ fun StatusViewerScreen(
     ) {
       if (detectedLink != null) {
         StatusLinkPreviewCard(
-          url = detectedLink,
-          contactPhone = contactLinkPhone,
+          link = detectedLink,
           preview = linkPreview,
+          channelPreview = channelPreview,
           resolveMediaUrl = resolveMediaUrl,
           onClick = {
             audioPlayer.stop()
-            if (contactLinkPhone != null) {
-              onOpenContactByPhone(contactLinkPhone)
-            } else {
-              val launched = runCatching {
-                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(detectedLink)))
-              }.isSuccess
-              if (!launched) onNotify("Unable to open link.")
+            when (detectedLink.kind) {
+              DetectedLinkKind.CONTACT -> {
+                detectedLink.contactPhone?.let { onOpenContactByPhone(it) }
+              }
+              DetectedLinkKind.CHANNEL -> {
+                val jid = channelPreview?.jid
+                if (!jid.isNullOrBlank()) {
+                  onOpenChannel(jid)
+                } else {
+                  val launched = runCatching {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(detectedLink.url)))
+                  }.isSuccess
+                  if (!launched) onNotify("Unable to open channel link.")
+                }
+              }
+              DetectedLinkKind.WEB -> {
+                val launched = runCatching {
+                  context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(detectedLink.url)))
+                }.isSuccess
+                if (!launched) onNotify("Unable to open link.")
+              }
             }
           },
         )
@@ -1264,27 +1251,36 @@ fun StatusViewerScreen(
 
 @Composable
 private fun StatusLinkPreviewCard(
-  url: String,
-  contactPhone: String?,
+  link: DetectedLink,
   preview: WaLinkPreview?,
+  channelPreview: WaChannelPreview?,
   resolveMediaUrl: (String?) -> String?,
   onClick: () -> Unit,
 ) {
-  val thumbUrl = resolveMediaUrl(preview?.imageUrl)
-  val title = when {
-    contactPhone != null -> "+$contactPhone"
-    !preview?.title.isNullOrBlank() -> preview!!.title
-    else -> extractHostLabel(url)
+  val thumbUrl = when (link.kind) {
+    DetectedLinkKind.CHANNEL -> resolveMediaUrl(channelPreview?.avatarUrl)
+    DetectedLinkKind.WEB -> resolveMediaUrl(preview?.imageUrl)
+    DetectedLinkKind.CONTACT -> null
   }
-  val subtitle = when {
-    contactPhone != null -> stringResource(R.string.status_link_open_contact)
-    !preview?.description.isNullOrBlank() -> preview!!.description
-    else -> url
+  val title = when (link.kind) {
+    DetectedLinkKind.CONTACT -> "+${link.contactPhone.orEmpty()}"
+    DetectedLinkKind.CHANNEL -> channelPreview?.name?.takeIf { it.isNotBlank() } ?: "WhatsApp Channel"
+    DetectedLinkKind.WEB -> preview?.title?.takeIf { it.isNotBlank() } ?: extractLinkHost(link.url)
   }
-  val siteLabel = when {
-    contactPhone != null -> null
-    !preview?.siteName.isNullOrBlank() -> preview!!.siteName
-    else -> extractHostLabel(url)
+  val subtitle = when (link.kind) {
+    DetectedLinkKind.CONTACT -> stringResource(R.string.status_link_open_contact)
+    DetectedLinkKind.CHANNEL -> when {
+      (channelPreview?.subscribers ?: 0L) > 0L ->
+        "${formatFollowerCount(channelPreview!!.subscribers)} followers · ${stringResource(R.string.status_link_open_channel)}"
+      !channelPreview?.description.isNullOrBlank() -> channelPreview!!.description
+      else -> stringResource(R.string.status_link_open_channel)
+    }
+    DetectedLinkKind.WEB -> preview?.description?.takeIf { it.isNotBlank() } ?: link.url
+  }
+  val siteLabel = when (link.kind) {
+    DetectedLinkKind.CONTACT -> null
+    DetectedLinkKind.CHANNEL -> stringResource(R.string.status_link_channel_label)
+    DetectedLinkKind.WEB -> preview?.siteName?.takeIf { it.isNotBlank() } ?: extractLinkHost(link.url)
   }
 
   Surface(
@@ -1303,44 +1299,64 @@ private fun StatusLinkPreviewCard(
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-      if (contactPhone != null) {
-        Box(
-          modifier = Modifier
-            .size(48.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(MaterialTheme.colorScheme.primaryContainer),
-          contentAlignment = Alignment.Center,
-        ) {
-          Icon(
-            imageVector = Icons.Rounded.Person,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onPrimaryContainer,
-            modifier = Modifier.size(26.dp),
+      when {
+        link.kind == DetectedLinkKind.CONTACT -> {
+          Box(
+            modifier = Modifier
+              .size(48.dp)
+              .clip(RoundedCornerShape(12.dp))
+              .background(MaterialTheme.colorScheme.primaryContainer),
+            contentAlignment = Alignment.Center,
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Person,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.onPrimaryContainer,
+              modifier = Modifier.size(26.dp),
+            )
+          }
+        }
+        !thumbUrl.isNullOrBlank() -> {
+          SubcomposeAsyncImage(
+            model = thumbUrl,
+            contentDescription = title,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+              .size(56.dp)
+              .clip(RoundedCornerShape(if (link.kind == DetectedLinkKind.CHANNEL) 14.dp else 10.dp)),
           )
         }
-      } else if (!thumbUrl.isNullOrBlank()) {
-        SubcomposeAsyncImage(
-          model = thumbUrl,
-          contentDescription = title,
-          contentScale = ContentScale.Crop,
-          modifier = Modifier
-            .size(56.dp)
-            .clip(RoundedCornerShape(10.dp)),
-        )
-      } else {
-        Box(
-          modifier = Modifier
-            .size(48.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(Color.White.copy(alpha = 0.16f)),
-          contentAlignment = Alignment.Center,
-        ) {
-          Icon(
-            imageVector = Icons.Rounded.Link,
-            contentDescription = null,
-            tint = Color.White,
-            modifier = Modifier.size(24.dp),
-          )
+        link.kind == DetectedLinkKind.CHANNEL -> {
+          Box(
+            modifier = Modifier
+              .size(48.dp)
+              .clip(RoundedCornerShape(14.dp))
+              .background(MaterialTheme.colorScheme.primaryContainer),
+            contentAlignment = Alignment.Center,
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.GraphicEq,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.onPrimaryContainer,
+              modifier = Modifier.size(24.dp),
+            )
+          }
+        }
+        else -> {
+          Box(
+            modifier = Modifier
+              .size(48.dp)
+              .clip(RoundedCornerShape(12.dp))
+              .background(Color.White.copy(alpha = 0.16f)),
+            contentAlignment = Alignment.Center,
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Link,
+              contentDescription = null,
+              tint = Color.White,
+              modifier = Modifier.size(24.dp),
+            )
+          }
         }
       }
       Column(modifier = Modifier.weight(1f)) {

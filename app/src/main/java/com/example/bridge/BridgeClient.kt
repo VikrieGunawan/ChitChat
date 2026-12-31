@@ -163,6 +163,42 @@ class BridgeClient {
     },
   ).mapCatching { it.optLong("mediaSize", 0L) }
 
+  suspend fun fetchChannelPreview(
+    config: BridgeConfig,
+    inviteCode: String,
+  ): Result<WaChannelPreview> = requestJson(
+    config = config,
+    method = "GET",
+    path = "/api/channel-preview?code=${URLEncoder.encode(inviteCode, "UTF-8")}",
+  ).mapCatching { json ->
+    WaChannelPreview(
+      code = json.optString("code", inviteCode),
+      jid = json.optString("jid"),
+      name = json.optString("name", "WhatsApp Channel"),
+      description = json.optString("description"),
+      subscribers = json.optLong("subscribers", 0L),
+      avatarUrl = json.optString("avatarUrl").takeIf { it.isNotBlank() && it != "null" },
+      following = json.optBoolean("following", false),
+    )
+  }
+
+  suspend fun openViewOncePhoto(
+    config: BridgeConfig,
+    jid: String,
+    messageId: String,
+  ): Result<ViewOnceOpenResult> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/messages/${encodeSegment(messageId)}/open-view-once",
+    body = JSONObject().put("jid", jid),
+  ).mapCatching { json ->
+    ViewOnceOpenResult(
+      dataBase64 = json.optString("dataBase64"),
+      mimeType = json.optString("mimeType", "image/jpeg"),
+      message = json.optJSONObject("message")?.let { parseMessage(it) },
+    )
+  }
+
   suspend fun subscribePresence(
     config: BridgeConfig,
     jid: String,
@@ -721,6 +757,8 @@ class BridgeClient {
       hdMediaUrl = json.optString("hdMediaUrl").takeIf { it.isNotBlank() && it != "null" },
       hdMediaSize = json.optLong("hdMediaSize", 0L),
       hdMediaDownloaded = json.optBoolean("hdMediaDownloaded", false),
+      isViewOnce = json.optBoolean("isViewOnce", false),
+      viewOnceOpened = json.optBoolean("viewOnceOpened", false),
     )
   }
 

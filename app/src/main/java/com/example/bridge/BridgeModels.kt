@@ -105,6 +105,8 @@ data class WaMessage(
   val hdMediaUrl: String? = null,
   val hdMediaSize: Long = 0L,
   val hdMediaDownloaded: Boolean = false,
+  val isViewOnce: Boolean = false,
+  val viewOnceOpened: Boolean = false,
 )
 
 data class WaStatus(
@@ -143,6 +145,22 @@ data class WaLinkPreview(
   val description: String = "",
   val imageUrl: String? = null,
   val siteName: String = "",
+)
+
+data class WaChannelPreview(
+  val code: String,
+  val jid: String,
+  val name: String,
+  val description: String = "",
+  val subscribers: Long = 0L,
+  val avatarUrl: String? = null,
+  val following: Boolean = false,
+)
+
+data class ViewOnceOpenResult(
+  val dataBase64: String,
+  val mimeType: String,
+  val message: WaMessage? = null,
 )
 
 data class WaStatusGroup(

@@ -579,6 +579,20 @@ private fun AuthenticatedApp(
         onRetryPending = { msg ->
           if (chatJid.isNotBlank()) vm.retryPendingMessage(chatJid, msg)
         },
+        onFetchLinkPreview = vm::fetchLinkPreview,
+        onFetchChannelPreview = vm::fetchChannelPreview,
+        onOpenChannel = { targetChannelJid ->
+          vm.selectChat(targetChannelJid)
+          navController.navigate("conversation/${Uri.encode(targetChannelJid)}") { launchSingleTop = true }
+        },
+        onOpenContactByPhone = { phone ->
+          vm.startChatWithPhone(phone) { targetJid ->
+            navController.navigate("contact_info/${Uri.encode(targetJid)}") { launchSingleTop = true }
+          }
+        },
+        onOpenViewOnce = { msg, onResult ->
+          vm.openViewOncePhoto(chatJid, msg.id, onResult)
+        },
       )
     }
 
@@ -665,6 +679,12 @@ private fun AuthenticatedApp(
         },
         onNotify = vm::notifyMessage,
         onFetchLinkPreview = vm::fetchLinkPreview,
+        onFetchChannelPreview = vm::fetchChannelPreview,
+        onOpenChannel = { targetChannelJid ->
+          safePopBack("status_viewer/")
+          vm.selectChat(targetChannelJid)
+          navController.navigate("conversation/${Uri.encode(targetChannelJid)}") { launchSingleTop = true }
+        },
         onNextGroup = {
           val next = nextGroup
           if (next != null) {
