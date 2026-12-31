@@ -66,8 +66,10 @@ fun UpdatesScreen(
 ) {
   val myGroup = statusGroups.firstOrNull { it.fromMe }
   val others = statusGroups.filterNot { it.fromMe }
-  val recentGroups = others.filter { group -> group.items.any { !it.viewed && it.id !in viewedStatusIds } }
-  val viewedGroups = others.filter { group -> group.items.all { it.viewed || it.id in viewedStatusIds } }
+  val mutedGroups = others.filter { group -> group.items.all { it.muted } }
+  val unmutedOthers = others.filterNot { group -> group.items.all { it.muted } }
+  val recentGroups = unmutedOthers.filter { group -> group.items.any { !it.viewed && it.id !in viewedStatusIds } }
+  val viewedGroups = unmutedOthers.filter { group -> group.items.all { it.viewed || it.id in viewedStatusIds } }
 
   LazyColumn(
     modifier = modifier.fillMaxSize(),
@@ -235,6 +237,25 @@ fun UpdatesScreen(
           )
         }
         items(items = viewedGroups, key = { "viewed_${it.groupKey}" }) { group ->
+          StatusGroupRow(
+            group = group,
+            viewedCount = group.items.size,
+            avatarUrl = resolveMediaUrl(group.avatarUrl),
+            onClick = { onOpenStatusViewer(group.senderJid) },
+          )
+        }
+      }
+
+      if (mutedGroups.isNotEmpty()) {
+        item {
+          Text(
+            text = stringResource(R.string.status_muted_header),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 4.dp, top = 4.dp),
+          )
+        }
+        items(items = mutedGroups, key = { "muted_${it.groupKey}" }) { group ->
           StatusGroupRow(
             group = group,
             viewedCount = group.items.size,

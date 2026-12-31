@@ -136,8 +136,6 @@ import com.example.ui.components.WaMediaContent
 import com.example.ui.components.formatDuration
 import com.example.ui.components.formatLastSeenMillis
 import com.example.ui.components.formatMillisMessageTime
-import com.example.ui.theme.ReadTickOnDarkBubble
-import com.example.ui.theme.ReadTickOnLightBubble
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -907,19 +905,15 @@ private fun WaMessageBubble(
   val fullBleedNoFooter = isVisualMedia && !hasCaption
   val bubbleColor = when {
     isStickerOnly -> Color.Transparent
-    message.fromMe -> MaterialTheme.colorScheme.primary
+    message.fromMe -> MaterialTheme.colorScheme.primaryContainer
     else -> MaterialTheme.colorScheme.surfaceContainerHigh
   }
   val textColor = when {
     isStickerOnly -> MaterialTheme.colorScheme.onSurfaceVariant
-    message.fromMe -> MaterialTheme.colorScheme.onPrimary
+    message.fromMe -> MaterialTheme.colorScheme.onPrimaryContainer
     else -> MaterialTheme.colorScheme.onSurface
   }
-  val bubbleReadTint = if (bubbleColor.luminance() > 0.5f) {
-    ReadTickOnLightBubble
-  } else {
-    ReadTickOnDarkBubble
-  }
+  val bubbleReadTint = MaterialTheme.colorScheme.primary
   val shape = if (message.fromMe) {
     RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 6.dp)
   } else {
@@ -1008,7 +1002,7 @@ private fun WaMessageBubble(
                   isStarred = isStarred,
                   showReadTicks = showReadTicks,
                   tint = Color.White,
-                  readTint = ReadTickOnDarkBubble,
+                  readTint = MaterialTheme.colorScheme.primaryContainer,
                 )
               }
             } else null,
@@ -1041,7 +1035,7 @@ private fun WaMessageBubble(
                 message = message,
                 isStarred = isStarred,
                 showReadTicks = showReadTicks,
-                tint = textColor.copy(alpha = 0.72f),
+                tint = textColor.copy(alpha = 0.65f),
                 readTint = bubbleReadTint,
               )
             }
@@ -1058,7 +1052,7 @@ private fun WaMessageBubble(
               isStarred = isStarred,
               showReadTicks = showReadTicks,
               tint = MaterialTheme.colorScheme.onSurfaceVariant,
-              readTint = ReadTickOnDarkBubble,
+              readTint = MaterialTheme.colorScheme.primary,
             )
           }
         }

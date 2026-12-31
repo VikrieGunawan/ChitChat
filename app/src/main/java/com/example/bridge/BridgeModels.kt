@@ -126,6 +126,23 @@ data class WaStatus(
   val timestamp: Long = 0L,
   val fromMe: Boolean = false,
   val likedByMe: Boolean = false,
+  val muted: Boolean = false,
+  val isCustomAudience: Boolean = false,
+  val audienceName: String? = null,
+  val audienceEmoji: String? = null,
+  val musicTitle: String? = null,
+  val musicArtist: String? = null,
+  val musicArtworkUrl: String? = null,
+  val musicAudioUrl: String? = null,
+  val musicDurationSeconds: Int = 0,
+)
+
+data class WaLinkPreview(
+  val url: String,
+  val title: String,
+  val description: String = "",
+  val imageUrl: String? = null,
+  val siteName: String = "",
 )
 
 data class WaStatusGroup(

@@ -435,6 +435,36 @@ class BridgeClient {
     body = JSONObject().put("emoji", emoji),
   ).mapCatching { json -> json.optBoolean("likedByMe", emoji.isNotBlank()) }
 
+  suspend fun muteStatusSender(
+    config: BridgeConfig,
+    senderJid: String,
+    muted: Boolean,
+  ): Result<Boolean> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/statuses/mute",
+    body = JSONObject()
+      .put("senderJid", senderJid)
+      .put("muted", muted),
+  ).mapCatching { json -> json.optBoolean("muted", muted) }
+
+  suspend fun fetchLinkPreview(
+    config: BridgeConfig,
+    url: String,
+  ): Result<WaLinkPreview> = requestJson(
+    config = config,
+    method = "GET",
+    path = "/api/link-preview?url=${encodeSegment(url)}",
+  ).mapCatching { json ->
+    WaLinkPreview(
+      url = json.optString("url", url),
+      title = json.optString("title"),
+      description = json.optString("description"),
+      imageUrl = json.optString("imageUrl").takeIf { it.isNotBlank() && it != "null" },
+      siteName = json.optString("siteName"),
+    )
+  }
+
   suspend fun fetchChannels(config: BridgeConfig): Result<List<WaChannel>> = requestJson(
     config = config,
     method = "GET",
@@ -713,6 +743,15 @@ class BridgeClient {
     timestamp = json.optLong("timestamp"),
     fromMe = json.optBoolean("fromMe"),
     likedByMe = json.optBoolean("likedByMe", false),
+    muted = json.optBoolean("muted", false),
+    isCustomAudience = json.optBoolean("isCustomAudience", false),
+    audienceName = json.optString("audienceName").takeIf { it.isNotBlank() && it != "null" },
+    audienceEmoji = json.optString("audienceEmoji").takeIf { it.isNotBlank() && it != "null" },
+    musicTitle = json.optString("musicTitle").takeIf { it.isNotBlank() && it != "null" },
+    musicArtist = json.optString("musicArtist").takeIf { it.isNotBlank() && it != "null" },
+    musicArtworkUrl = json.optString("musicArtworkUrl").takeIf { it.isNotBlank() && it != "null" },
+    musicAudioUrl = json.optString("musicAudioUrl").takeIf { it.isNotBlank() && it != "null" },
+    musicDurationSeconds = json.optInt("musicDurationSeconds", 0),
   )
 
   private fun parseChannel(json: JSONObject): WaChannel = WaChannel(

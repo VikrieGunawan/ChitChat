@@ -513,6 +513,11 @@ private fun AuthenticatedApp(
       LaunchedEffect(chatJid) {
         if (chatJid.isNotBlank()) vm.selectChat(chatJid)
       }
+      androidx.compose.runtime.DisposableEffect(chatJid) {
+        onDispose {
+          if (chatJid.isNotBlank()) vm.clearActiveChatIfMatches(chatJid)
+        }
+      }
 
       val activeChannel = waChannels.firstOrNull { it.jid == chatJid }
       val matchedChat = allChats.firstOrNull { it.jid == chatJid } ?: activeChat?.takeIf { it.jid == chatJid }
@@ -623,7 +628,13 @@ private fun AuthenticatedApp(
       arguments = listOf(navArgument("senderJid") { type = NavType.StringType }),
     ) { backStackEntry ->
       val senderJid = Uri.decode(backStackEntry.arguments?.getString("senderJid").orEmpty())
-      val group = statusGroups.firstOrNull { it.groupKey == senderJid || it.senderJid == senderJid }
+      val viewerList = remember(statusGroups) {
+        val unmuted = statusGroups.filterNot { !it.fromMe && it.items.all { s -> s.muted } }
+        unmuted.ifEmpty { statusGroups }
+      }
+      val groupIndex = viewerList.indexOfFirst { it.groupKey == senderJid || it.senderJid == senderJid }
+      val group = if (groupIndex >= 0) viewerList[groupIndex] else statusGroups.firstOrNull { it.groupKey == senderJid || it.senderJid == senderJid }
+      val nextGroup = if (groupIndex >= 0 && groupIndex < viewerList.lastIndex) viewerList[groupIndex + 1] else null
       StatusViewerScreen(
         group = group,
         viewedStatusIds = chatPreferences.viewedStatusIds,
@@ -635,6 +646,36 @@ private fun AuthenticatedApp(
           vm.replyToStatus(status, text, onSent)
         },
         onToggleLove = vm::toggleStatusLove,
+        onOpenChat = { targetJid ->
+          safePopBack("status_viewer/")
+          navController.navigate("conversation/${Uri.encode(targetJid)}") { launchSingleTop = true }
+        },
+        onOpenContactInfo = { targetJid ->
+          safePopBack("status_viewer/")
+          navController.navigate("contact_info/${Uri.encode(targetJid)}") { launchSingleTop = true }
+        },
+        onOpenContactByPhone = { phone ->
+          vm.startChatWithPhone(phone) { targetJid ->
+            safePopBack("status_viewer/")
+            navController.navigate("contact_info/${Uri.encode(targetJid)}") { launchSingleTop = true }
+          }
+        },
+        onHideSender = { targetJid, onDone ->
+          vm.muteStatusSender(targetJid, true, onDone)
+        },
+        onNotify = vm::notifyMessage,
+        onFetchLinkPreview = vm::fetchLinkPreview,
+        onNextGroup = {
+          val next = nextGroup
+          if (next != null) {
+            navController.navigate("status_viewer/${Uri.encode(next.senderJid)}") {
+              popUpTo(ROUTE_STATUS_VIEWER) { inclusive = true }
+              launchSingleTop = true
+            }
+          } else {
+            safePopBack("status_viewer/")
+          }
+        },
         onAddMoreStatus = {
           safePopBack("status_viewer/")
           navController.navigate(ROUTE_STATUS_EDITOR) { launchSingleTop = true }

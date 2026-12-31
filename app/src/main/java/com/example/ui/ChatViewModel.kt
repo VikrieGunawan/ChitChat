@@ -13,6 +13,7 @@ import com.example.bridge.WaChannel
 import com.example.bridge.WaChat
 import com.example.bridge.WaContact
 import com.example.bridge.WaContactInfo
+import com.example.bridge.WaLinkPreview
 import com.example.bridge.WaMessage
 import com.example.bridge.WaStatus
 import com.example.bridge.WaStatusGroup
@@ -43,6 +44,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -197,7 +199,21 @@ class ChatViewModel(
   val statusGroups: StateFlow<List<WaStatusGroup>> = _waStatuses
     .combine(_waChats) { statuses, chats ->
       val chatsByJid = chats.associateBy { it.jid }
-      statuses
+      val deduped = mutableListOf<WaStatus>()
+      statuses.sortedByDescending { it.timestamp }.forEach { s ->
+        val isDup = deduped.any { d ->
+          d.senderJid == s.senderJid &&
+            d.mediaType == s.mediaType &&
+            s.mediaType == "video" &&
+            s.durationSeconds > 0 &&
+            d.durationSeconds == s.durationSeconds &&
+            d.width == s.width &&
+            d.height == s.height &&
+            kotlin.math.abs(d.timestamp - s.timestamp) < 20_000L
+        }
+        if (!isDup) deduped.add(s)
+      }
+      deduped
         .groupBy { if (it.fromMe) "__me__" else it.senderJid }
         .map { (key, items) ->
           val sortedAsc = items.sortedBy { it.timestamp }
@@ -236,15 +252,17 @@ class ChatViewModel(
       }
     }
     viewModelScope.launch {
-      combine(preferences.bridgeConfig, chatPreferences) { cfg, prefs ->
-        cfg to prefs.notificationsEnabled
-      }.collect { (cfg, notificationsEnabled) ->
-        if (cfg.isConfigured && notificationsEnabled) {
-          BridgeForegroundService.start(appContext)
-        } else {
-          BridgeForegroundService.stop(appContext)
-        }
+      combine(preferences.bridgeConfig, preferences.chatPreferences) { cfg, prefs ->
+        cfg.isConfigured && prefs.notificationsEnabled
       }
+        .distinctUntilChanged()
+        .collect { shouldRun ->
+          if (shouldRun) {
+            BridgeForegroundService.start(appContext)
+          } else {
+            BridgeForegroundService.stop(appContext)
+          }
+        }
     }
     viewModelScope.launch {
       preferences.bridgeConfig.collect { cfg ->
@@ -622,6 +640,12 @@ class ChatViewModel(
         }
         .onFailure { _actionError.value = it.localizedMessage ?: "Invalid phone number." }
       _isBusy.value = false
+    }
+  }
+
+  fun clearActiveChatIfMatches(jid: String) {
+    if (_activeChatJid.value == jid) {
+      selectChat(null)
     }
   }
 
@@ -1130,6 +1154,44 @@ class ChatViewModel(
           _actionError.value = err.localizedMessage ?: "Failed to react to status."
         }
     }
+  }
+
+  fun muteStatusSender(senderJid: String, muted: Boolean, onDone: () -> Unit = {}) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) {
+      _actionError.value = "Link a WhatsApp bridge server first."
+      return
+    }
+    _waStatuses.value = _waStatuses.value.map {
+      if (it.senderJid == senderJid) it.copy(muted = muted) else it
+    }
+    viewModelScope.launch {
+      bridgeClient.muteStatusSender(cfg, senderJid, muted)
+        .onSuccess { onDone() }
+        .onFailure { err ->
+          _waStatuses.value = _waStatuses.value.map {
+            if (it.senderJid == senderJid) it.copy(muted = !muted) else it
+          }
+          _actionError.value = err.localizedMessage ?: "Failed to update status mute."
+        }
+    }
+  }
+
+  fun fetchLinkPreview(url: String, onResult: (WaLinkPreview?) -> Unit) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) {
+      onResult(null)
+      return
+    }
+    viewModelScope.launch {
+      bridgeClient.fetchLinkPreview(cfg, url)
+        .onSuccess { onResult(it) }
+        .onFailure { onResult(null) }
+    }
+  }
+
+  fun notifyMessage(text: String) {
+    _actionNotice.value = text
   }
 
   fun toggleReaction(jid: String, message: WaMessage, emoji: String) {

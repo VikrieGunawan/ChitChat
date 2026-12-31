@@ -155,19 +155,31 @@ class VoiceNoteRecorder(private val context: Context) {
 
 class InlineAudioPlayer {
   private var player: MediaPlayer? = null
+  private var prepared = false
+  private var paused = false
   var activeUrl: String? = null
     private set
 
   fun toggle(url: String, onFinished: () -> Unit): Boolean {
-    if (activeUrl == url && player?.isPlaying == true) {
+    if (activeUrl == url && player != null && !paused) {
       stop()
       return false
     }
     stop()
     return try {
       val mp = MediaPlayer()
+      prepared = false
+      paused = false
       mp.setDataSource(url)
-      mp.setOnPreparedListener { it.start() }
+      mp.setOnPreparedListener {
+        prepared = true
+        if (!paused) {
+          try {
+            it.start()
+          } catch (_: Exception) {
+          }
+        }
+      }
       mp.setOnCompletionListener {
         stop()
         onFinished()
@@ -187,7 +199,24 @@ class InlineAudioPlayer {
     }
   }
 
+  fun setPaused(shouldPause: Boolean) {
+    if (paused == shouldPause) return
+    paused = shouldPause
+    val mp = player ?: return
+    if (!prepared) return
+    try {
+      if (shouldPause) {
+        if (mp.isPlaying) mp.pause()
+      } else {
+        if (!mp.isPlaying) mp.start()
+      }
+    } catch (_: Exception) {
+    }
+  }
+
   fun stop() {
+    prepared = false
+    paused = false
     try {
       player?.stop()
     } catch (_: Exception) {

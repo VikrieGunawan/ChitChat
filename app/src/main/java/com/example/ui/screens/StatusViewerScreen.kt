@@ -1,12 +1,17 @@
 package com.example.ui.screens
 
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -34,28 +40,45 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BrokenImage
+import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PersonOutline
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -66,6 +89,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,26 +99,43 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.SubcomposeAsyncImage
 import com.example.R
 import com.example.bridge.InlineAudioPlayer
+import com.example.bridge.WaLinkPreview
 import com.example.bridge.WaStatus
 import com.example.bridge.WaStatusGroup
 import com.example.ui.components.CachedVideoTexturePlayer
 import com.example.ui.components.UserAvatar
 import com.example.ui.components.formatDuration
 import com.example.ui.components.formatMillisRelativeTime
-import com.example.ui.theme.StatusLoveRed
 import kotlinx.coroutines.delay
+
+private val CustomAudiencePurple = Color(0xFF9C4DF4)
+private const val CUSTOM_AUDIENCE_FAQ_URL =
+  "https://faq.whatsapp.com/2086758242102995/?cms_platform=android&locale=en_US"
+private val StatusUrlRegex = Regex(
+  pattern = """(https?://[^\s<>"]+|wa\.me/\d+|api\.whatsapp\.com/send\?[^\s<>"]+|tel:\+?\d+)""",
+  option = RegexOption.IGNORE_CASE,
+)
+private val WaMeRegex = Regex("""wa\.me/(\d+)""", RegexOption.IGNORE_CASE)
+private val WaApiPhoneRegex = Regex("""api\.whatsapp\.com/send\?[^#\s]*phone=(\+?\d+)""", RegexOption.IGNORE_CASE)
+private val TelRegex = Regex("""^tel:(\+?\d+)$""", RegexOption.IGNORE_CASE)
 
 internal fun statusTextFontSize(length: Int): TextUnit = when {
   length > 200 -> 17.sp
@@ -108,6 +149,47 @@ internal fun statusTextLineHeight(length: Int): TextUnit = when {
   else -> 34.sp
 }
 
+private fun extractPhoneDigits(jid: String): String =
+  jid.substringBefore("@").filter { it.isDigit() }
+
+private fun extractStatusLink(text: String): String? {
+  val matches = StatusUrlRegex.findAll(text)
+  for (match in matches) {
+    val raw = match.value.trimEnd('.', ',', '!', '?', ';', ':', ')', '"', '\'', ']')
+    if (raw.contains("chat.whatsapp.com/", ignoreCase = true)) continue
+    return when {
+      raw.startsWith("http://", ignoreCase = true) ||
+        raw.startsWith("https://", ignoreCase = true) ||
+        raw.startsWith("tel:", ignoreCase = true) -> raw
+      else -> "https://$raw"
+    }
+  }
+  return null
+}
+
+private fun extractContactPhoneFromLink(url: String?): String? {
+  if (url.isNullOrBlank()) return null
+  WaMeRegex.find(url)?.groupValues?.getOrNull(1)?.let { digits ->
+    if (digits.isNotEmpty()) return digits
+  }
+  WaApiPhoneRegex.find(url)?.groupValues?.getOrNull(1)?.filter { it.isDigit() }?.let { digits ->
+    if (digits.isNotEmpty()) return digits
+  }
+  TelRegex.find(url)?.groupValues?.getOrNull(1)?.filter { it.isDigit() }?.let { digits ->
+    if (digits.isNotEmpty()) return digits
+  }
+  return null
+}
+
+private fun extractHostLabel(url: String): String {
+  return try {
+    Uri.parse(url).host?.removePrefix("www.").orEmpty().ifBlank { url }
+  } catch (_: Exception) {
+    url
+  }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun StatusViewerScreen(
   group: WaStatusGroup?,
@@ -118,14 +200,33 @@ fun StatusViewerScreen(
   onDownloadStatusMedia: (WaStatus, (Boolean) -> Unit) -> Unit = { _, _ -> },
   onReply: (WaStatus, String, () -> Unit) -> Unit,
   onToggleLove: (WaStatus) -> Unit = {},
+  onOpenChat: (String) -> Unit = {},
+  onOpenContactInfo: (String) -> Unit = {},
+  onOpenContactByPhone: (String) -> Unit = {},
+  onHideSender: (String, () -> Unit) -> Unit = { _, _ -> },
+  onNotify: (String) -> Unit = {},
+  onFetchLinkPreview: (String, (WaLinkPreview?) -> Unit) -> Unit = { _, _ -> },
+  onNextGroup: () -> Unit = {},
   onAddMoreStatus: () -> Unit,
   onBack: () -> Unit,
 ) {
-  var didPop by remember { mutableStateOf(false) }
+  val context = LocalContext.current
+  val groupKey = group?.groupKey.orEmpty()
+  var didPop by remember(groupKey) { mutableStateOf(false) }
+  val audioPlayer = remember { InlineAudioPlayer() }
+
   val safeExit = {
     if (!didPop) {
       didPop = true
+      audioPlayer.stop()
       onBack()
+    }
+  }
+  val advanceToNextGroup = {
+    if (!didPop) {
+      didPop = true
+      audioPlayer.stop()
+      onNextGroup()
     }
   }
   BackHandler(onBack = safeExit)
@@ -148,6 +249,14 @@ fun StatusViewerScreen(
   val status = items[safeIndex]
   val mediaUrl = resolveMediaUrl(status.mediaUrl)
   val isMediaType = status.mediaType in listOf("image", "video", "voice", "audio")
+  val hasEmbeddedMusic = !status.musicTitle.isNullOrBlank() || !status.musicArtist.isNullOrBlank()
+  val musicAudioUrl = resolveMediaUrl(status.musicAudioUrl)
+  val musicArtworkUrl = resolveMediaUrl(status.musicArtworkUrl)
+  val isKeyboardOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+
+  val detectedLink = remember(status.id, status.text) { extractStatusLink(status.text) }
+  val contactLinkPhone = remember(detectedLink) { extractContactPhoneFromLink(detectedLink) }
+  var linkPreview by remember(status.id, detectedLink) { mutableStateOf<WaLinkPreview?>(null) }
 
   var isPaused by remember { mutableStateOf(false) }
   var progress by remember(status.id) { mutableFloatStateOf(0f) }
@@ -164,8 +273,22 @@ fun StatusViewerScreen(
   var replyText by remember(status.id) { mutableStateOf("") }
   var isTypingReply by remember { mutableStateOf(false) }
   var showDeleteDialog by remember { mutableStateOf(false) }
+  var showHideDialog by remember { mutableStateOf(false) }
+  var showOverflowMenu by remember { mutableStateOf(false) }
+  var showAudienceSheet by remember { mutableStateOf(false) }
 
-  val audioPlayer = remember { InlineAudioPlayer() }
+  val audienceName = status.audienceName?.takeIf { it.isNotBlank() } ?: "Friend"
+  val audienceEmoji = status.audienceEmoji?.takeIf { it.isNotBlank() } ?: "💚"
+  val senderPhoneDigits = remember(group.senderJid) { extractPhoneDigits(group.senderJid) }
+
+  LaunchedEffect(status.id, detectedLink, contactLinkPhone) {
+    linkPreview = null
+    if (!detectedLink.isNullOrBlank() && contactLinkPhone == null) {
+      onFetchLinkPreview(detectedLink) { preview ->
+        linkPreview = preview
+      }
+    }
+  }
 
   LaunchedEffect(status.id, retryNonce) {
     onMarkViewed(status.id)
@@ -174,8 +297,13 @@ fun StatusViewerScreen(
     videoError = false
     videoErrorDetail = ""
     mediaDownloadFailed = false
-    mediaDurationMs = when (status.mediaType) {
-      "video", "voice", "audio" -> if (status.durationSeconds > 0) status.durationSeconds * 1000L else 15_000L
+    mediaDurationMs = when {
+      status.mediaType in listOf("video", "voice", "audio") -> {
+        if (status.durationSeconds > 0) status.durationSeconds * 1000L else 15_000L
+      }
+      hasEmbeddedMusic && status.musicDurationSeconds > 0 -> {
+        (status.musicDurationSeconds * 1000L).coerceIn(6000L, 30_000L)
+      }
       else -> 6000L
     }
     if (isMediaType && !status.mediaDownloaded) {
@@ -186,16 +314,26 @@ fun StatusViewerScreen(
       }
     } else {
       isMediaDownloading = false
-      if ((status.mediaType == "voice" || status.mediaType == "audio") && !mediaUrl.isNullOrBlank()) {
-        val started = audioPlayer.toggle(mediaUrl) { audioPlaying = false }
+      val playableAudio = when {
+        status.mediaType == "voice" || status.mediaType == "audio" -> mediaUrl
+        hasEmbeddedMusic && status.mediaType != "video" -> musicAudioUrl
+        else -> null
+      }
+      if (!playableAudio.isNullOrBlank()) {
+        val started = audioPlayer.toggle(playableAudio) { audioPlaying = false }
         audioPlaying = started
       }
     }
   }
 
-  LaunchedEffect(status.id, status.mediaDownloaded, mediaUrl) {
-    if ((status.mediaType == "voice" || status.mediaType == "audio") && status.mediaDownloaded && !mediaUrl.isNullOrBlank() && !audioPlaying) {
-      val started = audioPlayer.toggle(mediaUrl) { audioPlaying = false }
+  LaunchedEffect(status.id, status.mediaDownloaded, mediaUrl, musicAudioUrl) {
+    val playableAudio = when {
+      (status.mediaType == "voice" || status.mediaType == "audio") && status.mediaDownloaded -> mediaUrl
+      hasEmbeddedMusic && status.mediaType != "video" -> musicAudioUrl
+      else -> null
+    }
+    if (!playableAudio.isNullOrBlank() && !audioPlaying && audioPlayer.activeUrl == null) {
+      val started = audioPlayer.toggle(playableAudio) { audioPlaying = false }
       audioPlaying = started
     }
   }
@@ -205,6 +343,28 @@ fun StatusViewerScreen(
       audioPlayer.stop()
     }
   }
+
+  val holdForModalOrInput = showDeleteDialog ||
+    showHideDialog ||
+    showAudienceSheet ||
+    showOverflowMenu ||
+    isKeyboardOpen ||
+    isTypingReply ||
+    replyText.isNotBlank()
+
+  val holdTimer = isPaused ||
+    holdForModalOrInput ||
+    isMediaDownloading ||
+    (status.mediaType == "image" && isImageLoading && !mediaDownloadFailed) ||
+    (status.mediaType == "video" && isVideoBuffering && !videoError && !mediaDownloadFailed)
+
+  LaunchedEffect(holdTimer) {
+    audioPlayer.setPaused(holdTimer)
+  }
+
+  val latestAllowTapNavigation by rememberUpdatedState(!holdForModalOrInput)
+  val latestSafeIndex by rememberUpdatedState(safeIndex)
+  val latestLastIndex by rememberUpdatedState(items.lastIndex)
 
   if (showDeleteDialog) {
     AlertDialog(
@@ -236,13 +396,116 @@ fun StatusViewerScreen(
     )
   }
 
-  val holdTimer = isPaused ||
-    showDeleteDialog ||
-    isTypingReply ||
-    replyText.isNotBlank() ||
-    isMediaDownloading ||
-    (status.mediaType == "image" && isImageLoading && !mediaDownloadFailed) ||
-    (status.mediaType == "video" && isVideoBuffering && !videoError && !mediaDownloadFailed)
+  if (showHideDialog) {
+    AlertDialog(
+      onDismissRequest = { showHideDialog = false },
+      title = { Text(stringResource(R.string.status_hide_title, group.senderName)) },
+      text = { Text(stringResource(R.string.status_hide_body, group.senderName)) },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            showHideDialog = false
+            audioPlayer.stop()
+            onHideSender(group.senderJid) { safeExit() }
+          },
+          modifier = Modifier.testTag("confirm_hide_status_button"),
+        ) {
+          Text(stringResource(R.string.status_menu_hide))
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showHideDialog = false }) {
+          Text(stringResource(R.string.action_cancel))
+        }
+      },
+    )
+  }
+
+  if (showAudienceSheet) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+      onDismissRequest = { showAudienceSheet = false },
+      sheetState = sheetState,
+      containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 24.dp, vertical = 12.dp)
+          .padding(bottom = 24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+      ) {
+        Box(contentAlignment = Alignment.BottomCenter) {
+          Box(
+            modifier = Modifier
+              .size(88.dp)
+              .clip(CircleShape)
+              .border(BorderStroke(3.dp, CustomAudiencePurple), CircleShape)
+              .padding(5.dp),
+            contentAlignment = Alignment.Center,
+          ) {
+            UserAvatar(
+              name = group.senderName,
+              photoUrl = resolveMediaUrl(group.avatarUrl),
+              size = 74.dp,
+              cornerRadius = 37.dp,
+            )
+          }
+          Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = CustomAudiencePurple,
+            border = BorderStroke(2.dp, MaterialTheme.colorScheme.surfaceContainerHigh),
+            modifier = Modifier.offset(y = 10.dp),
+          ) {
+            Text(
+              text = "$audienceEmoji $audienceName",
+              style = MaterialTheme.typography.labelMedium,
+              color = Color.White,
+              fontWeight = FontWeight.SemiBold,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+            )
+          }
+        }
+        Spacer(modifier = Modifier.height(22.dp))
+        Text(
+          text = stringResource(R.string.status_audience_title, group.senderName),
+          style = MaterialTheme.typography.titleLarge,
+          fontWeight = FontWeight.SemiBold,
+          textAlign = TextAlign.Center,
+          color = MaterialTheme.colorScheme.onSurface,
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        val bodyText = buildAnnotatedString {
+          append(stringResource(R.string.status_audience_body, group.senderName, audienceName))
+          withStyle(
+            SpanStyle(
+              color = MaterialTheme.colorScheme.primary,
+              fontWeight = FontWeight.Medium,
+              textDecoration = TextDecoration.Underline,
+            ),
+          ) {
+            append(stringResource(R.string.status_audience_learn_more))
+          }
+        }
+        Text(
+          text = bodyText,
+          style = MaterialTheme.typography.bodyMedium,
+          textAlign = TextAlign.Center,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable {
+              runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(CUSTOM_AUDIENCE_FAQ_URL)))
+              }
+            }
+            .padding(horizontal = 8.dp, vertical = 6.dp)
+            .testTag("status_audience_learn_more"),
+        )
+      }
+    }
+  }
 
   LaunchedEffect(status.id, holdTimer, mediaDurationMs) {
     val stepMs = 50L
@@ -255,7 +518,7 @@ fun StatusViewerScreen(
     if (safeIndex < items.lastIndex) {
       currentIndex = safeIndex + 1
     } else {
-      safeExit()
+      advanceToNextGroup()
     }
   }
 
@@ -274,18 +537,22 @@ fun StatusViewerScreen(
     Box(
       modifier = Modifier
         .fillMaxSize()
-        .pointerInput(safeIndex, items.size) {
+        .pointerInput(group.groupKey) {
           detectTapGestures(
-            onPress = {
+            onPress = { offset ->
+              val pressStartedAt = System.currentTimeMillis()
               isPaused = true
-              tryAwaitRelease()
+              val released = tryAwaitRelease()
+              val heldMs = System.currentTimeMillis() - pressStartedAt
               isPaused = false
-            },
-            onTap = { offset ->
-              if (offset.x < size.width * 0.3f) {
-                if (safeIndex > 0) currentIndex = safeIndex - 1
-              } else {
-                if (safeIndex < items.lastIndex) currentIndex = safeIndex + 1 else safeExit()
+              if (released && heldMs < 220L && latestAllowTapNavigation) {
+                val idx = latestSafeIndex
+                val lastIdx = latestLastIndex
+                if (offset.x < size.width * 0.3f) {
+                  if (idx > 0) currentIndex = idx - 1
+                } else {
+                  if (idx < lastIdx) currentIndex = idx + 1 else advanceToNextGroup()
+                }
               }
             },
           )
@@ -417,7 +684,7 @@ fun StatusViewerScreen(
             key(status.id, retryNonce) {
               CachedVideoTexturePlayer(
                 url = playUrl,
-                paused = isPaused || isTypingReply || replyText.isNotBlank() || showDeleteDialog,
+                paused = holdTimer,
                 looping = false,
                 onDownloadProgress = { videoDownloadProgress = it },
                 onPrepared = { durationMs ->
@@ -431,7 +698,7 @@ fun StatusViewerScreen(
                   videoError = true
                 },
                 onCompleted = {
-                  if (safeIndex < items.lastIndex) currentIndex = safeIndex + 1 else safeExit()
+                  if (safeIndex < items.lastIndex) currentIndex = safeIndex + 1 else advanceToNextGroup()
                 },
                 modifier = Modifier.fillMaxSize(),
               )
@@ -484,7 +751,7 @@ fun StatusViewerScreen(
           val pulseTransition = rememberInfiniteTransition(label = "status_audio_pulse")
           val pulse by pulseTransition.animateFloat(
             initialValue = 1f,
-            targetValue = if (audioPlaying) 1.14f else 1f,
+            targetValue = if (audioPlaying && !holdTimer) 1.14f else 1f,
             animationSpec = infiniteRepeatable(tween(650), RepeatMode.Reverse),
             label = "audio_pulse",
           )
@@ -542,20 +809,42 @@ fun StatusViewerScreen(
         }
         else -> {
           val (fontFamily, fontWeight) = statusTextStyleForFont(status.font)
-          val display = status.text.ifBlank { "Status" }
-          Text(
-            text = display,
-            color = Color.White,
-            fontSize = statusTextFontSize(display.length),
-            lineHeight = statusTextLineHeight(display.length),
-            letterSpacing = 0.2.sp,
-            fontFamily = fontFamily,
-            fontWeight = fontWeight,
-            textAlign = TextAlign.Center,
+          val display = status.text.ifBlank {
+            if (hasEmbeddedMusic) {
+              status.musicTitle ?: status.musicArtist ?: stringResource(R.string.status_music_preview)
+            } else {
+              "Status"
+            }
+          }
+          Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
             modifier = Modifier
               .fillMaxWidth()
               .padding(horizontal = 32.dp),
-          )
+          ) {
+            if (hasEmbeddedMusic && !musicArtworkUrl.isNullOrBlank()) {
+              SubcomposeAsyncImage(
+                model = musicArtworkUrl,
+                contentDescription = status.musicTitle ?: stringResource(R.string.status_music_preview),
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                  .size(160.dp)
+                  .clip(RoundedCornerShape(20.dp)),
+              )
+            }
+            Text(
+              text = display,
+              color = Color.White,
+              fontSize = statusTextFontSize(display.length),
+              lineHeight = statusTextLineHeight(display.length),
+              letterSpacing = 0.2.sp,
+              fontFamily = fontFamily,
+              fontWeight = fontWeight,
+              textAlign = TextAlign.Center,
+              modifier = Modifier.fillMaxWidth(),
+            )
+          }
         }
       }
     }
@@ -563,9 +852,9 @@ fun StatusViewerScreen(
     Box(
       modifier = Modifier
         .fillMaxWidth()
-        .height(110.dp)
+        .height(130.dp)
         .align(Alignment.TopCenter)
-        .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.55f), Color.Transparent))),
+        .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.58f), Color.Transparent))),
     )
 
     Column(
@@ -616,14 +905,48 @@ fun StatusViewerScreen(
         )
         Spacer(modifier = Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
-          Text(
-            text = group.senderName,
-            style = MaterialTheme.typography.titleMedium,
-            color = Color.White,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-          )
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Text(
+              text = group.senderName,
+              style = MaterialTheme.typography.titleMedium,
+              color = Color.White,
+              fontWeight = FontWeight.SemiBold,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f, fill = false),
+            )
+            if (status.isCustomAudience && !group.fromMe) {
+              Box(
+                modifier = Modifier
+                  .minimumInteractiveComponentSize()
+                  .clip(RoundedCornerShape(16.dp))
+                  .clickable { showAudienceSheet = true }
+                  .testTag("status_audience_pill"),
+                contentAlignment = Alignment.Center,
+              ) {
+                Surface(
+                  shape = RoundedCornerShape(14.dp),
+                  color = Color.White.copy(alpha = 0.24f),
+                ) {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                  ) {
+                    Text(text = audienceEmoji, fontSize = 12.sp)
+                    Icon(
+                      imageVector = Icons.Rounded.KeyboardArrowDown,
+                      contentDescription = audienceName,
+                      tint = Color.White,
+                      modifier = Modifier.size(16.dp),
+                    )
+                  }
+                }
+              }
+            }
+          }
           Text(
             text = "${formatMillisRelativeTime(status.timestamp)} · ${safeIndex + 1}/${items.size}",
             style = MaterialTheme.typography.labelSmall,
@@ -637,6 +960,173 @@ fun StatusViewerScreen(
           ) {
             Icon(Icons.Rounded.Delete, contentDescription = stringResource(R.string.action_delete), tint = Color.White)
           }
+        } else {
+          Box {
+            IconButton(
+              onClick = { showOverflowMenu = true },
+              modifier = Modifier.testTag("status_viewer_menu_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.MoreVert,
+                contentDescription = "More options",
+                tint = Color.White,
+              )
+            }
+            DropdownMenu(
+              expanded = showOverflowMenu,
+              onDismissRequest = { showOverflowMenu = false },
+            ) {
+              DropdownMenuItem(
+                text = { Text(stringResource(R.string.status_menu_message)) },
+                leadingIcon = { Icon(Icons.Rounded.ChatBubbleOutline, contentDescription = null) },
+                onClick = {
+                  showOverflowMenu = false
+                  audioPlayer.stop()
+                  onOpenChat(group.senderJid)
+                },
+                modifier = Modifier.testTag("status_menu_message"),
+              )
+              DropdownMenuItem(
+                text = { Text(stringResource(R.string.status_menu_voice_call)) },
+                leadingIcon = { Icon(Icons.Rounded.Call, contentDescription = null) },
+                onClick = {
+                  showOverflowMenu = false
+                  if (senderPhoneDigits.isNotEmpty()) {
+                    val launched = runCatching {
+                      context.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:+$senderPhoneDigits")))
+                    }.isSuccess
+                    if (!launched) onNotify("Unable to open dialer.")
+                  } else {
+                    onNotify("Phone number unavailable.")
+                  }
+                },
+                modifier = Modifier.testTag("status_menu_voice_call"),
+              )
+              DropdownMenuItem(
+                text = { Text(stringResource(R.string.status_menu_video_call)) },
+                leadingIcon = { Icon(Icons.Rounded.Videocam, contentDescription = null) },
+                onClick = {
+                  showOverflowMenu = false
+                  if (senderPhoneDigits.isNotEmpty()) {
+                    val launched = runCatching {
+                      context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/$senderPhoneDigits")))
+                    }.isSuccess
+                    if (!launched) onNotify("Unable to start video call.")
+                  } else {
+                    onNotify("Phone number unavailable.")
+                  }
+                },
+                modifier = Modifier.testTag("status_menu_video_call"),
+              )
+              DropdownMenuItem(
+                text = { Text(stringResource(R.string.status_menu_view_contact)) },
+                leadingIcon = { Icon(Icons.Rounded.PersonOutline, contentDescription = null) },
+                onClick = {
+                  showOverflowMenu = false
+                  audioPlayer.stop()
+                  onOpenContactInfo(group.senderJid)
+                },
+                modifier = Modifier.testTag("status_menu_view_contact"),
+              )
+              DropdownMenuItem(
+                text = { Text(stringResource(R.string.status_menu_hide)) },
+                leadingIcon = { Icon(Icons.Rounded.VisibilityOff, contentDescription = null) },
+                onClick = {
+                  showOverflowMenu = false
+                  showHideDialog = true
+                },
+                modifier = Modifier.testTag("status_menu_hide"),
+              )
+              DropdownMenuItem(
+                text = { Text(stringResource(R.string.status_menu_report)) },
+                leadingIcon = { Icon(Icons.Rounded.Flag, contentDescription = null) },
+                onClick = {
+                  showOverflowMenu = false
+                  onNotify(context.getString(R.string.status_menu_report_soon))
+                },
+                modifier = Modifier.testTag("status_menu_report"),
+              )
+            }
+          }
+        }
+      }
+
+      if (hasEmbeddedMusic) {
+        Spacer(modifier = Modifier.height(6.dp))
+        Surface(
+          shape = RoundedCornerShape(22.dp),
+          color = Color.Black.copy(alpha = 0.52f),
+          border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+          modifier = Modifier
+            .align(Alignment.CenterHorizontally)
+            .padding(horizontal = 12.dp)
+            .testTag("status_music_pill"),
+        ) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(start = 8.dp, end = if (!musicAudioUrl.isNullOrBlank()) 4.dp else 12.dp, top = 5.dp, bottom = 5.dp),
+          ) {
+            if (!musicArtworkUrl.isNullOrBlank()) {
+              SubcomposeAsyncImage(
+                model = musicArtworkUrl,
+                contentDescription = status.musicTitle ?: stringResource(R.string.status_music_preview),
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                  .size(30.dp)
+                  .clip(RoundedCornerShape(8.dp)),
+              )
+            } else {
+              Box(
+                modifier = Modifier
+                  .size(30.dp)
+                  .clip(RoundedCornerShape(8.dp))
+                  .background(Color.White.copy(alpha = 0.18f)),
+                contentAlignment = Alignment.Center,
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.MusicNote,
+                  contentDescription = null,
+                  tint = Color.White,
+                  modifier = Modifier.size(18.dp),
+                )
+              }
+            }
+            Column(modifier = Modifier.weight(1f, fill = false)) {
+              Text(
+                text = status.musicTitle?.takeIf { it.isNotBlank() } ?: stringResource(R.string.status_music_preview),
+                style = MaterialTheme.typography.labelLarge,
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+              if (!status.musicArtist.isNullOrBlank()) {
+                Text(
+                  text = status.musicArtist,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = Color.White.copy(alpha = 0.78f),
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+            }
+            if (!musicAudioUrl.isNullOrBlank()) {
+              IconButton(
+                onClick = {
+                  val now = audioPlayer.toggle(musicAudioUrl) { audioPlaying = false }
+                  audioPlaying = now
+                },
+                modifier = Modifier.testTag("status_music_toggle_button"),
+              ) {
+                Icon(
+                  imageVector = if (audioPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                  contentDescription = if (audioPlaying) "Pause" else "Play",
+                  tint = Color.White,
+                  modifier = Modifier.size(20.dp),
+                )
+              }
+            }
+          }
         }
       }
     }
@@ -645,10 +1135,31 @@ fun StatusViewerScreen(
       modifier = Modifier
         .fillMaxWidth()
         .align(Alignment.BottomCenter)
-        .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.65f))))
+        .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.68f))))
         .padding(horizontal = 14.dp, vertical = 12.dp),
       horizontalAlignment = Alignment.CenterHorizontally,
     ) {
+      if (detectedLink != null) {
+        StatusLinkPreviewCard(
+          url = detectedLink,
+          contactPhone = contactLinkPhone,
+          preview = linkPreview,
+          resolveMediaUrl = resolveMediaUrl,
+          onClick = {
+            audioPlayer.stop()
+            if (contactLinkPhone != null) {
+              onOpenContactByPhone(contactLinkPhone)
+            } else {
+              val launched = runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(detectedLink)))
+              }.isSuccess
+              if (!launched) onNotify("Unable to open link.")
+            }
+          },
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+      }
+
       if ((status.mediaType == "image" || status.mediaType == "video") && status.text.isNotBlank()) {
         Text(
           text = status.text,
@@ -704,8 +1215,16 @@ fun StatusViewerScreen(
           FilledIconButton(
             onClick = { onToggleLove(status) },
             colors = IconButtonDefaults.filledIconButtonColors(
-              containerColor = Color.Black.copy(alpha = 0.45f),
-              contentColor = if (status.likedByMe) StatusLoveRed else Color.White,
+              containerColor = if (status.likedByMe) {
+                MaterialTheme.colorScheme.primaryContainer
+              } else {
+                Color.Black.copy(alpha = 0.45f)
+              },
+              contentColor = if (status.likedByMe) {
+                MaterialTheme.colorScheme.primary
+              } else {
+                Color.White
+              },
             ),
             modifier = Modifier
               .size(50.dp)
@@ -738,6 +1257,117 @@ fun StatusViewerScreen(
             Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = stringResource(R.string.action_send))
           }
         }
+      }
+    }
+  }
+}
+
+@Composable
+private fun StatusLinkPreviewCard(
+  url: String,
+  contactPhone: String?,
+  preview: WaLinkPreview?,
+  resolveMediaUrl: (String?) -> String?,
+  onClick: () -> Unit,
+) {
+  val thumbUrl = resolveMediaUrl(preview?.imageUrl)
+  val title = when {
+    contactPhone != null -> "+$contactPhone"
+    !preview?.title.isNullOrBlank() -> preview!!.title
+    else -> extractHostLabel(url)
+  }
+  val subtitle = when {
+    contactPhone != null -> stringResource(R.string.status_link_open_contact)
+    !preview?.description.isNullOrBlank() -> preview!!.description
+    else -> url
+  }
+  val siteLabel = when {
+    contactPhone != null -> null
+    !preview?.siteName.isNullOrBlank() -> preview!!.siteName
+    else -> extractHostLabel(url)
+  }
+
+  Surface(
+    onClick = onClick,
+    shape = RoundedCornerShape(16.dp),
+    color = Color.Black.copy(alpha = 0.56f),
+    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
+    modifier = Modifier
+      .fillMaxWidth()
+      .testTag("status_link_preview_card"),
+  ) {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(10.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      if (contactPhone != null) {
+        Box(
+          modifier = Modifier
+            .size(48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.primaryContainer),
+          contentAlignment = Alignment.Center,
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Person,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+            modifier = Modifier.size(26.dp),
+          )
+        }
+      } else if (!thumbUrl.isNullOrBlank()) {
+        SubcomposeAsyncImage(
+          model = thumbUrl,
+          contentDescription = title,
+          contentScale = ContentScale.Crop,
+          modifier = Modifier
+            .size(56.dp)
+            .clip(RoundedCornerShape(10.dp)),
+        )
+      } else {
+        Box(
+          modifier = Modifier
+            .size(48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color.White.copy(alpha = 0.16f)),
+          contentAlignment = Alignment.Center,
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Link,
+            contentDescription = null,
+            tint = Color.White,
+            modifier = Modifier.size(24.dp),
+          )
+        }
+      }
+      Column(modifier = Modifier.weight(1f)) {
+        if (!siteLabel.isNullOrBlank()) {
+          Text(
+            text = siteLabel,
+            style = MaterialTheme.typography.labelSmall,
+            color = Color.White.copy(alpha = 0.72f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+        Text(
+          text = title,
+          style = MaterialTheme.typography.titleSmall,
+          color = Color.White,
+          fontWeight = FontWeight.SemiBold,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+          text = subtitle,
+          style = MaterialTheme.typography.bodySmall,
+          color = Color.White.copy(alpha = 0.82f),
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+        )
       }
     }
   }

@@ -65,7 +65,11 @@ class BridgeForegroundService : Service() {
       .setSmallIcon(R.drawable.ic_stat_chitchat)
       .setContentTitle(getString(R.string.notification_service_title))
       .setContentText(getString(R.string.notification_service_text))
-      .setPriority(NotificationCompat.PRIORITY_LOW)
+      .setPriority(NotificationCompat.PRIORITY_MIN)
+      .setCategory(NotificationCompat.CATEGORY_SERVICE)
+      .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+      .setBadgeIconType(NotificationCompat.BADGE_ICON_NONE)
+      .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_DEFERRED)
       .setOngoing(true)
       .setSilent(true)
       .setShowWhen(false)
@@ -147,6 +151,10 @@ class BridgeForegroundService : Service() {
       delay(backoffMs)
       backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
     }
+  }
+
+  override fun onTimeout(startId: Int, fgsType: Int) {
+    stopSelf(startId)
   }
 
   override fun onDestroy() {

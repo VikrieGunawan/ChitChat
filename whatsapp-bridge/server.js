@@ -536,7 +536,10 @@ const store = {
   presence: new Map(),
   starredMessageIds: new Set(),
   statusRecipients: new Map(),
+  mutedStatusSenders: new Set(),
 };
+const countedUnreadMessageIds = new Set();
+const linkPreviewCache = new Map();
 
 function stripDevice(jid) {
   if (!jid) return "";
@@ -672,6 +675,9 @@ function loadStore() {
     for (const [statusId, list] of Object.entries(raw.statusRecipients || {})) {
       if (statusId && Array.isArray(list)) store.statusRecipients.set(statusId, list);
     }
+    for (const sender of raw.mutedStatusSenders || []) {
+      if (sender) store.mutedStatusSenders.add(resolveCanonicalJid(sender));
+    }
     if (Array.isArray(raw.calls)) store.calls = raw.calls.slice(0, MAX_CALLS);
     pruneUnmappedLidData();
   } catch {
@@ -727,6 +733,7 @@ function scheduleSave() {
         mediaFiles: mediaObj,
         starredMessageIds: Array.from(store.starredMessageIds),
         statusRecipients: statusRecipientsObj,
+        mutedStatusSenders: Array.from(store.mutedStatusSenders),
         calls: store.calls.slice(0, MAX_CALLS),
       };
       fs.writeFileSync(STORE_FILE, JSON.stringify(payload));
@@ -896,6 +903,106 @@ function safeId(input) {
   return String(input || "").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 96);
 }
 
+function extractEmbeddedStatusMeta(rawMessage, inner) {
+  const ctx =
+    inner?.imageMessage?.contextInfo ||
+    inner?.videoMessage?.contextInfo ||
+    inner?.extendedTextMessage?.contextInfo ||
+    inner?.audioMessage?.contextInfo ||
+    inner?.contextInfo ||
+    rawMessage?.extendedTextMessage?.contextInfo ||
+    rawMessage?.imageMessage?.contextInfo ||
+    rawMessage?.videoMessage?.contextInfo ||
+    rawMessage?.messageContextInfo ||
+    null;
+
+  const musicCandidates = [
+    inner?.embeddedMusic,
+    ctx?.embeddedMusic,
+    ctx?.pairedMediaType === 2 ? ctx?.embeddedContent?.embeddedMusic : null,
+    ctx?.embeddedContent?.embeddedMusic,
+    rawMessage?.messageContextInfo?.embeddedMusic,
+    rawMessage?.imageMessage?.annotations?.find?.((a) => a?.embeddedMusic)?.embeddedMusic,
+    rawMessage?.videoMessage?.annotations?.find?.((a) => a?.embeddedMusic)?.embeddedMusic,
+    inner?.imageMessage?.annotations?.find?.((a) => a?.embeddedMusic)?.embeddedMusic,
+    inner?.videoMessage?.annotations?.find?.((a) => a?.embeddedMusic)?.embeddedMusic,
+    Array.isArray(inner?.annotations) ? inner.annotations.find((a) => a?.embeddedMusic)?.embeddedMusic : null,
+  ].filter(Boolean);
+
+  let music = null;
+  if (musicCandidates.length > 0) {
+    const m = musicCandidates[0];
+    music = {
+      title: String(m.title || m.songTitle || m.name || "").trim(),
+      artist: String(m.author || m.artist || m.artistName || "").trim(),
+      artworkUrl: String(m.artworkDirectPath || m.artworkUrl || m.thumbnailUrl || "").trim() || null,
+      audioUrl: String(m.audioUrl || m.directPath || m.musicUrl || m.previewUrl || "").trim() || null,
+      durationSeconds: Number(m.musicContentMediaLength || m.durationSeconds || m.duration || 0),
+    };
+  }
+
+  const rawAudience =
+    ctx?.statusAttributionType ||
+    rawMessage?.messageContextInfo?.statusAttributionType ||
+    inner?.imageMessage?.contextInfo?.statusSourceType ||
+    null;
+  const distName =
+    ctx?.statusDistributionInfo?.listName ||
+    ctx?.audienceName ||
+    rawMessage?.messageContextInfo?.statusAudienceName ||
+    rawMessage?.statusMentionMessage?.message?.extendedTextMessage?.contextInfo?.audienceName ||
+    "";
+  const distEmoji =
+    ctx?.statusDistributionInfo?.emoji ||
+    ctx?.audienceEmoji ||
+    rawMessage?.messageContextInfo?.statusAudienceEmoji ||
+    "";
+  const isCustomAudience = Boolean(
+    distName ||
+    ctx?.isCustomAudience ||
+    rawAudience === 3 ||
+    String(rawAudience || "").toUpperCase().includes("CUSTOM") ||
+    String(rawAudience || "").toUpperCase().includes("CLOSE_FRIEND") ||
+    String(rawAudience || "").toUpperCase().includes("LIST"),
+  );
+
+  return {
+    musicTitle: music?.title || null,
+    musicArtist: music?.artist || null,
+    musicArtworkUrl: music?.artworkUrl || null,
+    musicAudioUrl: music?.audioUrl || null,
+    musicDurationSeconds: music?.durationSeconds || 0,
+    isCustomAudience,
+    audienceName: isCustomAudience ? (distName || "Friend") : null,
+    audienceEmoji: isCustomAudience ? (distEmoji || "💚") : null,
+  };
+}
+
+function unwrapStatusMessage(message) {
+  let current = typeof normalizeMessageContent === "function"
+    ? (normalizeMessageContent(message) || message)
+    : message;
+  for (let i = 0; i < 6 && current; i += 1) {
+    const next =
+      current.deviceSentMessage?.message ||
+      current.ephemeralMessage?.message ||
+      current.viewOnceMessage?.message ||
+      current.viewOnceMessageV2?.message ||
+      current.viewOnceMessageV2Extension?.message ||
+      current.documentWithCaptionMessage?.message ||
+      current.editedMessage?.message?.protocolMessage?.editedMessage ||
+      current.associatedChildMessage?.message ||
+      current.statusMentionMessage?.message ||
+      current.groupStatusMessage?.message ||
+      current.groupStatusMessageV2?.message ||
+      current.groupStatusMentionMessage?.message ||
+      null;
+    if (!next) break;
+    current = next;
+  }
+  return current || message;
+}
+
 function extractMediaAndText(message) {
   if (!message) {
     return {
@@ -909,18 +1016,7 @@ function extractMediaAndText(message) {
       sha256: null,
     };
   }
-  const normalized = typeof normalizeMessageContent === "function"
-    ? (normalizeMessageContent(message) || message)
-    : message;
-  const inner =
-    normalized.deviceSentMessage?.message ||
-    normalized.ephemeralMessage?.message ||
-    normalized.viewOnceMessage?.message ||
-    normalized.viewOnceMessageV2?.message ||
-    normalized.viewOnceMessageV2Extension?.message ||
-    normalized.documentWithCaptionMessage?.message ||
-    normalized.editedMessage?.message?.protocolMessage?.editedMessage ||
-    normalized;
+  const inner = unwrapStatusMessage(message);
 
   if (inner.conversation) {
     return { text: inner.conversation, mediaType: "text", mimetype: null, fileName: null, ptt: false, seconds: 0, hasMedia: false, sha256: null };
@@ -1704,7 +1800,34 @@ function recordMessage(msg, { isHistory = false } = {}) {
 
   if (jid === "status@broadcast") {
     storeRawMessage(msgId, jid, msg);
-    const bgInt = msg.message?.extendedTextMessage?.backgroundArgb;
+    const unwrapped = unwrapStatusMessage(msg.message);
+    const statusMeta = extractEmbeddedStatusMeta(msg.message, unwrapped);
+    if (parsed.mediaType === "unknown") {
+      console.log(`Status unknown payload keys id=${msgId}:`, Object.keys(msg.message || {}), Object.keys(unwrapped || {}));
+    }
+    const duplicateStatus = Array.from(store.statuses.values()).find((s) => {
+      if (s.id === msgId) return false;
+      if (resolveCanonicalJid(s.senderJid) !== senderJid) return false;
+      if (s.mediaType !== parsed.mediaType) return false;
+      if (parsed.sha256 && s.sha256 && s.sha256 === parsed.sha256 && Math.abs((s.timestamp || 0) - timestamp) < 120_000) {
+        return true;
+      }
+      if (
+        parsed.mediaType === "video" &&
+        parsed.seconds > 0 &&
+        s.durationSeconds === parsed.seconds &&
+        (s.width || 0) === (parsed.width || 0) &&
+        (s.height || 0) === (parsed.height || 0) &&
+        Math.abs((s.timestamp || 0) - timestamp) < 20_000
+      ) {
+        return true;
+      }
+      return false;
+    });
+    if (duplicateStatus) {
+      return duplicateStatus;
+    }
+    const bgInt = unwrapped?.extendedTextMessage?.backgroundArgb ?? msg.message?.extendedTextMessage?.backgroundArgb;
     const prevStatus = store.statuses.get(msgId);
     const statusItem = {
       id: msgId,
@@ -1717,14 +1840,24 @@ function recordMessage(msg, { isHistory = false } = {}) {
       backgroundColor: typeof bgInt === "number" ? `#${(bgInt >>> 0).toString(16).padStart(8, "0").slice(2)}` : (prevStatus?.backgroundColor || "#006874"),
       timestamp,
       fromMe,
-      font: Number(msg.message?.extendedTextMessage?.font || prevStatus?.font || 1),
+      font: Number(unwrapped?.extendedTextMessage?.font || msg.message?.extendedTextMessage?.font || prevStatus?.font || 1),
       durationSeconds: parsed.seconds || 0,
       width: parsed.width || 0,
       height: parsed.height || 0,
+      sha256: parsed.sha256 || null,
       mediaDownloaded: cachedNow,
       mediaSize: cachedSize,
       viewed: fromMe ? true : Boolean(prevStatus?.viewed),
       likedByMe: Boolean(prevStatus?.likedByMe),
+      muted: store.mutedStatusSenders.has(senderJid),
+      isCustomAudience: Boolean(statusMeta.isCustomAudience || prevStatus?.isCustomAudience),
+      audienceName: statusMeta.audienceName || prevStatus?.audienceName || null,
+      audienceEmoji: statusMeta.audienceEmoji || prevStatus?.audienceEmoji || null,
+      musicTitle: statusMeta.musicTitle || prevStatus?.musicTitle || null,
+      musicArtist: statusMeta.musicArtist || prevStatus?.musicArtist || null,
+      musicArtworkUrl: statusMeta.musicArtworkUrl || prevStatus?.musicArtworkUrl || null,
+      musicAudioUrl: statusMeta.musicAudioUrl || prevStatus?.musicAudioUrl || null,
+      musicDurationSeconds: statusMeta.musicDurationSeconds || prevStatus?.musicDurationSeconds || 0,
     };
     store.statuses.set(msgId, statusItem);
     scheduleSave();
@@ -2265,7 +2398,7 @@ async function startSocket({ resetAuth = false } = {}) {
               prev.unreadCount = 0;
             }
           } else {
-            prev.unreadCount = Math.max(prevUnread, incomingUnread);
+            prev.unreadCount = incomingUnread;
           }
           if (prev.unreadCount !== prevUnread) {
             console.log(`Unread upsert ${jid}: ${prevUnread} -> ${prev.unreadCount} (raw=${incomingUnread})`);
@@ -2293,11 +2426,7 @@ async function startSocket({ resetAuth = false } = {}) {
         const incomingUnread = toNumericLong(ch.unreadCount);
         if (incomingUnread !== null && incomingUnread >= 0) {
           const prevUnread = Number(prev.unreadCount || 0);
-          if (incomingUnread === 0) {
-            prev.unreadCount = 0;
-          } else {
-            prev.unreadCount = Math.max(prevUnread, incomingUnread);
-          }
+          prev.unreadCount = incomingUnread;
           if (prev.unreadCount !== prevUnread) {
             console.log(`Unread update ${jid}: ${prevUnread} -> ${prev.unreadCount} (raw=${incomingUnread})`);
           }
@@ -2409,19 +2538,23 @@ async function startSocket({ resetAuth = false } = {}) {
         if (
           saved &&
           saved.__isNew &&
-          (type === "notify" || type === "append") &&
+          type === "notify" &&
           !m.key?.fromMe &&
           jid &&
           jid !== "status@broadcast" &&
           !isChannelJid(jid) &&
           !isLidJid(jid)
         ) {
+          const countKey = `${jid}:${saved.id}`;
           const msgTs = toTimestampMs(m.messageTimestamp, Date.now());
           const readAt = lastLocalReadAt.get(jid) || 0;
-          if (msgTs >= readAt - 2000) {
+          const serverUpdatedRecently = Date.now() - (lastServerUnreadAt.get(jid) || 0) < 2500;
+          if (!countedUnreadMessageIds.has(countKey) && msgTs >= readAt - 2000 && !serverUpdatedRecently) {
+            if (countedUnreadMessageIds.size > 10_000) countedUnreadMessageIds.clear();
+            countedUnreadMessageIds.add(countKey);
             const chat = store.chats.get(jid);
             if (chat) {
-              chat.unreadCount = (chat.unreadCount || 0) + 1;
+              chat.unreadCount = Number(chat.unreadCount || 0) + 1;
               store.chats.set(chat.jid, chat);
               incrementedChats.add(chat.jid);
             }
@@ -3624,19 +3757,124 @@ app.delete("/api/messages/:id", requireAuth, async (req, res) => {
 
 app.get("/api/statuses", requireAuth, (_req, res) => {
   const cutoff = Date.now() - 48 * 60 * 60 * 1000;
-  const list = Array.from(store.statuses.values())
+  const deduped = [];
+  const rawList = Array.from(store.statuses.values())
     .filter((s) => (s.timestamp || 0) >= cutoff)
-    .map((s) => {
-      const canon = s.senderJid ? resolveCanonicalJid(s.senderJid) : s.senderJid;
-      return {
-        ...s,
-        senderJid: canon,
-        senderName: s.fromMe ? (connectedUser?.name || "You") : displayNameForJid(canon, s.senderName || "", { allowFallback: true }),
-        avatarUrl: canon && !isLidJid(canon) ? avatarEndpoint(canon) : null,
-      };
-    })
     .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
-  res.json({ statuses: list });
+  for (const s of rawList) {
+    const canon = s.senderJid ? resolveCanonicalJid(s.senderJid) : s.senderJid;
+    const isDup = deduped.some((d) =>
+      d.senderJid === canon &&
+      d.mediaType === s.mediaType &&
+      ((s.sha256 && d.sha256 && d.sha256 === s.sha256 && Math.abs((d.timestamp || 0) - (s.timestamp || 0)) < 120_000) ||
+        (s.mediaType === "video" && s.durationSeconds > 0 && d.durationSeconds === s.durationSeconds && (d.width || 0) === (s.width || 0) && (d.height || 0) === (s.height || 0) && Math.abs((d.timestamp || 0) - (s.timestamp || 0)) < 20_000)),
+    );
+    if (isDup) continue;
+    deduped.push({
+      ...s,
+      senderJid: canon,
+      senderName: s.fromMe ? (connectedUser?.name || "You") : displayNameForJid(canon, s.senderName || "", { allowFallback: true }),
+      avatarUrl: canon && !isLidJid(canon) ? avatarEndpoint(canon) : null,
+      muted: store.mutedStatusSenders.has(canon),
+    });
+  }
+  res.json({ statuses: deduped });
+});
+
+app.post("/api/statuses/mute", requireAuth, async (req, res) => {
+  const rawJid = String(req.body?.senderJid || "").trim();
+  const muted = Boolean(req.body?.muted ?? true);
+  if (!rawJid) return res.status(400).json({ error: "Missing senderJid." });
+  const targetJid = resolveCanonicalJid(rawJid);
+  if (muted) store.mutedStatusSenders.add(targetJid);
+  else store.mutedStatusSenders.delete(targetJid);
+  for (const [id, st] of store.statuses.entries()) {
+    if (resolveCanonicalJid(st.senderJid) === targetJid) {
+      st.muted = muted;
+      store.statuses.set(id, st);
+      broadcast("status_item", st);
+    }
+  }
+  if (sock && connectionState === "connected" && typeof sock.chatModify === "function") {
+    try {
+      await sock.chatModify({ mute: muted ? -1 : null }, targetJid);
+    } catch (err) {
+      console.warn("status mute sync skipped:", err?.message || err);
+    }
+  }
+  scheduleSave();
+  res.json({ ok: true, senderJid: targetJid, muted });
+});
+
+app.get("/api/link-preview", requireAuth, async (req, res) => {
+  const rawUrl = String(req.query?.url || "").trim();
+  if (!rawUrl) return res.status(400).json({ error: "Missing url." });
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return res.status(400).json({ error: "Invalid url." });
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return res.status(400).json({ error: "Unsupported protocol." });
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    host.endsWith(".local") ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+    /^169\.254\./.test(host)
+  ) {
+    return res.status(400).json({ error: "Blocked host." });
+  }
+  const cacheKey = parsed.toString();
+  const cached = linkPreviewCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < 30 * 60_000) {
+    return res.json(cached.data);
+  }
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const resp = await fetch(cacheKey, {
+      redirect: "follow",
+      signal: controller.signal,
+      headers: { "User-Agent": "Mozilla/5.0 (compatible; ChitChatBot/1.0)" },
+    });
+    clearTimeout(timer);
+    if (!resp.ok) return res.json({ url: cacheKey, title: parsed.hostname, description: "", imageUrl: null, siteName: parsed.hostname });
+    const ct = String(resp.headers.get("content-type") || "").toLowerCase();
+    if (!ct.includes("text/html")) {
+      return res.json({ url: cacheKey, title: parsed.hostname, description: "", imageUrl: null, siteName: parsed.hostname });
+    }
+    const html = (await resp.text()).slice(0, 200_000);
+    const pickMeta = (pattern) => {
+      const m = html.match(pattern);
+      return m ? m[1].replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").trim() : "";
+    };
+    const ogTitle = pickMeta(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i) ||
+      pickMeta(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:title["']/i);
+    const titleTag = pickMeta(/<title[^>]*>([^<]+)<\/title>/i);
+    const ogDesc = pickMeta(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i) ||
+      pickMeta(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i);
+    const ogImg = pickMeta(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
+    const siteName = pickMeta(/<meta[^>]+property=["']og:site_name["'][^>]+content=["']([^"']+)["']/i) || parsed.hostname.replace(/^www\./, "");
+    const data = {
+      url: cacheKey,
+      title: (ogTitle || titleTag || siteName).slice(0, 120),
+      description: ogDesc.slice(0, 200),
+      imageUrl: ogImg ? (() => { try { return new URL(ogImg, cacheKey).toString(); } catch { return null; } })() : null,
+      siteName,
+    };
+    if (linkPreviewCache.size > 200) linkPreviewCache.clear();
+    linkPreviewCache.set(cacheKey, { at: Date.now(), data });
+    res.json(data);
+  } catch {
+    res.json({ url: cacheKey, title: parsed.hostname.replace(/^www\./, ""), description: "", imageUrl: null, siteName: parsed.hostname.replace(/^www\./, "") });
+  }
 });
 
 app.post("/api/statuses", requireAuth, async (req, res) => {

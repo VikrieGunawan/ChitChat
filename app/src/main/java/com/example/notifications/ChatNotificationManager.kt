@@ -1,6 +1,7 @@
 package com.example.notifications
 
 import android.Manifest
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -14,6 +15,7 @@ import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
+import android.graphics.RectF
 import android.os.Build
 import android.util.LruCache
 import androidx.core.app.NotificationCompat
@@ -34,7 +36,8 @@ import okhttp3.Request
 
 object ChatNotificationManager {
   const val CHANNEL_ID = "chitchat_messages"
-  const val SERVICE_CHANNEL_ID = "chitchat_background_sync"
+  const val SERVICE_CHANNEL_ID = "chitchat_bg_sync_silent"
+  private const val LEGACY_SERVICE_CHANNEL_ID = "chitchat_background_sync"
   const val GROUP_KEY_MESSAGES = "com.example.chitchat.MESSAGES"
   const val SUMMARY_NOTIFICATION_ID = 1001
   const val SERVICE_NOTIFICATION_ID = 1002
@@ -91,14 +94,21 @@ object ChatNotificationManager {
       }
       manager.createNotificationChannel(channel)
     }
+    if (manager.getNotificationChannel(LEGACY_SERVICE_CHANNEL_ID) != null) {
+      manager.deleteNotificationChannel(LEGACY_SERVICE_CHANNEL_ID)
+    }
     if (manager.getNotificationChannel(SERVICE_CHANNEL_ID) == null) {
       val serviceChannel = NotificationChannel(
         SERVICE_CHANNEL_ID,
         context.getString(R.string.notification_service_channel_name),
-        NotificationManager.IMPORTANCE_LOW,
+        NotificationManager.IMPORTANCE_MIN,
       ).apply {
         description = context.getString(R.string.notification_service_channel_desc)
         setShowBadge(false)
+        enableVibration(false)
+        enableLights(false)
+        setSound(null, null)
+        lockscreenVisibility = Notification.VISIBILITY_SECRET
       }
       manager.createNotificationChannel(serviceChannel)
     }
@@ -268,10 +278,11 @@ object ChatNotificationManager {
       .setPriority(NotificationCompat.PRIORITY_HIGH)
       .setGroup(GROUP_KEY_MESSAGES)
       .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+      .setOnlyAlertOnce(false)
       .setAutoCancel(true)
       .setContentIntent(openPendingIntent)
 
-    if (avatarBitmap != null) {
+    if ((isGroup || isChannel) && avatarBitmap != null) {
       builder.setLargeIcon(avatarBitmap)
     }
     if (!vibrate) {
@@ -372,12 +383,12 @@ object ChatNotificationManager {
     val inbox = NotificationCompat.InboxStyle()
     conversations.takeLast(6).asReversed().forEach { conv ->
       val last = conv.lines.lastOrNull() ?: return@forEach
-      val prefix = when {
-        conv.isGroup -> "${conv.peerName} · ${last.senderName}: "
-        conv.isChannel -> "${conv.peerName}: "
-        else -> "${conv.peerName}: "
+      val lineText = if (conv.isGroup && last.senderName.isNotBlank() && last.senderName != conv.peerName) {
+        "${conv.peerName} (${last.senderName}): ${last.text}"
+      } else {
+        "${conv.peerName}: ${last.text}"
       }
-      inbox.addLine("$prefix${last.text}")
+      inbox.addLine(lineText)
     }
     val summaryText = if (totalMessages == 1) {
       context.getString(R.string.notification_summary_one, totalMessages)
@@ -465,16 +476,18 @@ object ChatNotificationManager {
         if (!resp.isSuccessful) return null
         val bytes = resp.body?.bytes() ?: return null
         val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
-        val size = minOf(raw.width, raw.height).coerceAtMost(192)
-        val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val targetSize = 144
+        val cropSize = minOf(raw.width, raw.height)
+        val srcLeft = (raw.width - cropSize) / 2
+        val srcTop = (raw.height - cropSize) / 2
+        val out = Bitmap.createBitmap(targetSize, targetSize, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        val srcLeft = (raw.width - size) / 2
-        val srcTop = (raw.height - size) / 2
-        val srcRect = Rect(srcLeft, srcTop, srcLeft + size, srcTop + size)
-        val dstRect = Rect(0, 0, size, size)
-        canvas.drawCircle(size / 2f, size / 2f, size / 2f, paint)
+        val cornerRadius = targetSize * 0.28f
+        val dstRect = RectF(0f, 0f, targetSize.toFloat(), targetSize.toFloat())
+        canvas.drawRoundRect(dstRect, cornerRadius, cornerRadius, paint)
         paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
+        val srcRect = Rect(srcLeft, srcTop, srcLeft + cropSize, srcTop + cropSize)
         canvas.drawBitmap(raw, srcRect, dstRect, paint)
         if (raw != out) raw.recycle()
         avatarCache.put(url, out)
