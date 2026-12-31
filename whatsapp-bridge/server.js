@@ -101,6 +101,8 @@ const seenMessageIds = new Set();
 const lastLocalReadAt = new Map();
 const unreadNotifyIdsByChat = new Map();
 const channelPreviewCache = new Map();
+const mediaReuploadCooldown = new Map();
+let stickerSyncInFlight = false;
 
 let hasFfmpeg = false;
 try {
@@ -211,8 +213,10 @@ async function downloadWhatsAppMediaVerified(mediaId, rawMsg, mediaType, label =
   if (rawUrl) {
     try { urlHost = new URL(rawUrl).host; } catch { urlHost = "invalid"; }
   }
+  const dpPrefix = directPath ? directPath.slice(0, 24) : "none";
+  const expEncHex = encShaExpected && encShaExpected.length >= 6 ? encShaExpected.subarray(0, 6).toString("hex") : "none";
   console.warn(
-    `Media diag ${mediaId} (${label}): type=${mediaType} isLottie=${isLottie} isAnim=${Boolean(node.isAnimated)} mime=${node.mimetype || "none"} expectedLen=${toNumericLong(node.fileLength) || 0} keyLen=${mediaKey?.length || 0} encShaLen=${encShaExpected?.length || 0} shaLen=${fileShaExpected?.length || 0} urlHost=${urlHost} hasDirectPath=${Boolean(directPath)}`,
+    `Media diag ${mediaId} (${label}): type=${mediaType} isLottie=${isLottie} isAnim=${Boolean(node.isAnimated)} mime=${node.mimetype || "none"} expectedLen=${toNumericLong(node.fileLength) || 0} keyLen=${mediaKey?.length || 0} encShaLen=${encShaExpected?.length || 0} shaLen=${fileShaExpected?.length || 0} expEnc=${expEncHex} urlHost=${urlHost} dpPrefix=${dpPrefix} hasThumb=${Boolean(node.pngThumbnail)} participant=${rawMsg.key?.participant || "none"} fromMe=${Boolean(rawMsg.key?.fromMe)}`,
   );
 
   if (!mediaKey || mediaKey.length !== 32 || candidates.length === 0) {
@@ -230,19 +234,27 @@ async function downloadWhatsAppMediaVerified(mediaId, rawMsg, mediaType, label =
     try {
       const resp = await withTimeout(
         fetch(cand.url, {
-          headers: { Origin: "https://web.whatsapp.com", "User-Agent": "WhatsApp/2.2412.54 Mozilla/5.0" },
+          headers: {
+            Origin: "https://web.whatsapp.com",
+            "User-Agent": "WhatsApp/2.2412.54 Mozilla/5.0",
+            "Accept-Encoding": "identity",
+          },
         }),
         20_000,
         `fetch-${cand.source}`,
       );
       const ct = resp.headers.get("content-type") || "none";
+      const ce = resp.headers.get("content-encoding") || "none";
+      const cl = resp.headers.get("content-length") || "none";
       const arr = await resp.arrayBuffer();
       const body = Buffer.from(arr);
       if (!resp.ok || body.length <= 10) {
-        console.warn(`Media fetch ${mediaId} [${cand.source}]: status=${resp.status} bytes=${body.length} ct=${ct}`);
+        console.warn(`Media fetch ${mediaId} [${cand.source}]: status=${resp.status} bytes=${body.length} ct=${ct} ce=${ce} cl=${cl}`);
         continue;
       }
       const actualEncSha = crypto.createHash("sha256").update(body).digest();
+      const actEncHex = actualEncSha.subarray(0, 6).toString("hex");
+      const headHex = body.subarray(0, 8).toString("hex");
       const encShaMatch = encShaExpected && encShaExpected.length === 32
         ? crypto.timingSafeEqual(actualEncSha, encShaExpected)
         : null;
@@ -251,7 +263,7 @@ async function downloadWhatsAppMediaVerified(mediaId, rawMsg, mediaType, label =
       const actualMac = crypto.createHmac("sha256", macKey).update(Buffer.concat([iv, fileBytes])).digest().subarray(0, 10);
       const macMatch = crypto.timingSafeEqual(actualMac, expectedMac);
       console.warn(
-        `Media fetch ${mediaId} [${cand.source}]: status=${resp.status} bytes=${body.length} ct=${ct} encShaMatch=${encShaMatch} macMatch=${macMatch}`,
+        `Media fetch ${mediaId} [${cand.source}]: status=${resp.status} bytes=${body.length} ct=${ct} ce=${ce} cl=${cl} head=${headHex} actEnc=${actEncHex} expEnc=${expEncHex} encShaMatch=${encShaMatch} macMatch=${macMatch}`,
       );
       if (!macMatch) continue;
       const decipher = crypto.createDecipheriv("aes-256-cbc", cipherKey, iv);
@@ -1412,31 +1424,39 @@ async function ensureMediaFile(mediaId, jidHint, { force = false } = {}) {
       }
 
       if ((!buffer || buffer.length === 0) && (!primaryErr || shouldRetryMediaReupload(primaryErr)) && typeof sock.updateMediaMessage === "function") {
-        try {
-          console.log(`Requesting WA media reupload for ${mediaId} (${parsed.mediaType})...`);
-          const refreshed = await withTimeout(sock.updateMediaMessage(rawMsg), 20_000, "updateMediaMessage");
-          if (refreshed?.message) {
-            storeRawMessage(mediaId, jidHint, refreshed, parsed.mediaType === "sticker");
-            try {
-              buffer = await withTimeout(
-                downloadMediaMessage(
-                  refreshed,
-                  "buffer",
-                  {},
-                  { logger, reuploadRequest: sock.updateMediaMessage },
-                ),
-                35_000,
-                "downloadMediaMessage-reupload",
-              );
-            } catch (reErr) {
-              console.warn(`downloadMediaMessage after reupload failed for ${mediaId}:`, reErr?.message || reErr);
-              buffer = await downloadWhatsAppMediaVerified(mediaId, refreshed, parsed.mediaType, "reupload");
+        const lastAttempt = mediaReuploadCooldown.get(mediaId) || 0;
+        if (Date.now() - lastAttempt < 60_000) {
+          console.log(`Skipping WA media reupload for ${mediaId} (cooldown)`);
+        } else {
+          mediaReuploadCooldown.set(mediaId, Date.now());
+          try {
+            console.log(
+              `Requesting WA media reupload for ${mediaId} (${parsed.mediaType}) remoteJid=${rawMsg.key?.remoteJid || "none"} participant=${rawMsg.key?.participant || "none"} fromMe=${Boolean(rawMsg.key?.fromMe)}...`,
+            );
+            const refreshed = await withTimeout(sock.updateMediaMessage(rawMsg), 25_000, "updateMediaMessage");
+            if (refreshed?.message) {
+              storeRawMessage(mediaId, jidHint, refreshed, parsed.mediaType === "sticker");
+              try {
+                buffer = await withTimeout(
+                  downloadMediaMessage(
+                    refreshed,
+                    "buffer",
+                    {},
+                    { logger, reuploadRequest: sock.updateMediaMessage },
+                  ),
+                  35_000,
+                  "downloadMediaMessage-reupload",
+                );
+              } catch (reErr) {
+                console.warn(`downloadMediaMessage after reupload failed for ${mediaId}:`, reErr?.message || reErr);
+                buffer = await downloadWhatsAppMediaVerified(mediaId, refreshed, parsed.mediaType, "reupload");
+              }
+            } else {
+              console.warn(`WA media reupload returned empty message for ${mediaId}`);
             }
-          } else {
-            console.warn(`WA media reupload returned empty message for ${mediaId}`);
+          } catch (upErr) {
+            console.warn(`WA media reupload failed for ${mediaId}:`, upErr?.message || upErr);
           }
-        } catch (upErr) {
-          console.warn(`WA media reupload failed for ${mediaId}:`, upErr?.message || upErr);
         }
       }
 
@@ -2902,6 +2922,16 @@ async function startSocket({ resetAuth = false } = {}) {
       }
     });
 
+    sock.ev.on("messages.media-update", (updates) => {
+      for (const item of updates || []) {
+        const id = item?.key?.id || "unknown";
+        const jid = item?.key?.remoteJid || "none";
+        const errCode = item?.error?.output?.statusCode || item?.error?.code || "";
+        const errMsg = item?.error?.message || "";
+        console.log(`WA media-update event: jid=${jid} id=${id} hasUpdate=${Boolean(item?.update)} err=${errCode ? `${errCode} ` : ""}${errMsg || "none"}`);
+      }
+    });
+
     sock.ev.on("messages.update", (updates) => {
       for (const item of updates || []) {
         const rawRemote = stripDevice(item.key?.remoteJid || "");
@@ -3324,6 +3354,28 @@ app.post("/api/stickers/save-from-message", requireAuth, async (req, res) => {
 });
 
 app.post("/api/stickers/sync", requireAuth, async (_req, res) => {
+  if (stickerSyncInFlight) {
+    const stickers = Array.from(store.stickers.values())
+      .filter((s) => s.savedByUser)
+      .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+    return res.json({
+      ok: true,
+      syncInProgress: true,
+      totalStickersInHistory: 0,
+      stickerMetaCount: store.stickerMeta.size,
+      starredFound: store.starredStickers.size,
+      rawAvailable: 0,
+      cachedStickersOnDisk: 0,
+      queued: 0,
+      downloaded: 0,
+      downloadErrors: 0,
+      refetchRequested: 0,
+      appStateResynced: false,
+      stickers,
+    });
+  }
+  stickerSyncInFlight = true;
+  try {
   let appStateResynced = false;
   if (sock && connectionState === "connected" && typeof sock.resyncAppState === "function") {
     try {
@@ -3425,6 +3477,19 @@ app.post("/api/stickers/sync", requireAuth, async (_req, res) => {
     }
   }
 
+  if (downloaded === 0 && downloadErrors > 0) {
+    const probeCandidates = Array.from(store.stickerMeta.values())
+      .filter((m) => m?.id && !store.starredStickers.has(m.id) && !isMediaCached(m.id))
+      .sort((a, b) => (b.messageTimestamp || 0) - (a.messageTimestamp || 0))
+      .slice(0, 2);
+    for (const meta of probeCandidates) {
+      const rebuilt = deserializeStickerMeta(meta);
+      if (!rebuilt) continue;
+      const buf = await downloadWhatsAppMediaVerified(meta.id, rebuilt, "sticker", "probe");
+      console.log(`Sticker probe ${meta.id}: ok=${Boolean(buf?.length)} bytes=${buf?.length || 0} jid=${meta.jid} ts=${meta.messageTimestamp}`);
+    }
+  }
+
   console.log(
     `Starred sticker sync: totalMessages=${totalMessages}, totalStickers=${totalStickersInHistory}, cachedAnyStickers=${cachedAnyStickers}, stickerMeta=${store.stickerMeta.size}, starredArchive=${store.starredStickers.size}, starredSet=${store.starredMessageIds.size}, starredStickers=${starredFound}, rawAvailable=${rawAvailable}, cached=${cachedStickersOnDisk}, queued=${queued}, downloaded=${downloaded}, errors=${downloadErrors}, refetchRequested=${refetchRequested}, appStateResynced=${appStateResynced}`,
   );
@@ -3449,6 +3514,9 @@ app.post("/api/stickers/sync", requireAuth, async (_req, res) => {
     hasFfmpeg,
     stickers,
   });
+  } finally {
+    stickerSyncInFlight = false;
+  }
 });
 
 app.get("/api/contacts", requireAuth, (_req, res) => {
