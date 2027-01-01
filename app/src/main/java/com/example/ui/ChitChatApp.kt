@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
@@ -42,8 +43,6 @@ import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -226,7 +225,6 @@ private fun AuthenticatedApp(
   val actionError by vm.actionError.collectAsStateWithLifecycle()
   val actionNotice by vm.actionNotice.collectAsStateWithLifecycle()
 
-  val snackbarHostState = remember { SnackbarHostState() }
   val navController = rememberNavController()
   var activeTab by remember { mutableStateOf(HomeTab.CHATS) }
 
@@ -264,13 +262,13 @@ private fun AuthenticatedApp(
 
   LaunchedEffect(actionError) {
     val msg = actionError ?: return@LaunchedEffect
-    snackbarHostState.showSnackbar(msg)
+    Toast.makeText(context, msg, if (msg.length > 55) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
     vm.clearError()
   }
 
   LaunchedEffect(actionNotice) {
     val msg = actionNotice ?: return@LaunchedEffect
-    snackbarHostState.showSnackbar(msg)
+    Toast.makeText(context, msg, if (msg.length > 55) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
     vm.clearNotice()
   }
 
@@ -286,7 +284,6 @@ private fun AuthenticatedApp(
       BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useRail = maxWidth >= 600.dp
         Scaffold(
-          snackbarHost = { SnackbarHost(snackbarHostState) },
           contentWindowInsets = WindowInsets(0, 0, 0, 0),
           topBar = {
             TopAppBar(

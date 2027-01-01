@@ -215,8 +215,15 @@ async function downloadWhatsAppMediaVerified(mediaId, rawMsg, mediaType, label =
   }
   const dpPrefix = directPath ? directPath.slice(0, 24) : "none";
   const expEncHex = encShaExpected && encShaExpected.length >= 6 ? encShaExpected.subarray(0, 6).toString("hex") : "none";
+  const mkt = toNumericLong(node.mediaKeyTimestamp) || 0;
+  const msgTs = toTimestampMs(rawMsg.messageTimestamp, 0);
+  let oeHex = "none";
+  const sampleUrl = directUrl || rawUrl;
+  if (sampleUrl) {
+    try { oeHex = new URL(sampleUrl).searchParams.get("oe") || "none"; } catch { oeHex = "none"; }
+  }
   console.warn(
-    `Media diag ${mediaId} (${label}): type=${mediaType} isLottie=${isLottie} isAnim=${Boolean(node.isAnimated)} mime=${node.mimetype || "none"} expectedLen=${toNumericLong(node.fileLength) || 0} keyLen=${mediaKey?.length || 0} encShaLen=${encShaExpected?.length || 0} shaLen=${fileShaExpected?.length || 0} expEnc=${expEncHex} urlHost=${urlHost} dpPrefix=${dpPrefix} hasThumb=${Boolean(node.pngThumbnail)} participant=${rawMsg.key?.participant || "none"} fromMe=${Boolean(rawMsg.key?.fromMe)}`,
+    `Media diag ${mediaId} (${label}): type=${mediaType} isLottie=${isLottie} isAnim=${Boolean(node.isAnimated)} mime=${node.mimetype || "none"} expectedLen=${toNumericLong(node.fileLength) || 0} keyLen=${mediaKey?.length || 0} encShaLen=${encShaExpected?.length || 0} shaLen=${fileShaExpected?.length || 0} expEnc=${expEncHex} urlHost=${urlHost} dpPrefix=${dpPrefix} oe=${oeHex} mkt=${mkt} msgTs=${msgTs} hasThumb=${Boolean(node.pngThumbnail)} participant=${rawMsg.key?.participant || "none"} fromMe=${Boolean(rawMsg.key?.fromMe)}`,
   );
 
   if (!mediaKey || mediaKey.length !== 32 || candidates.length === 0) {
@@ -262,8 +269,10 @@ async function downloadWhatsAppMediaVerified(mediaId, rawMsg, mediaType, label =
       const expectedMac = body.subarray(body.length - 10);
       const actualMac = crypto.createHmac("sha256", macKey).update(Buffer.concat([iv, fileBytes])).digest().subarray(0, 10);
       const macMatch = crypto.timingSafeEqual(actualMac, expectedMac);
+      const lm = !macMatch ? (resp.headers.get("last-modified") || "none") : "";
+      const xMedia = !macMatch ? (resp.headers.get("x-fb-trip-id") || resp.headers.get("x-cache") || "") : "";
       console.warn(
-        `Media fetch ${mediaId} [${cand.source}]: status=${resp.status} bytes=${body.length} ct=${ct} ce=${ce} cl=${cl} head=${headHex} actEnc=${actEncHex} expEnc=${expEncHex} encShaMatch=${encShaMatch} macMatch=${macMatch}`,
+        `Media fetch ${mediaId} [${cand.source}]: status=${resp.status} bytes=${body.length} ct=${ct} ce=${ce} cl=${cl} head=${headHex} actEnc=${actEncHex} expEnc=${expEncHex} encShaMatch=${encShaMatch} macMatch=${macMatch}${!macMatch ? ` lm=${lm}${xMedia ? ` cache=${xMedia}` : ""}` : ""}`,
       );
       if (!macMatch) continue;
       const decipher = crypto.createDecipheriv("aes-256-cbc", cipherKey, iv);
@@ -1126,14 +1135,25 @@ function extractEmbeddedStatusMeta(rawMessage, inner) {
     rawMessage?.messageContextInfo?.statusAttributionType ||
     inner?.imageMessage?.contextInfo?.statusSourceType ||
     null;
+  const distInfo =
+    ctx?.statusDistributionInfo ||
+    inner?.contextInfo?.statusDistributionInfo ||
+    rawMessage?.messageContextInfo?.statusDistributionInfo ||
+    rawMessage?.imageMessage?.contextInfo?.statusDistributionInfo ||
+    rawMessage?.videoMessage?.contextInfo?.statusDistributionInfo ||
+    rawMessage?.extendedTextMessage?.contextInfo?.statusDistributionInfo ||
+    null;
   const distName =
-    ctx?.statusDistributionInfo?.listName ||
+    distInfo?.listName ||
+    distInfo?.name ||
+    distInfo?.audienceName ||
+    ctx?.statusListName ||
     ctx?.audienceName ||
     rawMessage?.messageContextInfo?.statusAudienceName ||
     rawMessage?.statusMentionMessage?.message?.extendedTextMessage?.contextInfo?.audienceName ||
     "";
   const distEmoji =
-    ctx?.statusDistributionInfo?.emoji ||
+    distInfo?.emoji ||
     ctx?.audienceEmoji ||
     rawMessage?.messageContextInfo?.statusAudienceEmoji ||
     "";
@@ -1145,6 +1165,17 @@ function extractEmbeddedStatusMeta(rawMessage, inner) {
     String(rawAudience || "").toUpperCase().includes("CLOSE_FRIEND") ||
     String(rawAudience || "").toUpperCase().includes("LIST"),
   );
+  if (isCustomAudience && !distName) {
+    console.log("Status custom audience missing listName:", {
+      rawAudience,
+      ctxKeys: ctx ? Object.keys(ctx) : [],
+      distKeys: distInfo ? Object.keys(distInfo) : [],
+      metaKeys: rawMessage?.messageContextInfo ? Object.keys(rawMessage.messageContextInfo) : [],
+    });
+  }
+  if (music && !music.artworkUrl && musicCandidates[0]) {
+    console.log("Status music missing artworkUrl:", Object.keys(musicCandidates[0]));
+  }
 
   return {
     musicTitle: music?.title || null,
@@ -1156,6 +1187,35 @@ function extractEmbeddedStatusMeta(rawMessage, inner) {
     audienceName: isCustomAudience ? (distName || "Friend") : null,
     audienceEmoji: isCustomAudience ? (distEmoji || "💚") : null,
   };
+}
+
+function hasViewOnceWrapper(message) {
+  let current = message;
+  for (let i = 0; i < 8 && current && typeof current === "object"; i += 1) {
+    if (
+      current.viewOnceMessage ||
+      current.viewOnceMessageV2 ||
+      current.viewOnceMessageV2Extension ||
+      current.imageMessage?.viewOnce ||
+      current.videoMessage?.viewOnce
+    ) {
+      return true;
+    }
+    const next =
+      current.deviceSentMessage?.message ||
+      current.ephemeralMessage?.message ||
+      current.documentWithCaptionMessage?.message ||
+      current.editedMessage?.message?.protocolMessage?.editedMessage ||
+      current.associatedChildMessage?.message ||
+      current.statusMentionMessage?.message ||
+      current.groupStatusMessage?.message ||
+      current.groupStatusMessageV2?.message ||
+      current.groupStatusMentionMessage?.message ||
+      null;
+    if (!next) break;
+    current = next;
+  }
+  return false;
 }
 
 function unwrapStatusMessage(message) {
@@ -1205,9 +1265,7 @@ function extractMediaAndText(message) {
     return { text: inner.extendedTextMessage.text, mediaType: "text", mimetype: null, fileName: null, ptt: false, seconds: 0, hasMedia: false, sha256: null };
   }
   const isViewOnceWrapped = Boolean(
-    message?.viewOnceMessage ||
-    message?.viewOnceMessageV2 ||
-    message?.viewOnceMessageV2Extension ||
+    hasViewOnceWrapper(message) ||
     inner?.imageMessage?.viewOnce ||
     inner?.videoMessage?.viewOnce,
   );
@@ -1303,6 +1361,22 @@ function extractMediaAndText(message) {
   }
   if (inner.reactionMessage?.text) {
     return { text: inner.reactionMessage.text, mediaType: "reaction", mimetype: null, fileName: null, ptt: false, seconds: 0, width: 0, height: 0, fileSize: 0, hasMedia: false, sha256: null };
+  }
+  if (isViewOnceWrapped) {
+    return {
+      text: "Photo",
+      mediaType: "image",
+      mimetype: "image/jpeg",
+      fileName: null,
+      ptt: false,
+      seconds: 0,
+      width: 0,
+      height: 0,
+      fileSize: 0,
+      hasMedia: false,
+      isViewOnce: true,
+      sha256: null,
+    };
   }
   return { text: "", mediaType: "unknown", mimetype: null, fileName: null, ptt: false, seconds: 0, width: 0, height: 0, fileSize: 0, hasMedia: false, sha256: null };
 }
@@ -1405,13 +1479,8 @@ async function ensureMediaFile(mediaId, jidHint, { force = false } = {}) {
       let primaryErr = null;
       try {
         buffer = await withTimeout(
-          downloadMediaMessage(
-            rawMsg,
-            "buffer",
-            {},
-            { logger, reuploadRequest: sock.updateMediaMessage },
-          ),
-          35_000,
+          downloadMediaMessage(rawMsg, "buffer", {}, { logger }),
+          30_000,
           "downloadMediaMessage",
         );
       } catch (err) {
@@ -1429,22 +1498,30 @@ async function ensureMediaFile(mediaId, jidHint, { force = false } = {}) {
           console.log(`Skipping WA media reupload for ${mediaId} (cooldown)`);
         } else {
           mediaReuploadCooldown.set(mediaId, Date.now());
+          const targetJid = resolveCanonicalJid(jidHint || rawMsg.key?.remoteJid || "");
+          let resolvedParticipant = rawMsg.key?.participant || "";
+          if (!resolvedParticipant && isGroupJid(targetJid) && !rawMsg.key?.fromMe) {
+            const msgHit = (store.messages.get(targetJid) || []).find((m) => m.id === mediaId);
+            const archiveHit = store.starredStickers.get(mediaId);
+            const candidate = msgHit?.senderId || archiveHit?.senderId || "";
+            if (candidate && !isGroupJid(candidate)) {
+              resolvedParticipant = candidate;
+            }
+          }
+          const reuploadMsg = resolvedParticipant && !rawMsg.key?.participant
+            ? { ...rawMsg, key: { ...rawMsg.key, participant: resolvedParticipant } }
+            : rawMsg;
           try {
             console.log(
-              `Requesting WA media reupload for ${mediaId} (${parsed.mediaType}) remoteJid=${rawMsg.key?.remoteJid || "none"} participant=${rawMsg.key?.participant || "none"} fromMe=${Boolean(rawMsg.key?.fromMe)}...`,
+              `Requesting WA media reupload for ${mediaId} (${parsed.mediaType}) remoteJid=${reuploadMsg.key?.remoteJid || "none"} participant=${reuploadMsg.key?.participant || "none"} fromMe=${Boolean(reuploadMsg.key?.fromMe)}...`,
             );
-            const refreshed = await withTimeout(sock.updateMediaMessage(rawMsg), 25_000, "updateMediaMessage");
+            const refreshed = await withTimeout(sock.updateMediaMessage(reuploadMsg), 15_000, "updateMediaMessage");
             if (refreshed?.message) {
               storeRawMessage(mediaId, jidHint, refreshed, parsed.mediaType === "sticker");
               try {
                 buffer = await withTimeout(
-                  downloadMediaMessage(
-                    refreshed,
-                    "buffer",
-                    {},
-                    { logger, reuploadRequest: sock.updateMediaMessage },
-                  ),
-                  35_000,
+                  downloadMediaMessage(refreshed, "buffer", {}, { logger }),
+                  30_000,
                   "downloadMediaMessage-reupload",
                 );
               } catch (reErr) {
@@ -2129,11 +2206,14 @@ function recordMessage(msg, { isHistory = false } = {}) {
     }
     const bgInt = unwrapped?.extendedTextMessage?.backgroundArgb ?? msg.message?.extendedTextMessage?.backgroundArgb;
     const prevStatus = store.statuses.get(msgId);
+    const isStatusPlaceholder =
+      (parsed.mediaType === "image" && String(parsed.text || "").trim().toLowerCase() === "photo") ||
+      (parsed.mediaType === "video" && String(parsed.text || "").trim().toLowerCase() === "video");
     const statusItem = {
       id: msgId,
       senderJid,
       senderName: fromMe ? (connectedUser?.name || "You") : senderName,
-      text: parsed.text,
+      text: isStatusPlaceholder ? "" : parsed.text,
       mediaType: parsed.mediaType,
       mediaUrl,
       avatarUrl: fromMe ? (connectedUser?.id ? avatarEndpoint(connectedUser.id) : null) : avatarEndpoint(senderJid),
@@ -2196,6 +2276,9 @@ function recordMessage(msg, { isHistory = false } = {}) {
     viewOnceOpened: false,
     reactions: {},
   };
+  if (normalized.isViewOnce) {
+    console.log(`View once detected: jid=${jid} id=${msgId} fromMe=${fromMe} hasMedia=${parsed.hasMedia} keys=${Object.keys(msg.message || {}).join(",")}`);
+  }
 
   const list = store.messages.get(jid) || [];
   const existingById = list.find((m) => m.id === normalized.id);
@@ -2740,15 +2823,16 @@ async function startSocket({ resetAuth = false } = {}) {
           if (incomingUnread === 0) {
             prev.unreadCount = 0;
             unreadNotifyIdsByChat.delete(jid);
+            lastServerUnreadAt.delete(jid);
           } else {
             prev.unreadCount = prev.isGroup
               ? Math.max(incomingUnread, localCount)
               : Math.max(incomingUnread, localCount);
+            lastServerUnreadAt.set(jid, Date.now());
           }
           if (prev.unreadCount !== prevUnread) {
             console.log(`Unread update ${jid}: ${prevUnread} -> ${prev.unreadCount} (raw=${incomingUnread} local=${localCount})`);
           }
-          lastServerUnreadAt.set(jid, Date.now());
         }
         if (typeof ch.archived === "boolean") prev.archived = ch.archived;
         if (typeof ch.pinned === "number" || typeof ch.pinned === "boolean") prev.pinned = Boolean(ch.pinned);
@@ -2866,7 +2950,7 @@ async function startSocket({ resetAuth = false } = {}) {
           const countKey = `${jid}:${saved.id}`;
           const msgTs = toTimestampMs(m.messageTimestamp, Date.now());
           const readAt = lastLocalReadAt.get(jid) || 0;
-          if (!countedUnreadMessageIds.has(countKey) && msgTs >= readAt - 2000) {
+          if (!countedUnreadMessageIds.has(countKey) && msgTs > readAt) {
             if (countedUnreadMessageIds.size > 10_000) countedUnreadMessageIds.clear();
             countedUnreadMessageIds.add(countKey);
             let localSet = unreadNotifyIdsByChat.get(jid);
@@ -2878,7 +2962,10 @@ async function startSocket({ resetAuth = false } = {}) {
             const chat = store.chats.get(jid);
             if (chat) {
               const prevUnread = Number(chat.unreadCount || 0);
-              const nextUnread = Math.max(prevUnread + (prevUnread === 0 && Date.now() - (lastServerUnreadAt.get(jid) || 0) < 1500 ? 0 : 1), localSet.size);
+              const serverRecent = Date.now() - (lastServerUnreadAt.get(jid) || 0) < 2500;
+              const nextUnread = serverRecent && prevUnread >= localSet.size
+                ? Math.max(prevUnread, localSet.size)
+                : Math.max(prevUnread + 1, localSet.size);
               if (nextUnread !== prevUnread) {
                 chat.unreadCount = nextUnread;
                 store.chats.set(chat.jid, chat);
@@ -2928,7 +3015,8 @@ async function startSocket({ resetAuth = false } = {}) {
         const jid = item?.key?.remoteJid || "none";
         const errCode = item?.error?.output?.statusCode || item?.error?.code || "";
         const errMsg = item?.error?.message || "";
-        console.log(`WA media-update event: jid=${jid} id=${id} hasUpdate=${Boolean(item?.update)} err=${errCode ? `${errCode} ` : ""}${errMsg || "none"}`);
+        const updateKeys = item?.update && typeof item.update === "object" ? Object.keys(item.update).join(",") : "";
+        console.log(`WA media-update event: jid=${jid} id=${id} hasUpdate=${Boolean(item?.update)}${updateKeys ? ` keys=${updateKeys}` : ""} err=${errCode ? `${errCode} ` : ""}${errMsg || "none"}`);
       }
     });
 
@@ -4055,6 +4143,7 @@ app.post("/api/chats/:jid/media", requireAuth, async (req, res) => {
 app.post("/api/chats/:jid/read", requireAuth, async (req, res) => {
   const jid = resolveCanonicalJid(decodeURIComponent(req.params.jid));
   lastLocalReadAt.set(jid, Date.now());
+  lastServerUnreadAt.delete(jid);
   unreadNotifyIdsByChat.delete(jid);
   const chat = store.chats.get(jid);
   if (chat) {

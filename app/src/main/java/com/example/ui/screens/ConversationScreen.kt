@@ -240,6 +240,13 @@ fun ConversationScreen(
     }
   }
 
+  var unreadAnchorKey by remember(chatJid) { mutableStateOf<String?>(null) }
+  var unreadAnchorCount by remember(chatJid) { mutableIntStateOf(0) }
+  val clearUnreadDivider = {
+    unreadAnchorKey = null
+    unreadAnchorCount = 0
+  }
+
   val visualMediaPicker = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.PickVisualMedia(),
   ) { uri ->
@@ -247,6 +254,7 @@ fun ConversationScreen(
       scope.launch {
         MediaIoHelper.readUriPayload(context, uri, "image").onSuccess { payload ->
           onSendMedia(payload.mediaType, payload.base64, null, payload.mimeType, draft.trim().ifBlank { null }, payload.fileName, false, replyTarget, 0)
+          clearUnreadDivider()
           if (draft.isNotBlank()) draft = ""
           replyTarget = null
         }
@@ -261,6 +269,7 @@ fun ConversationScreen(
       scope.launch {
         MediaIoHelper.readUriPayload(context, uri, "sticker").onSuccess { payload ->
           onUploadAndSendSticker(payload.base64, replyTarget)
+          clearUnreadDivider()
           replyTarget = null
           showEmojiPanel = false
         }
@@ -275,6 +284,7 @@ fun ConversationScreen(
       scope.launch {
         MediaIoHelper.readUriPayload(context, uri, "document").onSuccess { payload ->
           onSendMedia(payload.mediaType, payload.base64, null, payload.mimeType, draft.trim().ifBlank { null }, payload.fileName, false, replyTarget, 0)
+          clearUnreadDivider()
           if (draft.isNotBlank()) draft = ""
           replyTarget = null
         }
@@ -303,8 +313,6 @@ fun ConversationScreen(
     filtered.distinctBy { it.localKey.ifBlank { it.id } }
   }
   val reversedMessages = remember(visibleMessages) { visibleMessages.asReversed() }
-  var unreadAnchorKey by remember(chatJid) { mutableStateOf<String?>(null) }
-  var unreadAnchorCount by remember(chatJid) { mutableIntStateOf(0) }
   var didInitialScroll by remember(chatJid) { mutableStateOf(false) }
 
   LaunchedEffect(chatJid, visibleMessages.size, initialUnreadCount, searchQuery) {
@@ -652,6 +660,7 @@ fun ConversationScreen(
               },
               onStickerPicked = { sticker ->
                 onSendMedia("sticker", null, sticker.id, sticker.mimeType, null, null, false, replyTarget, 0)
+                clearUnreadDivider()
                 replyTarget = null
               },
               onAddStickerClick = {
@@ -756,6 +765,7 @@ fun ConversationScreen(
                   replyTarget,
                   durationSec,
                 )
+                clearUnreadDivider()
                 replyTarget = null
               }
             },
@@ -763,6 +773,7 @@ fun ConversationScreen(
               val outgoing = draft.trim()
               if (outgoing.isNotEmpty()) {
                 onSendMessage(outgoing, replyTarget)
+                clearUnreadDivider()
                 draft = ""
                 replyTarget = null
                 showEmojiPanel = false
@@ -978,7 +989,7 @@ private fun WaMessageBubble(
   val isStickerOnly = message.mediaType == "sticker"
   val isViewOncePhoto = message.isViewOnce
   val isVisualMedia = !isViewOncePhoto && (message.mediaType == "image" || message.mediaType == "video")
-  val hasCaption = !isViewOncePhoto && message.text.isNotBlank() && !isMediaPlaceholderText(message)
+  val hasCaption = !isViewOncePhoto && message.text.isNotBlank() && (message.mediaType == "unknown" || !isMediaPlaceholderText(message))
   val fullBleedNoFooter = isVisualMedia && !hasCaption
   val detectedLink = remember(message.id, message.text, allowLinkPreview, message.mediaType) {
     if (allowLinkPreview && message.mediaType == "text") extractSupportedLink(message.text) else null
@@ -1079,19 +1090,32 @@ private fun WaMessageBubble(
         if (isViewOncePhoto) {
           Row(
             modifier = Modifier
+              .widthIn(min = 124.dp)
               .clip(RoundedCornerShape(12.dp))
               .clickable(enabled = !message.viewOnceOpened) { onOpenViewOnceClick() }
               .padding(vertical = 4.dp, horizontal = 2.dp)
               .testTag("view_once_message_row"),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
           ) {
-            Icon(
-              imageVector = if (message.viewOnceOpened) Icons.Rounded.MotionPhotosOff else Icons.Rounded.LooksOne,
-              contentDescription = null,
-              tint = if (message.viewOnceOpened) textColor.copy(alpha = 0.55f) else MaterialTheme.colorScheme.primary,
-              modifier = Modifier.size(22.dp),
-            )
+            Surface(
+              shape = CircleShape,
+              color = if (message.viewOnceOpened) {
+                textColor.copy(alpha = 0.1f)
+              } else {
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
+              },
+              modifier = Modifier.size(30.dp),
+            ) {
+              Box(contentAlignment = Alignment.Center) {
+                Icon(
+                  imageVector = if (message.viewOnceOpened) Icons.Rounded.MotionPhotosOff else Icons.Rounded.LooksOne,
+                  contentDescription = null,
+                  tint = if (message.viewOnceOpened) textColor.copy(alpha = 0.6f) else MaterialTheme.colorScheme.primary,
+                  modifier = Modifier.size(18.dp),
+                )
+              }
+            }
             Text(
               text = stringResource(if (message.viewOnceOpened) R.string.view_once_opened else R.string.view_once_photo),
               style = MaterialTheme.typography.bodyLarge.copy(

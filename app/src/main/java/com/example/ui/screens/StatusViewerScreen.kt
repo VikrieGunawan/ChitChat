@@ -42,6 +42,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BrokenImage
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
@@ -240,6 +241,7 @@ fun StatusViewerScreen(
   var showHideDialog by remember { mutableStateOf(false) }
   var showOverflowMenu by remember { mutableStateOf(false) }
   var showAudienceSheet by remember { mutableStateOf(false) }
+  var showAudioSheet by remember { mutableStateOf(false) }
 
   val audienceName = status.audienceName?.takeIf { it.isNotBlank() } ?: "Friend"
   val audienceEmoji = status.audienceEmoji?.takeIf { it.isNotBlank() } ?: "💚"
@@ -320,6 +322,7 @@ fun StatusViewerScreen(
   val holdForModalOrInput = showDeleteDialog ||
     showHideDialog ||
     showAudienceSheet ||
+    showAudioSheet ||
     showOverflowMenu ||
     isKeyboardOpen ||
     isTypingReply ||
@@ -405,56 +408,58 @@ fun StatusViewerScreen(
         modifier = Modifier
           .fillMaxWidth()
           .padding(horizontal = 24.dp, vertical = 12.dp)
-          .padding(bottom = 24.dp),
+          .padding(bottom = 28.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
       ) {
         Box(contentAlignment = Alignment.BottomCenter) {
           Box(
             modifier = Modifier
-              .size(88.dp)
+              .size(98.dp)
               .clip(CircleShape)
               .border(BorderStroke(3.dp, CustomAudiencePurple), CircleShape)
-              .padding(5.dp),
+              .padding(4.dp),
             contentAlignment = Alignment.Center,
           ) {
             UserAvatar(
               name = group.senderName,
               photoUrl = resolveMediaUrl(group.avatarUrl),
-              size = 74.dp,
-              cornerRadius = 37.dp,
+              size = 86.dp,
+              cornerRadius = 43.dp,
             )
           }
           Surface(
-            shape = RoundedCornerShape(14.dp),
-            color = CustomAudiencePurple,
-            border = BorderStroke(2.dp, MaterialTheme.colorScheme.surfaceContainerHigh),
-            modifier = Modifier.offset(y = 10.dp),
+            shape = RoundedCornerShape(20.dp),
+            color = Color(0xFF1F2428),
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+            modifier = Modifier.offset(y = 14.dp),
           ) {
             Text(
               text = "$audienceEmoji $audienceName",
-              style = MaterialTheme.typography.labelMedium,
+              style = MaterialTheme.typography.labelLarge,
               color = Color.White,
-              fontWeight = FontWeight.SemiBold,
-              modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+              fontWeight = FontWeight.Medium,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
             )
           }
         }
-        Spacer(modifier = Modifier.height(22.dp))
+        Spacer(modifier = Modifier.height(30.dp))
         Text(
           text = stringResource(R.string.status_audience_title, group.senderName),
-          style = MaterialTheme.typography.titleLarge,
+          style = MaterialTheme.typography.headlineSmall,
           fontWeight = FontWeight.SemiBold,
           textAlign = TextAlign.Center,
           color = MaterialTheme.colorScheme.onSurface,
         )
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(10.dp))
         val bodyText = buildAnnotatedString {
           append(stringResource(R.string.status_audience_body, group.senderName, audienceName))
           withStyle(
             SpanStyle(
               color = MaterialTheme.colorScheme.primary,
               fontWeight = FontWeight.Medium,
-              textDecoration = TextDecoration.Underline,
+              textDecoration = TextDecoration.None,
             ),
           ) {
             append(stringResource(R.string.status_audience_learn_more))
@@ -476,6 +481,94 @@ fun StatusViewerScreen(
             .padding(horizontal = 8.dp, vertical = 6.dp)
             .testTag("status_audience_learn_more"),
         )
+      }
+    }
+  }
+
+  if (showAudioSheet && hasEmbeddedMusic) {
+    val audioSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+      onDismissRequest = { showAudioSheet = false },
+      sheetState = audioSheetState,
+      containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 24.dp)
+          .padding(bottom = 32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+      ) {
+        Box(
+          modifier = Modifier.fillMaxWidth(),
+          contentAlignment = Alignment.Center,
+        ) {
+          IconButton(
+            onClick = { showAudioSheet = false },
+            modifier = Modifier
+              .align(Alignment.CenterStart)
+              .testTag("status_audio_sheet_close"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Close,
+              contentDescription = stringResource(R.string.action_close),
+              tint = MaterialTheme.colorScheme.onSurface,
+            )
+          }
+          Text(
+            text = stringResource(R.string.status_audio_sheet_title),
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
+          )
+        }
+        Spacer(modifier = Modifier.height(20.dp))
+        if (!musicArtworkUrl.isNullOrBlank()) {
+          SubcomposeAsyncImage(
+            model = musicArtworkUrl,
+            contentDescription = status.musicTitle ?: stringResource(R.string.status_music_preview),
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+              .size(112.dp)
+              .clip(RoundedCornerShape(16.dp)),
+          )
+        } else {
+          Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+            modifier = Modifier.size(112.dp),
+          ) {
+            Box(contentAlignment = Alignment.Center) {
+              Icon(
+                imageVector = Icons.Rounded.MusicNote,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(44.dp),
+              )
+            }
+          }
+        }
+        Spacer(modifier = Modifier.height(18.dp))
+        Text(
+          text = status.musicTitle?.takeIf { it.isNotBlank() } ?: stringResource(R.string.status_music_preview),
+          style = MaterialTheme.typography.titleLarge,
+          fontWeight = FontWeight.SemiBold,
+          color = MaterialTheme.colorScheme.onSurface,
+          textAlign = TextAlign.Center,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+        )
+        if (!status.musicArtist.isNullOrBlank()) {
+          Spacer(modifier = Modifier.height(4.dp))
+          Text(
+            text = status.musicArtist,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
       }
     }
   }
@@ -1027,6 +1120,7 @@ fun StatusViewerScreen(
       if (hasEmbeddedMusic) {
         Spacer(modifier = Modifier.height(6.dp))
         Surface(
+          onClick = { showAudioSheet = true },
           shape = RoundedCornerShape(22.dp),
           color = Color.Black.copy(alpha = 0.52f),
           border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
@@ -1147,7 +1241,10 @@ fun StatusViewerScreen(
         Spacer(modifier = Modifier.height(10.dp))
       }
 
-      if ((status.mediaType == "image" || status.mediaType == "video") && status.text.isNotBlank()) {
+      val isPlaceholderCaption =
+        (status.mediaType == "image" && status.text.trim().equals("Photo", ignoreCase = true)) ||
+          (status.mediaType == "video" && status.text.trim().equals("Video", ignoreCase = true))
+      if ((status.mediaType == "image" || status.mediaType == "video") && status.text.isNotBlank() && !isPlaceholderCaption) {
         Text(
           text = status.text,
           style = MaterialTheme.typography.bodyLarge,
