@@ -20,19 +20,21 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.BrokenImage
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Mood
 import androidx.compose.material.icons.rounded.StickyNote2
-import androidx.compose.material.icons.rounded.Sync
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -72,7 +74,7 @@ private val emojiPalette = listOf(
   "🚀", "✈️", "🚗", "🏠", "📱", "💻", "📷", "🎧",
 )
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun EmojiStickerPanel(
   stickers: List<WaSticker>,
@@ -80,35 +82,112 @@ fun EmojiStickerPanel(
   onEmojiPicked: (String) -> Unit,
   onStickerPicked: (WaSticker) -> Unit,
   onAddStickerClick: () -> Unit,
-  onSyncStickers: (() -> Unit)? = null,
   onDeleteSticker: ((WaSticker) -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   var selectedTab by remember { mutableIntStateOf(0) }
-  var stickerToDelete by remember { mutableStateOf<WaSticker?>(null) }
+  var selectedSticker by remember { mutableStateOf<WaSticker?>(null) }
 
-  val pending = stickerToDelete
-  if (pending != null && onDeleteSticker != null) {
-    AlertDialog(
-      onDismissRequest = { stickerToDelete = null },
-      title = { Text("Remove sticker") },
-      text = { Text("Remove this saved sticker from your phone collection?") },
-      confirmButton = {
-        TextButton(
-          onClick = {
-            onDeleteSticker(pending)
-            stickerToDelete = null
-          },
+  val activeSticker = selectedSticker
+  if (activeSticker != null) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val previewUrl = resolveUrl(activeSticker.url)
+    ModalBottomSheet(
+      onDismissRequest = { selectedSticker = null },
+      sheetState = sheetState,
+      shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+      containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 20.dp)
+          .padding(bottom = 24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        Surface(
+          shape = RoundedCornerShape(22.dp),
+          color = MaterialTheme.colorScheme.surfaceContainerHighest,
+          modifier = Modifier.size(112.dp),
         ) {
-          Text("Remove", color = MaterialTheme.colorScheme.error)
+          if (!previewUrl.isNullOrBlank()) {
+            AsyncImage(
+              model = previewUrl,
+              contentDescription = "Sticker preview",
+              contentScale = ContentScale.Fit,
+              modifier = Modifier.padding(10.dp),
+            )
+          } else {
+            Box(contentAlignment = Alignment.Center) {
+              Icon(Icons.Rounded.StickyNote2, contentDescription = null, modifier = Modifier.size(36.dp))
+            }
+          }
         }
-      },
-      dismissButton = {
-        TextButton(onClick = { stickerToDelete = null }) {
-          Text("Cancel")
+        Text(
+          text = "Saved sticker",
+          style = MaterialTheme.typography.titleMedium,
+        )
+        Surface(
+          onClick = {
+            selectedSticker = null
+            onStickerPicked(activeSticker)
+          },
+          shape = RoundedCornerShape(18.dp),
+          color = MaterialTheme.colorScheme.primaryContainer,
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("sticker_sheet_send"),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
+            Icon(
+              Icons.AutoMirrored.Rounded.Send,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.onPrimaryContainer,
+            )
+            Text(
+              text = "Send sticker",
+              style = MaterialTheme.typography.bodyLarge,
+              color = MaterialTheme.colorScheme.onPrimaryContainer,
+            )
+          }
         }
-      },
-    )
+        if (onDeleteSticker != null) {
+          Surface(
+            onClick = {
+              selectedSticker = null
+              onDeleteSticker(activeSticker)
+            },
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.errorContainer,
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("sticker_sheet_remove"),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+              Icon(
+                Icons.Rounded.DeleteOutline,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onErrorContainer,
+              )
+              Text(
+                text = "Remove from stickers",
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+              )
+            }
+          }
+        }
+      }
+    }
   }
 
   Surface(
@@ -140,19 +219,6 @@ fun EmojiStickerPanel(
         )
         Spacer(modifier = Modifier.weight(1f))
         if (selectedTab == 1) {
-          if (onSyncStickers != null) {
-            IconButton(
-              onClick = onSyncStickers,
-              modifier = Modifier.testTag("sync_stickers_button"),
-            ) {
-              Icon(
-                imageVector = Icons.Rounded.Sync,
-                contentDescription = "Sync stickers",
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(20.dp),
-              )
-            }
-          }
           TextButton(
             onClick = onAddStickerClick,
             modifier = Modifier.testTag("add_sticker_webp_button"),
@@ -194,7 +260,7 @@ fun EmojiStickerPanel(
               .padding(horizontal = 24.dp),
           ) {
             Text(
-              text = "Star a sticker message in WhatsApp or ChitChat and tap Sync, long-press any sticker in chat and tap Save sticker, or tap .webp above to add files.",
+              text = "Long-press any static or animated sticker in chat and tap Save sticker, or tap .webp above to add files manually.",
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
               textAlign = TextAlign.Center,
@@ -220,7 +286,7 @@ fun EmojiStickerPanel(
                   .clip(RoundedCornerShape(12.dp))
                   .combinedClickable(
                     onClick = { onStickerPicked(sticker) },
-                    onLongClick = { if (onDeleteSticker != null) stickerToDelete = sticker },
+                    onLongClick = { selectedSticker = sticker },
                   )
                   .testTag("sticker_item_${sticker.id}"),
               ) {

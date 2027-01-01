@@ -224,22 +224,11 @@ class BridgeClient {
     )
   }
 
-  suspend fun openViewOncePhoto(
-    config: BridgeConfig,
-    jid: String,
-    messageId: String,
-  ): Result<ViewOnceOpenResult> = requestJson(
+  suspend fun refreshAvatars(config: BridgeConfig): Result<Unit> = requestJson(
     config = config,
     method = "POST",
-    path = "/api/messages/${encodeSegment(messageId)}/open-view-once",
-    body = JSONObject().put("jid", jid),
-  ).mapCatching { json ->
-    ViewOnceOpenResult(
-      dataBase64 = json.optString("dataBase64"),
-      mimeType = json.optString("mimeType", "image/jpeg"),
-      message = json.optJSONObject("message")?.let { parseMessage(it) },
-    )
-  }
+    path = "/api/avatars/refresh",
+  ).map { Unit }
 
   suspend fun subscribePresence(
     config: BridgeConfig,
@@ -801,6 +790,19 @@ class BridgeClient {
       hdMediaDownloaded = json.optBoolean("hdMediaDownloaded", false),
       isViewOnce = json.optBoolean("isViewOnce", false),
       viewOnceOpened = json.optBoolean("viewOnceOpened", false),
+      isEncryptedNotice = json.optBoolean("isEncryptedNotice", false),
+      noticeKind = json.optString("noticeKind").takeIf { it.isNotBlank() && it != "null" },
+      mentionedJids = buildList {
+        val arr = json.optJSONArray("mentionedJids")
+        if (arr != null) {
+          for (i in 0 until arr.length()) {
+            val v = arr.optString(i)
+            if (v.isNotBlank()) add(v)
+          }
+        }
+      },
+      mentionsMe = json.optBoolean("mentionsMe", false),
+      mentionsAll = json.optBoolean("mentionsAll", false),
     )
   }
 

@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -24,6 +25,7 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -39,18 +41,22 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -58,6 +64,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.launch
 import coil.compose.SubcomposeAsyncImage
 import com.example.R
 import com.example.bridge.InlineAudioPlayer
@@ -562,37 +569,167 @@ fun WaMediaContent(
       Spacer(modifier = Modifier.height(4.dp))
     }
     "document" -> {
-      Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = textColor.copy(alpha = 0.12f),
-        modifier = Modifier
-          .widthIn(min = 210.dp, max = 268.dp)
-          .clickable(enabled = needsDownload && !isDownloading, onClick = onDownloadClick),
-      ) {
-        Row(
-          modifier = Modifier.padding(10.dp),
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          Icon(
-            imageVector = if (needsDownload) Icons.Rounded.Download else Icons.Rounded.Description,
-            contentDescription = null,
-            tint = textColor,
-            modifier = Modifier.size(24.dp),
+      val context = LocalContext.current
+      val scope = rememberCoroutineScope()
+      val style = remember(message.fileName, message.mimeType) {
+        DocumentHelper.styleFor(message.fileName, message.mimeType)
+      }
+      val isPdf = remember(message.fileName, message.mimeType) {
+        DocumentHelper.isPdf(message.fileName, message.mimeType)
+      }
+      var pdfPreview by remember(message.id, fullMediaUrl) { mutableStateOf<android.graphics.Bitmap?>(null) }
+      var isOpening by remember(message.id) { mutableStateOf(false) }
+
+      LaunchedEffect(isPdf, fullMediaUrl, message.mediaDownloaded) {
+        if (isPdf && !needsDownload && !fullMediaUrl.isNullOrBlank()) {
+          pdfPreview = DocumentHelper.renderPdfFirstPage(
+            context = context,
+            messageId = message.id,
+            url = fullMediaUrl,
+            fileName = message.fileName ?: message.text,
           )
-          Spacer(modifier = Modifier.width(8.dp))
-          Column(modifier = Modifier.weight(1f)) {
-            Text(
-              text = message.fileName ?: message.text,
-              style = MaterialTheme.typography.bodySmall,
-              color = textColor,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-            )
-            if (message.mediaSize > 0L) {
+        }
+      }
+
+      Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = textColor.copy(alpha = 0.09f),
+        modifier = Modifier
+          .widthIn(min = 228.dp, max = 276.dp)
+          .clip(RoundedCornerShape(14.dp))
+          .clickable(enabled = !isDownloading && !isOpening) {
+            when {
+              needsDownload || fullMediaUrl.isNullOrBlank() -> onDownloadClick()
+              else -> {
+                isOpening = true
+                scope.launch {
+                  val res = DocumentHelper.ensureLocalDocument(
+                    context = context,
+                    messageId = message.id,
+                    url = fullMediaUrl,
+                    fileName = message.fileName ?: message.text,
+                  )
+                  isOpening = false
+                  res.onSuccess { file ->
+                    val opened = DocumentHelper.openFile(context, file, message.mimeType)
+                    if (!opened) {
+                      android.widget.Toast.makeText(
+                        context,
+                        "No app found to open ${style.badgeLabel} files.",
+                        android.widget.Toast.LENGTH_SHORT,
+                      ).show()
+                    }
+                  }.onFailure { err ->
+                    android.widget.Toast.makeText(
+                      context,
+                      err.localizedMessage ?: "Failed to open document.",
+                      android.widget.Toast.LENGTH_SHORT,
+                    ).show()
+                  }
+                }
+              }
+            }
+          },
+      ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+          if (isPdf && pdfPreview != null) {
+            Box(
+              modifier = Modifier
+                .fillMaxWidth()
+                .height(142.dp)
+                .background(Color.White),
+            ) {
+              Image(
+                bitmap = pdfPreview!!.asImageBitmap(),
+                contentDescription = message.fileName ?: "PDF preview",
+                contentScale = ContentScale.Crop,
+                alignment = Alignment.TopCenter,
+                modifier = Modifier.fillMaxSize(),
+              )
+              Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = style.accentColor,
+                modifier = Modifier
+                  .align(Alignment.TopStart)
+                  .padding(8.dp),
+              ) {
+                Text(
+                  text = "PDF",
+                  style = MaterialTheme.typography.labelSmall,
+                  fontWeight = FontWeight.Bold,
+                  color = Color.White,
+                  modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+              }
+            }
+          }
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 10.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Surface(
+              shape = RoundedCornerShape(12.dp),
+              color = style.containerColor,
+              modifier = Modifier.size(44.dp),
+            ) {
+              Box(contentAlignment = Alignment.Center) {
+                Icon(
+                  imageVector = style.icon,
+                  contentDescription = style.badgeLabel,
+                  tint = style.accentColor,
+                  modifier = Modifier.size(24.dp),
+                )
+              }
+            }
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
               Text(
-                text = formatMediaSize(message.mediaSize, ""),
+                text = message.fileName ?: message.text,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = textColor,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+              )
+              Spacer(modifier = Modifier.height(2.dp))
+              val meta = buildString {
+                append(style.badgeLabel)
+                if (message.mediaSize > 0L) {
+                  append(" • ")
+                  append(formatMediaSize(message.mediaSize, ""))
+                }
+                if (needsDownload) {
+                  append(" • Tap to download")
+                }
+              }
+              Text(
+                text = meta,
                 style = MaterialTheme.typography.labelSmall,
                 color = textColor.copy(alpha = 0.72f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            Spacer(modifier = Modifier.width(6.dp))
+            when {
+              isDownloading || isOpening -> CircularProgressIndicator(
+                color = style.accentColor,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(20.dp),
+              )
+              needsDownload -> Icon(
+                imageVector = Icons.Rounded.Download,
+                contentDescription = stringResource(R.string.media_tap_download),
+                tint = textColor.copy(alpha = 0.8f),
+                modifier = Modifier.size(20.dp),
+              )
+              else -> Icon(
+                imageVector = Icons.Rounded.OpenInNew,
+                contentDescription = "Open document",
+                tint = textColor.copy(alpha = 0.7f),
+                modifier = Modifier.size(18.dp),
               )
             }
           }

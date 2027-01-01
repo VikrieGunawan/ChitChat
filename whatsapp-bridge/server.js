@@ -90,6 +90,7 @@ const transcodeAttemptedIds = new Set();
 const typingClearTimers = new Map();
 const TYPING_TTL_MS = 4000;
 const avatarCache = new Map();
+const avatarVersions = new Map();
 const channelFetchCooldown = new Map();
 const channelLastError = new Map();
 const lastServerUnreadAt = new Map();
@@ -804,7 +805,30 @@ function resolveCanonicalJid(jidRaw) {
 }
 
 function avatarEndpoint(jid) {
-  return `/api/avatar/${encodeURIComponent(jid)}`;
+  const canon = resolveCanonicalJid(jid);
+  const ver = avatarVersions.get(canon);
+  const base = `/api/avatar/${encodeURIComponent(canon)}`;
+  return ver ? `${base}?v=${ver}` : base;
+}
+
+function invalidateAvatar(jid, broadcastChange = false) {
+  const canon = resolveCanonicalJid(jid);
+  if (!canon) return;
+  avatarCache.delete(canon);
+  const ver = Date.now();
+  avatarVersions.set(canon, ver);
+  const chat = store.chats.get(canon);
+  if (chat) {
+    chat.avatarUrl = avatarEndpoint(canon);
+    store.chats.set(canon, chat);
+    if (broadcastChange) broadcast("chat_update", chat);
+  }
+  for (const [sid, st] of store.statuses.entries()) {
+    if (resolveCanonicalJid(st.senderJid) === canon) {
+      st.avatarUrl = avatarEndpoint(canon);
+      store.statuses.set(sid, st);
+    }
+  }
 }
 
 function pruneUnmappedLidData() {
@@ -1130,49 +1154,6 @@ function extractEmbeddedStatusMeta(rawMessage, inner) {
     };
   }
 
-  const rawAudience =
-    ctx?.statusAttributionType ||
-    rawMessage?.messageContextInfo?.statusAttributionType ||
-    inner?.imageMessage?.contextInfo?.statusSourceType ||
-    null;
-  const distInfo =
-    ctx?.statusDistributionInfo ||
-    inner?.contextInfo?.statusDistributionInfo ||
-    rawMessage?.messageContextInfo?.statusDistributionInfo ||
-    rawMessage?.imageMessage?.contextInfo?.statusDistributionInfo ||
-    rawMessage?.videoMessage?.contextInfo?.statusDistributionInfo ||
-    rawMessage?.extendedTextMessage?.contextInfo?.statusDistributionInfo ||
-    null;
-  const distName =
-    distInfo?.listName ||
-    distInfo?.name ||
-    distInfo?.audienceName ||
-    ctx?.statusListName ||
-    ctx?.audienceName ||
-    rawMessage?.messageContextInfo?.statusAudienceName ||
-    rawMessage?.statusMentionMessage?.message?.extendedTextMessage?.contextInfo?.audienceName ||
-    "";
-  const distEmoji =
-    distInfo?.emoji ||
-    ctx?.audienceEmoji ||
-    rawMessage?.messageContextInfo?.statusAudienceEmoji ||
-    "";
-  const isCustomAudience = Boolean(
-    distName ||
-    ctx?.isCustomAudience ||
-    rawAudience === 3 ||
-    String(rawAudience || "").toUpperCase().includes("CUSTOM") ||
-    String(rawAudience || "").toUpperCase().includes("CLOSE_FRIEND") ||
-    String(rawAudience || "").toUpperCase().includes("LIST"),
-  );
-  if (isCustomAudience && !distName) {
-    console.log("Status custom audience missing listName:", {
-      rawAudience,
-      ctxKeys: ctx ? Object.keys(ctx) : [],
-      distKeys: distInfo ? Object.keys(distInfo) : [],
-      metaKeys: rawMessage?.messageContextInfo ? Object.keys(rawMessage.messageContextInfo) : [],
-    });
-  }
   if (music && !music.artworkUrl && musicCandidates[0]) {
     console.log("Status music missing artworkUrl:", Object.keys(musicCandidates[0]));
   }
@@ -1183,9 +1164,9 @@ function extractEmbeddedStatusMeta(rawMessage, inner) {
     musicArtworkUrl: music?.artworkUrl || null,
     musicAudioUrl: music?.audioUrl || null,
     musicDurationSeconds: music?.durationSeconds || 0,
-    isCustomAudience,
-    audienceName: isCustomAudience ? (distName || "Friend") : null,
-    audienceEmoji: isCustomAudience ? (distEmoji || "💚") : null,
+    isCustomAudience: false,
+    audienceName: null,
+    audienceEmoji: null,
   };
 }
 
@@ -1197,7 +1178,8 @@ function hasViewOnceWrapper(message) {
       current.viewOnceMessageV2 ||
       current.viewOnceMessageV2Extension ||
       current.imageMessage?.viewOnce ||
-      current.videoMessage?.viewOnce
+      current.videoMessage?.viewOnce ||
+      current.audioMessage?.viewOnce
     ) {
       return true;
     }
@@ -1267,9 +1249,28 @@ function extractMediaAndText(message) {
   const isViewOnceWrapped = Boolean(
     hasViewOnceWrapper(message) ||
     inner?.imageMessage?.viewOnce ||
-    inner?.videoMessage?.viewOnce,
+    inner?.videoMessage?.viewOnce ||
+    inner?.audioMessage?.viewOnce,
   );
   if (inner.imageMessage) {
+    if (isViewOnceWrapped) {
+      return {
+        text: "View once photo — open WhatsApp to view",
+        mediaType: "encrypted_notice",
+        noticeKind: "view_once_photo",
+        mimetype: null,
+        fileName: null,
+        ptt: false,
+        seconds: 0,
+        width: 0,
+        height: 0,
+        fileSize: 0,
+        hasMedia: false,
+        isViewOnce: true,
+        isEncryptedNotice: true,
+        sha256: null,
+      };
+    }
     const imgW = Number(inner.imageMessage.width || 0);
     const imgH = Number(inner.imageMessage.height || 0);
     const imgLen = Number(inner.imageMessage.fileLength || 0);
@@ -1285,11 +1286,29 @@ function extractMediaAndText(message) {
       fileSize: imgLen,
       hasMedia: true,
       isHd: imgW >= 1600 || imgH >= 1600 || imgLen >= 1_200_000,
-      isViewOnce: isViewOnceWrapped,
+      isViewOnce: false,
       sha256: inner.imageMessage.fileSha256 ? Buffer.from(inner.imageMessage.fileSha256).toString("hex") : null,
     };
   }
   if (inner.videoMessage) {
+    if (isViewOnceWrapped) {
+      return {
+        text: "View once video — open WhatsApp to view",
+        mediaType: "encrypted_notice",
+        noticeKind: "view_once_video",
+        mimetype: null,
+        fileName: null,
+        ptt: false,
+        seconds: 0,
+        width: 0,
+        height: 0,
+        fileSize: 0,
+        hasMedia: false,
+        isViewOnce: true,
+        isEncryptedNotice: true,
+        sha256: null,
+      };
+    }
     return {
       text: inner.videoMessage.caption || "Video",
       mediaType: "video",
@@ -1306,6 +1325,24 @@ function extractMediaAndText(message) {
   }
   if (inner.audioMessage) {
     const isPtt = Boolean(inner.audioMessage.ptt);
+    if (isViewOnceWrapped) {
+      return {
+        text: "View once voice message — open WhatsApp to listen",
+        mediaType: "encrypted_notice",
+        noticeKind: "view_once_voice",
+        mimetype: null,
+        fileName: null,
+        ptt: isPtt,
+        seconds: Number(inner.audioMessage.seconds || 0),
+        width: 0,
+        height: 0,
+        fileSize: 0,
+        hasMedia: false,
+        isViewOnce: true,
+        isEncryptedNotice: true,
+        sha256: null,
+      };
+    }
     return {
       text: isPtt ? "Voice note" : "Audio",
       mediaType: isPtt ? "voice" : "audio",
@@ -1364,9 +1401,10 @@ function extractMediaAndText(message) {
   }
   if (isViewOnceWrapped) {
     return {
-      text: "Photo",
-      mediaType: "image",
-      mimetype: "image/jpeg",
+      text: "View once media — open WhatsApp to view",
+      mediaType: "encrypted_notice",
+      noticeKind: "view_once_media",
+      mimetype: null,
       fileName: null,
       ptt: false,
       seconds: 0,
@@ -1375,25 +1413,93 @@ function extractMediaAndText(message) {
       fileSize: 0,
       hasMedia: false,
       isViewOnce: true,
+      isEncryptedNotice: true,
+      sha256: null,
+    };
+  }
+  if (
+    inner.templateMessage ||
+    inner.interactiveMessage ||
+    inner.buttonsMessage ||
+    inner.listMessage ||
+    inner.hydratedFourRowTemplate ||
+    inner.highlyStructuredMessage ||
+    inner.secretEncryptedMessage ||
+    inner.requestPaymentMessage ||
+    inner.sendPaymentMessage ||
+    inner.orderMessage ||
+    inner.productMessage ||
+    inner.callLogMesssage
+  ) {
+    const isOtpLike = Boolean(
+      inner.templateMessage ||
+      inner.interactiveMessage ||
+      inner.highlyStructuredMessage ||
+      inner.secretEncryptedMessage,
+    );
+    return {
+      text: isOtpLike
+        ? "Protected / OTP message — open WhatsApp to view"
+        : "This message can only be viewed in WhatsApp",
+      mediaType: "encrypted_notice",
+      noticeKind: isOtpLike ? "otp_or_encrypted" : "whatsapp_only",
+      mimetype: null,
+      fileName: null,
+      ptt: false,
+      seconds: 0,
+      width: 0,
+      height: 0,
+      fileSize: 0,
+      hasMedia: false,
+      isEncryptedNotice: true,
       sha256: null,
     };
   }
   return { text: "", mediaType: "unknown", mimetype: null, fileName: null, ptt: false, seconds: 0, width: 0, height: 0, fileSize: 0, hasMedia: false, sha256: null };
 }
 
-function extractContextReply(message) {
-  const inner =
-    message?.ephemeralMessage?.message ||
-    message?.viewOnceMessage?.message ||
-    message?.extendedTextMessage ||
-    message;
-  const ctx =
+function extractContextInfo(message) {
+  const inner = unwrapStatusMessage(message);
+  return (
+    inner?.extendedTextMessage?.contextInfo ||
+    inner?.imageMessage?.contextInfo ||
+    inner?.videoMessage?.contextInfo ||
+    inner?.audioMessage?.contextInfo ||
+    inner?.documentMessage?.contextInfo ||
+    inner?.stickerMessage?.contextInfo ||
     inner?.contextInfo ||
     message?.extendedTextMessage?.contextInfo ||
     message?.imageMessage?.contextInfo ||
     message?.videoMessage?.contextInfo ||
     message?.audioMessage?.contextInfo ||
-    message?.stickerMessage?.contextInfo;
+    message?.stickerMessage?.contextInfo ||
+    null
+  );
+}
+
+function extractContextMentions(message, text, jid) {
+  const ctx = extractContextInfo(message);
+  const rawList = Array.isArray(ctx?.mentionedJid) ? ctx.mentionedJid : [];
+  const mentionedJids = Array.from(new Set(rawList.map((j) => resolveCanonicalJid(String(j || ""))).filter(Boolean)));
+  const ownPhone = phoneDigits(connectedUser?.id || "");
+  const ownJid = connectedUser?.id ? resolveCanonicalJid(connectedUser.id) : "";
+  const mentionsMe = Boolean(
+    mentionedJids.some((mj) => {
+      if (ownJid && mj === ownJid) return true;
+      if (ownPhone && phoneDigits(mj) === ownPhone) return true;
+      return false;
+    }),
+  );
+  const isGroup = isGroupJid(jid);
+  const mentionsAll = Boolean(
+    isGroup &&
+    /(?:^|\s)@(all|everyone|semua|here)\b/i.test(String(text || "")),
+  );
+  return { mentionedJids, mentionsMe, mentionsAll };
+}
+
+function extractContextReply(message) {
+  const ctx = extractContextInfo(message);
   if (!ctx?.stanzaId) return { replyToId: null, replyToText: null, replyToSender: null };
   const quoted = extractMediaAndText(ctx.quotedMessage);
   return {
@@ -2126,8 +2232,34 @@ function recordMessage(msg, { isHistory = false } = {}) {
     return null;
   }
 
-  const parsed = extractMediaAndText(msg.message);
-  if (!parsed.text && parsed.mediaType === "unknown") return null;
+  let parsed = extractMediaAndText(msg.message);
+  if (!parsed.text && parsed.mediaType === "unknown") {
+    const stubType = Number(msg.messageStubType || 0);
+    const hasEncryptedPayload = Boolean(
+      msg.message?.ciphertext ||
+      msg.message?.senderKeyDistributionMessage ||
+      stubType === 2 ||
+      stubType === 1 ||
+      (msg.message && Object.keys(msg.message).length > 0 && !msg.message.protocolMessage && !msg.message.reactionMessage),
+    );
+    if (!hasEncryptedPayload || jid === "status@broadcast") return null;
+    if (msg.message?.senderKeyDistributionMessage && Object.keys(msg.message).length === 1) return null;
+    parsed = {
+      text: "This message can only be viewed in WhatsApp",
+      mediaType: "encrypted_notice",
+      noticeKind: "encrypted_message",
+      mimetype: null,
+      fileName: null,
+      ptt: false,
+      seconds: 0,
+      width: 0,
+      height: 0,
+      fileSize: 0,
+      hasMedia: false,
+      isEncryptedNotice: true,
+      sha256: null,
+    };
+  }
 
   const timestamp = toTimestampMs(msg.messageTimestamp, Date.now());
   const fromMe = Boolean(key.fromMe);
@@ -2249,6 +2381,7 @@ function recordMessage(msg, { isHistory = false } = {}) {
   }
 
   const reply = extractContextReply(msg.message);
+  const mentions = extractContextMentions(msg.message, parsed.text, jid);
   const normalized = {
     id: msgId,
     jid,
@@ -2272,13 +2405,15 @@ function recordMessage(msg, { isHistory = false } = {}) {
     replyToId: reply.replyToId,
     replyToText: reply.replyToText,
     replyToSender: reply.replyToSender,
-    isViewOnce: Boolean(parsed.isViewOnce && parsed.mediaType === "image"),
+    isViewOnce: Boolean(parsed.isViewOnce),
     viewOnceOpened: false,
+    isEncryptedNotice: Boolean(parsed.isEncryptedNotice),
+    noticeKind: parsed.noticeKind || null,
+    mentionedJids: mentions.mentionedJids,
+    mentionsMe: mentions.mentionsMe,
+    mentionsAll: mentions.mentionsAll,
     reactions: {},
   };
-  if (normalized.isViewOnce) {
-    console.log(`View once detected: jid=${jid} id=${msgId} fromMe=${fromMe} hasMedia=${parsed.hasMedia} keys=${Object.keys(msg.message || {}).join(",")}`);
-  }
 
   const list = store.messages.get(jid) || [];
   const existingById = list.find((m) => m.id === normalized.id);
@@ -2690,7 +2825,11 @@ async function startSocket({ resetAuth = false } = {}) {
     });
 
     sock.ev.on("contacts.update", (updates) => {
-      for (const c of updates || []) recordContactObject(c);
+      for (const c of updates || []) {
+        recordContactObject(c);
+        const rawId = stripDevice(c?.id || "");
+        if (rawId) invalidateAvatar(rawId, true);
+      }
       refreshAllResolvedNames();
     });
 
@@ -3274,8 +3413,10 @@ app.post("/api/session/logout", requireAuth, async (_req, res) => {
 
 app.get("/api/avatar/:jid", requireAuth, async (req, res) => {
   const jid = resolveCanonicalJid(decodeURIComponent(req.params.jid));
+  const forceRefresh = req.query.refresh === "1";
   const cached = avatarCache.get(jid);
-  if (cached && cached.expiresAt > Date.now()) {
+  if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
+    res.set("Cache-Control", "public, max-age=300");
     if (!cached.url) return res.status(404).end();
     return res.redirect(302, cached.url);
   }
@@ -3288,12 +3429,23 @@ app.get("/api/avatar/:jid", requireAuth, async (req, res) => {
   try {
     const url = await sock.profilePictureUrl(jid, "image");
     if (url) {
-      avatarCache.set(jid, { url, expiresAt: Date.now() + 60 * 60 * 1000 });
+      const changed = cached?.url !== url;
+      avatarCache.set(jid, { url, expiresAt: Date.now() + 10 * 60 * 1000 });
+      if (changed) {
+        avatarVersions.set(jid, Date.now());
+        const chat = store.chats.get(jid);
+        if (chat) {
+          chat.avatarUrl = avatarEndpoint(jid);
+          store.chats.set(jid, chat);
+          broadcast("chat_update", chat);
+        }
+      }
+      res.set("Cache-Control", "public, max-age=300");
       return res.redirect(302, url);
     }
   } catch {
   }
-  avatarCache.set(jid, { url: null, expiresAt: Date.now() + 10 * 60 * 1000 });
+  avatarCache.set(jid, { url: null, expiresAt: Date.now() + 2 * 60 * 1000 });
   return res.status(404).end();
 });
 
@@ -3774,13 +3926,15 @@ app.get("/api/contacts/:jid/info", requireAuth, async (req, res) => {
       timestamp: m.timestamp,
     }));
 
+  invalidateAvatar(jid, false);
+  const freshAvatarUrl = avatarEndpoint(jid);
   res.json({
     jid,
     name: isChannel ? (channel?.name || jid.split("@")[0]) : (chat?.name || displayNameForJid(jid, "", { allowFallback: true })),
     phone: isGroup || isChannel ? "" : phoneDigits(jid),
     about: isChannel ? (channel?.description || "") : (isGroup ? groupDescription : about),
     aboutUpdatedAt,
-    avatarUrl: avatarEndpoint(jid),
+    avatarUrl: freshAvatarUrl,
     isGroup,
     isChannel,
     isBusiness,
@@ -4487,54 +4641,25 @@ app.get("/api/channel-preview", requireAuth, async (req, res) => {
   }
 });
 
-app.post("/api/messages/:id/open-view-once", requireAuth, async (req, res) => {
-  const messageId = decodeURIComponent(req.params.id);
-  const jid = resolveCanonicalJid(String(req.body?.jid || ""));
-  const list = store.messages.get(jid) || [];
-  const target = list.find((m) => m.id === messageId);
-  if (!target) return res.status(404).json({ error: "Message not found." });
-  if (!target.isViewOnce) return res.status(400).json({ error: "Not a view once message." });
-  if (target.viewOnceOpened) {
-    return res.status(410).json({ error: "Already opened.", message: target });
+app.post("/api/avatars/refresh", requireAuth, (_req, res) => {
+  avatarCache.clear();
+  const ver = Date.now();
+  for (const [jid, chat] of store.chats.entries()) {
+    avatarVersions.set(jid, ver);
+    chat.avatarUrl = avatarEndpoint(jid);
+    store.chats.set(jid, chat);
   }
-  try {
-    const fileInfo = await ensureMediaFile(target.id, jid);
-    if (!fileInfo?.path || !fs.existsSync(fileInfo.path)) {
-      return res.status(502).json({ error: "Unable to download view once media." });
+  for (const [sid, st] of store.statuses.entries()) {
+    const canon = resolveCanonicalJid(st.senderJid);
+    if (canon) {
+      avatarVersions.set(canon, ver);
+      st.avatarUrl = avatarEndpoint(canon);
+      store.statuses.set(sid, st);
     }
-    const bytes = fs.readFileSync(fileInfo.path);
-    const dataBase64 = bytes.toString("base64");
-    const mimeType = cleanMimeForHttp(fileInfo.mimeType || target.mimeType, "image");
-
-    target.viewOnceOpened = true;
-    target.mediaUrl = null;
-    target.mediaDownloaded = false;
-    removeMediaById(target.id);
-    scheduleSave();
-    broadcast("message_update", target);
-
-    if (sock && connectionState === "connected" && !target.fromMe) {
-      const key = { remoteJid: jid, id: target.id, fromMe: false };
-      if (isGroupJid(jid) && target.senderId && !target.senderId.endsWith("@g.us")) {
-        key.participant = target.senderId;
-      }
-      try {
-        await sock.readMessages([key]);
-      } catch (err) {
-        console.warn("view-once readMessages skipped:", err?.message || err);
-      }
-      if (typeof sock.sendReceipt === "function") {
-        try {
-          await sock.sendReceipt(jid, key.participant, [target.id], "read");
-        } catch {
-        }
-      }
-    }
-    res.json({ ok: true, dataBase64, mimeType, message: target });
-  } catch (err) {
-    console.warn("open-view-once failed:", messageId, err?.message || err);
-    res.status(500).json({ error: err?.message || "Failed to open view once photo." });
   }
+  scheduleSave();
+  broadcast("chats_synced", buildDeduplicatedChats());
+  res.json({ ok: true, version: ver });
 });
 
 app.post("/api/statuses", requireAuth, async (req, res) => {
@@ -4829,6 +4954,11 @@ app.get("/api/calls", requireAuth, (_req, res) => {
 
 server.listen(PORT, "0.0.0.0", () => {
   console.log(`ChitChat WhatsApp Bridge listening on port ${PORT}`);
+  if (!BRIDGE_API_KEY) {
+    console.log("Auth mode: OPEN (no BRIDGE_API_KEY set). Anyone with this URL can connect without a token.");
+  } else {
+    console.log("Auth mode: TOKEN protected (BRIDGE_API_KEY is set).");
+  }
   if (fs.existsSync(AUTH_DIR)) {
     startSocket();
   }

@@ -3,8 +3,14 @@ package com.example.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -24,19 +30,22 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Chat
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LocationOn
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.Phone
 import androidx.compose.material.icons.rounded.PlayCircle
@@ -55,19 +64,27 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -86,10 +103,13 @@ import com.example.bridge.WaChat
 import com.example.bridge.WaContactInfo
 import com.example.bridge.WaSharedMedia
 import com.example.data.ConversationFlag
+import com.example.ui.components.DocumentHelper
 import com.example.ui.components.FullscreenImageViewerDialog
 import com.example.ui.components.UserAvatar
 import com.example.ui.components.formatLastSeenMillis
 import com.example.ui.components.formatMillisRelativeTime
+
+private val URL_REGEX = Regex("""https?://[^\s<>"]+""", RegexOption.IGNORE_CASE)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -109,7 +129,9 @@ fun ContactInfoScreen(
 ) {
   BackHandler(onBack = onBack)
   val context = LocalContext.current
+  val scope = rememberCoroutineScope()
   var previewImageUrl by remember { mutableStateOf<Pair<String, String>?>(null) }
+  var selectedMediaTab by remember { mutableIntStateOf(0) }
 
   LaunchedEffect(chatJid) {
     if (chatJid.isNotBlank()) onLoadInfo(chatJid)
@@ -135,12 +157,24 @@ fun ContactInfoScreen(
   val membersCount = contactInfo?.groupParticipantsCount ?: 0
   val followersCount = maxOf(contactInfo?.channelSubscribers ?: 0L, channel?.subscribers ?: 0L)
 
+  val allShared = contactInfo?.sharedMedia.orEmpty()
+  val visualMedia = remember(allShared) {
+    allShared.filter { it.mediaType == "image" || it.mediaType == "video" || it.mediaType == "sticker" }
+  }
+  val docMedia = remember(allShared) {
+    allShared.filter { it.mediaType == "document" }
+  }
+  val sharedLinks = remember(allShared) {
+    allShared
+      .flatMap { item -> URL_REGEX.findAll(item.text).map { it.value.trimEnd('.', ',', ')') to item.timestamp } }
+      .distinctBy { it.first }
+  }
+
   val topBarTitleRes = when {
     isChannel -> R.string.channel_info_title
     isGroup -> R.string.group_info_title
     else -> R.string.contact_info_title
   }
-
   val copyToast = stringResource(R.string.contact_info_copied)
 
   val viewerTarget = previewImageUrl
@@ -156,7 +190,7 @@ fun ContactInfoScreen(
     contentWindowInsets = WindowInsets(0, 0, 0, 0),
     topBar = {
       TopAppBar(
-        colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
         navigationIcon = {
           IconButton(onClick = onBack, modifier = Modifier.testTag("contact_info_back_button")) {
             Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.action_back))
@@ -179,8 +213,8 @@ fun ContactInfoScreen(
         .fillMaxSize()
         .padding(innerPadding)
         .navigationBarsPadding(),
-      contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-      verticalArrangement = Arrangement.spacedBy(12.dp),
+      contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+      verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
       if (isLoading) {
         item {
@@ -194,21 +228,29 @@ fun ContactInfoScreen(
 
       item {
         Surface(
-          shape = RoundedCornerShape(26.dp),
+          shape = RoundedCornerShape(30.dp),
           color = MaterialTheme.colorScheme.surfaceContainerLow,
           modifier = Modifier.fillMaxWidth(),
         ) {
           Column(
             modifier = Modifier
               .fillMaxWidth()
-              .padding(horizontal = 20.dp, vertical = 22.dp),
+              .background(
+                Brush.verticalGradient(
+                  colors = listOf(
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                    MaterialTheme.colorScheme.surfaceContainerLow,
+                  ),
+                ),
+              )
+              .padding(horizontal = 20.dp, vertical = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
           ) {
             Box(
               contentAlignment = Alignment.Center,
               modifier = Modifier
-                .size(104.dp)
-                .clip(RoundedCornerShape(36.dp))
+                .size(112.dp)
+                .clip(CircleShape)
                 .then(
                   if (!avatarUrl.isNullOrBlank()) {
                     Modifier
@@ -216,14 +258,14 @@ fun ContactInfoScreen(
                       .testTag("contact_info_avatar")
                   } else {
                     Modifier
-                  }
+                  },
                 ),
             ) {
               UserAvatar(
                 name = title,
                 photoUrl = avatarUrl,
-                size = 104.dp,
-                cornerRadius = 36.dp,
+                size = 112.dp,
+                cornerRadius = 56.dp,
                 isGroup = isGroup,
                 isChannel = isChannel,
               )
@@ -238,12 +280,12 @@ fun ContactInfoScreen(
             if (contactInfo?.isBusiness == true && !isGroup && !isChannel) {
               Spacer(modifier = Modifier.height(6.dp))
               Surface(
-                shape = RoundedCornerShape(12.dp),
+                shape = CircleShape,
                 color = MaterialTheme.colorScheme.secondaryContainer,
                 modifier = Modifier.testTag("contact_info_business_badge"),
               ) {
                 Row(
-                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                  modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
                   verticalAlignment = Alignment.CenterVertically,
                   horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
@@ -251,7 +293,7 @@ fun ContactInfoScreen(
                     imageVector = Icons.Rounded.Verified,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(15.dp),
+                    modifier = Modifier.size(16.dp),
                   )
                   Text(
                     text = stringResource(R.string.contact_info_business_badge),
@@ -269,7 +311,7 @@ fun ContactInfoScreen(
               else -> ""
             }
             if (heroSubtitle.isNotBlank()) {
-              Spacer(modifier = Modifier.height(4.dp))
+              Spacer(modifier = Modifier.height(6.dp))
               Text(
                 text = heroSubtitle,
                 style = MaterialTheme.typography.bodyMedium,
@@ -284,20 +326,31 @@ fun ContactInfoScreen(
               else -> null
             }
             if (!presenceLabel.isNullOrBlank()) {
-              Spacer(modifier = Modifier.height(4.dp))
-              Text(
-                text = presenceLabel,
-                style = MaterialTheme.typography.labelMedium,
-                color = if (online) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-              )
+              Spacer(modifier = Modifier.height(6.dp))
+              Surface(
+                shape = CircleShape,
+                color = if (online) {
+                  MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                } else {
+                  MaterialTheme.colorScheme.surfaceContainerHighest
+                },
+              ) {
+                Text(
+                  text = presenceLabel,
+                  style = MaterialTheme.typography.labelSmall,
+                  fontWeight = if (online) FontWeight.SemiBold else FontWeight.Normal,
+                  color = if (online) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+              }
             }
 
-            Spacer(modifier = Modifier.height(18.dp))
+            Spacer(modifier = Modifier.height(20.dp))
             Row(
               modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+              horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
             ) {
-              QuickActionPill(
+              ExpressiveHeroAction(
                 icon = Icons.AutoMirrored.Rounded.Chat,
                 label = stringResource(R.string.contact_info_message),
                 onClick = onBack,
@@ -306,7 +359,7 @@ fun ContactInfoScreen(
                   .testTag("contact_info_message_button"),
               )
               if (formattedPhone.isNotBlank()) {
-                QuickActionPill(
+                ExpressiveHeroAction(
                   icon = Icons.Rounded.ContentCopy,
                   label = stringResource(R.string.action_copy),
                   onClick = {
@@ -320,7 +373,7 @@ fun ContactInfoScreen(
                 )
               }
               if (!isChannel) {
-                QuickActionPill(
+                ExpressiveHeroAction(
                   icon = Icons.Rounded.PushPin,
                   label = stringResource(if (isPinned) R.string.action_unpin else R.string.action_pin),
                   highlighted = isPinned,
@@ -329,7 +382,7 @@ fun ContactInfoScreen(
                     .weight(1f)
                     .testTag("contact_info_pin_button"),
                 )
-                QuickActionPill(
+                ExpressiveHeroAction(
                   icon = Icons.Rounded.NotificationsOff,
                   label = stringResource(if (isMuted) R.string.action_unmute else R.string.action_mute),
                   highlighted = isMuted,
@@ -346,9 +399,10 @@ fun ContactInfoScreen(
               if (channel.following) {
                 OutlinedButton(
                   onClick = { onToggleFollowChannel(channel) },
-                  shape = RoundedCornerShape(16.dp),
+                  shape = RoundedCornerShape(18.dp),
                   modifier = Modifier
                     .fillMaxWidth()
+                    .height(48.dp)
                     .testTag("contact_info_unfollow_button"),
                 ) {
                   Text(stringResource(R.string.channel_unfollow))
@@ -356,9 +410,10 @@ fun ContactInfoScreen(
               } else {
                 Button(
                   onClick = { onToggleFollowChannel(channel) },
-                  shape = RoundedCornerShape(16.dp),
+                  shape = RoundedCornerShape(18.dp),
                   modifier = Modifier
                     .fillMaxWidth()
+                    .height(48.dp)
                     .testTag("contact_info_follow_button"),
                 ) {
                   Text(stringResource(R.string.channel_follow))
@@ -372,7 +427,7 @@ fun ContactInfoScreen(
       if (contactInfo?.isBlocked == true) {
         item {
           Surface(
-            shape = RoundedCornerShape(20.dp),
+            shape = RoundedCornerShape(22.dp),
             color = MaterialTheme.colorScheme.errorContainer,
             modifier = Modifier
               .fillMaxWidth()
@@ -406,19 +461,20 @@ fun ContactInfoScreen(
       if (showAboutCard) {
         item {
           Surface(
-            shape = RoundedCornerShape(22.dp),
+            shape = RoundedCornerShape(26.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
             modifier = Modifier.fillMaxWidth(),
           ) {
             Column(
               modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
+                .padding(18.dp),
               verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
               Text(
                 text = stringResource(if (isGroup || isChannel) R.string.contact_info_description else R.string.contact_info_about),
                 style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.primary,
               )
               if (aboutText.isNotBlank()) {
@@ -438,13 +494,27 @@ fun ContactInfoScreen(
               }
               if (isChannel && channel != null) {
                 Spacer(modifier = Modifier.height(4.dp))
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                  Icon(Icons.Rounded.Campaign, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
-                  Text(
-                    text = if (channel.isAdmin) "Admin · Can post updates" else "Follower · Read-only",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                  )
+                Surface(
+                  shape = CircleShape,
+                  color = MaterialTheme.colorScheme.secondaryContainer,
+                ) {
+                  Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                  ) {
+                    Icon(
+                      Icons.Rounded.Campaign,
+                      contentDescription = null,
+                      tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                      modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                      text = if (channel.isAdmin) "Admin · Can post updates" else "Follower · Read-only",
+                      style = MaterialTheme.typography.labelMedium,
+                      color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                  }
                 }
               }
             }
@@ -453,15 +523,15 @@ fun ContactInfoScreen(
       }
 
       if (contactInfo?.isBusiness == true && !isGroup && !isChannel) {
-        val bCategory = contactInfo.businessCategory.orEmpty()
-        val bDesc = contactInfo.businessDescription.orEmpty()
-        val bWeb = contactInfo.businessWebsite.orEmpty()
-        val bEmail = contactInfo.businessEmail.orEmpty()
-        val bAddress = contactInfo.businessAddress.orEmpty()
+        val bCategory = contactInfo.businessCategory
+        val bDesc = contactInfo.businessDescription
+        val bWeb = contactInfo.businessWebsite
+        val bEmail = contactInfo.businessEmail
+        val bAddress = contactInfo.businessAddress
         if (bCategory.isNotBlank() || bDesc.isNotBlank() || bWeb.isNotBlank() || bEmail.isNotBlank() || bAddress.isNotBlank()) {
           item {
             Surface(
-              shape = RoundedCornerShape(22.dp),
+              shape = RoundedCornerShape(26.dp),
               color = MaterialTheme.colorScheme.surfaceContainerLow,
               modifier = Modifier
                 .fillMaxWidth()
@@ -470,26 +540,38 @@ fun ContactInfoScreen(
               Column(
                 modifier = Modifier
                   .fillMaxWidth()
-                  .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                  .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
               ) {
                 Row(
                   verticalAlignment = Alignment.CenterVertically,
                   horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                  Icon(Icons.Rounded.Storefront, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                  Icon(
+                    Icons.Rounded.Storefront,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp),
+                  )
                   Text(
                     text = stringResource(R.string.contact_info_business_section),
                     style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.primary,
                   )
                 }
                 if (bCategory.isNotBlank()) {
-                  Text(
-                    text = bCategory,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                  )
+                  Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                  ) {
+                    Text(
+                      text = bCategory,
+                      style = MaterialTheme.typography.labelMedium,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                  }
                 }
                 if (bDesc.isNotBlank() && bDesc != aboutText) {
                   Text(
@@ -499,24 +581,35 @@ fun ContactInfoScreen(
                   )
                 }
                 if (bWeb.isNotBlank()) {
-                  BusinessDetailRow(
+                  BusinessInfoRow(
                     icon = Icons.Rounded.Language,
                     label = stringResource(R.string.contact_info_business_website),
                     value = bWeb,
+                    onClick = { openSafeExternalUrl(context, bWeb) },
                   )
                 }
                 if (bEmail.isNotBlank()) {
-                  BusinessDetailRow(
+                  BusinessInfoRow(
                     icon = Icons.Rounded.Email,
                     label = stringResource(R.string.contact_info_business_email),
                     value = bEmail,
+                    onClick = {
+                      val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                      cm.setPrimaryClip(ClipData.newPlainText("Email", bEmail))
+                      Toast.makeText(context, copyToast, Toast.LENGTH_SHORT).show()
+                    },
                   )
                 }
                 if (bAddress.isNotBlank()) {
-                  BusinessDetailRow(
+                  BusinessInfoRow(
                     icon = Icons.Rounded.LocationOn,
                     label = stringResource(R.string.contact_info_business_address),
                     value = bAddress,
+                    onClick = {
+                      val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                      cm.setPrimaryClip(ClipData.newPlainText("Address", bAddress))
+                      Toast.makeText(context, copyToast, Toast.LENGTH_SHORT).show()
+                    },
                   )
                 }
               }
@@ -528,11 +621,11 @@ fun ContactInfoScreen(
       if (formattedPhone.isNotBlank()) {
         item {
           Surface(
-            shape = RoundedCornerShape(22.dp),
+            shape = RoundedCornerShape(26.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
             modifier = Modifier
               .fillMaxWidth()
-              .clip(RoundedCornerShape(22.dp))
+              .clip(RoundedCornerShape(26.dp))
               .clickable {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("Phone", formattedPhone))
@@ -545,22 +638,53 @@ fun ContactInfoScreen(
                 .padding(16.dp),
               verticalAlignment = Alignment.CenterVertically,
             ) {
-              Icon(Icons.Rounded.Phone, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
+              Surface(
+                shape = RoundedCornerShape(13.dp),
+                color = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier.size(40.dp),
+              ) {
+                Box(contentAlignment = Alignment.Center) {
+                  Icon(
+                    Icons.Rounded.Phone,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(20.dp),
+                  )
+                }
+              }
               Spacer(modifier = Modifier.width(14.dp))
               Column(modifier = Modifier.weight(1f)) {
-                Text(stringResource(R.string.contact_info_phone), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(formattedPhone, style = MaterialTheme.typography.bodyLarge, fontFamily = FontFamily.Monospace)
+                Text(
+                  text = stringResource(R.string.contact_info_phone),
+                  style = MaterialTheme.typography.labelMedium,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                  text = formattedPhone,
+                  style = MaterialTheme.typography.bodyLarge,
+                  fontFamily = FontFamily.Monospace,
+                  fontWeight = FontWeight.Medium,
+                )
               }
-              Icon(Icons.Rounded.ContentCopy, contentDescription = stringResource(R.string.contact_info_copy_number), tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+              Icon(
+                Icons.Rounded.ContentCopy,
+                contentDescription = stringResource(R.string.contact_info_copy_number),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp),
+              )
             }
           }
         }
       }
 
       item {
-        val mediaList = contactInfo?.sharedMedia.orEmpty()
+        val tabs = listOf(
+          "${stringResource(R.string.contact_info_tab_media)} (${visualMedia.size})",
+          "${stringResource(R.string.contact_info_tab_docs)} (${docMedia.size})",
+          "${stringResource(R.string.contact_info_tab_links)} (${sharedLinks.size})",
+        )
         Surface(
-          shape = RoundedCornerShape(22.dp),
+          shape = RoundedCornerShape(26.dp),
           color = MaterialTheme.colorScheme.surfaceContainerLow,
           modifier = Modifier.fillMaxWidth(),
         ) {
@@ -568,7 +692,7 @@ fun ContactInfoScreen(
             modifier = Modifier
               .fillMaxWidth()
               .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
           ) {
             Row(
               modifier = Modifier.fillMaxWidth(),
@@ -578,35 +702,302 @@ fun ContactInfoScreen(
               Text(
                 text = stringResource(R.string.contact_info_media),
                 style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.primary,
               )
               Text(
-                text = (contactInfo?.mediaCount ?: 0).toString(),
+                text = (contactInfo?.mediaCount ?: allShared.size).toString(),
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
             }
-            if (mediaList.isEmpty()) {
+
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+              tabs.forEachIndexed { idx, label ->
+                SegmentedButton(
+                  selected = selectedMediaTab == idx,
+                  onClick = { selectedMediaTab = idx },
+                  shape = SegmentedButtonDefaults.itemShape(index = idx, count = tabs.size),
+                  label = {
+                    Text(
+                      text = label,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                      style = MaterialTheme.typography.labelMedium,
+                    )
+                  },
+                )
+              }
+            }
+
+            AnimatedContent(
+              targetState = selectedMediaTab,
+              transitionSpec = { fadeIn() togetherWith fadeOut() },
+              label = "shared_media_tab",
+            ) { tab ->
+              when (tab) {
+                0 -> {
+                  if (visualMedia.isEmpty()) {
+                    Text(
+                      text = stringResource(R.string.contact_info_no_media),
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      modifier = Modifier.padding(vertical = 8.dp),
+                    )
+                  } else {
+                    Row(
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                      horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                      visualMedia.forEach { mediaItem ->
+                        val fullUrl = resolveMediaUrl(mediaItem.mediaUrl)
+                        SharedMediaThumb(
+                          item = mediaItem,
+                          fullUrl = fullUrl,
+                          onClick = if ((mediaItem.mediaType == "image" || mediaItem.mediaType == "sticker") && !fullUrl.isNullOrBlank()) {
+                            { previewImageUrl = mediaItem.text.ifBlank { "Image" } to fullUrl }
+                          } else null,
+                        )
+                      }
+                    }
+                  }
+                }
+                1 -> {
+                  if (docMedia.isEmpty()) {
+                    Text(
+                      text = stringResource(R.string.contact_info_no_docs),
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      modifier = Modifier.padding(vertical = 8.dp),
+                    )
+                  } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                      docMedia.take(10).forEach { docItem ->
+                        val fileName = docItem.text.ifBlank { "Document" }
+                        val style = DocumentHelper.styleFor(fileName, null)
+                        val docUrl = resolveMediaUrl(docItem.mediaUrl)
+                        Surface(
+                          shape = RoundedCornerShape(16.dp),
+                          color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f),
+                          modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .then(
+                              if (!docUrl.isNullOrBlank()) {
+                                Modifier.clickable {
+                                  scope.launch {
+                                    val result = DocumentHelper.ensureLocalDocument(context, docItem.id, docUrl, fileName)
+                                    result.onSuccess { file ->
+                                      if (!DocumentHelper.openFile(context, file, null)) {
+                                        Toast.makeText(context, "No app found to open this file", Toast.LENGTH_SHORT).show()
+                                      }
+                                    }.onFailure {
+                                      Toast.makeText(context, "Unable to open document", Toast.LENGTH_SHORT).show()
+                                    }
+                                  }
+                                }
+                              } else {
+                                Modifier
+                              },
+                            ),
+                        ) {
+                          Row(
+                            modifier = Modifier
+                              .fillMaxWidth()
+                              .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                          ) {
+                            Surface(
+                              shape = RoundedCornerShape(12.dp),
+                              color = style.containerColor,
+                              modifier = Modifier.size(40.dp),
+                            ) {
+                              Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                  imageVector = style.icon,
+                                  contentDescription = null,
+                                  tint = style.accentColor,
+                                  modifier = Modifier.size(20.dp),
+                                )
+                              }
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                              Text(
+                                text = fileName,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                              )
+                              Text(
+                                text = "${style.badgeLabel} · ${formatMillisRelativeTime(docItem.timestamp)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                              )
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                else -> {
+                  if (sharedLinks.isEmpty()) {
+                    Text(
+                      text = stringResource(R.string.contact_info_no_links),
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      modifier = Modifier.padding(vertical = 8.dp),
+                    )
+                  } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                      sharedLinks.take(10).forEach { (url, ts) ->
+                        Surface(
+                          shape = RoundedCornerShape(16.dp),
+                          color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f),
+                          modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable { openSafeExternalUrl(context, url) },
+                        ) {
+                          Row(
+                            modifier = Modifier
+                              .fillMaxWidth()
+                              .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                          ) {
+                            Surface(
+                              shape = RoundedCornerShape(12.dp),
+                              color = MaterialTheme.colorScheme.primaryContainer,
+                              modifier = Modifier.size(38.dp),
+                            ) {
+                              Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                  imageVector = Icons.Rounded.Link,
+                                  contentDescription = null,
+                                  tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                  modifier = Modifier.size(18.dp),
+                                )
+                              }
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                              Text(
+                                text = url,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                              )
+                              if (ts > 0L) {
+                                Text(
+                                  text = formatMillisRelativeTime(ts),
+                                  style = MaterialTheme.typography.labelSmall,
+                                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                              }
+                            }
+                            Icon(
+                              imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                              contentDescription = null,
+                              tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (!isChannel) {
+        item {
+          Surface(
+            shape = RoundedCornerShape(26.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
               Text(
-                text = stringResource(R.string.contact_info_no_media),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                text = stringResource(R.string.contact_info_chat_settings),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 6.dp),
               )
-            } else {
+              SwitchControlRow(
+                icon = Icons.Rounded.PushPin,
+                label = stringResource(R.string.action_pin),
+                checked = isPinned,
+                onCheckedChange = { onToggleFlag(ConversationFlag.PINNED, it) },
+              )
+              HorizontalDivider(
+                modifier = Modifier.padding(start = 68.dp, end = 16.dp),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+              )
+              SwitchControlRow(
+                icon = Icons.Rounded.NotificationsOff,
+                label = stringResource(R.string.action_mute),
+                checked = isMuted,
+                onCheckedChange = { onToggleFlag(ConversationFlag.MUTED, it) },
+              )
+              HorizontalDivider(
+                modifier = Modifier.padding(start = 68.dp, end = 16.dp),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+              )
+              SwitchControlRow(
+                icon = if (isArchived) Icons.Rounded.Unarchive else Icons.Rounded.Archive,
+                label = stringResource(R.string.action_archive),
+                checked = isArchived,
+                onCheckedChange = { onToggleFlag(ConversationFlag.ARCHIVED, it) },
+              )
+              HorizontalDivider(
+                modifier = Modifier.padding(start = 68.dp, end = 16.dp),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+              )
               Row(
                 modifier = Modifier
                   .fillMaxWidth()
-                  .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  .clickable(onClick = onBack)
+                  .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
               ) {
-                mediaList.forEach { item ->
-                  val fullUrl = resolveMediaUrl(item.mediaUrl)
-                  SharedMediaThumb(
-                    item = item,
-                    fullUrl = fullUrl,
-                    onClick = if ((item.mediaType == "image" || item.mediaType == "sticker") && !fullUrl.isNullOrBlank()) {
-                      { previewImageUrl = item.text.ifBlank { "Image" } to fullUrl }
-                    } else null,
+                Surface(
+                  shape = RoundedCornerShape(13.dp),
+                  color = MaterialTheme.colorScheme.secondaryContainer,
+                  modifier = Modifier.size(38.dp),
+                ) {
+                  Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                      Icons.Rounded.Star,
+                      contentDescription = null,
+                      tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                      modifier = Modifier.size(20.dp),
+                    )
+                  }
+                }
+                Spacer(modifier = Modifier.width(14.dp))
+                Text(
+                  text = stringResource(R.string.settings_starred_messages),
+                  style = MaterialTheme.typography.bodyLarge,
+                  modifier = Modifier.weight(1f),
+                )
+                Surface(
+                  shape = CircleShape,
+                  color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                ) {
+                  Text(
+                    text = starredCount.toString(),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
                   )
                 }
               }
@@ -619,20 +1010,21 @@ fun ContactInfoScreen(
       if (!isGroup && !isChannel && commonGroups.isNotEmpty()) {
         item {
           Surface(
-            shape = RoundedCornerShape(22.dp),
+            shape = RoundedCornerShape(26.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
             modifier = Modifier.fillMaxWidth(),
           ) {
             Column(
               modifier = Modifier
                 .fillMaxWidth()
-                .padding(vertical = 12.dp),
+                .padding(vertical = 14.dp),
             ) {
               Text(
                 text = "${stringResource(R.string.contact_info_common_groups)} (${commonGroups.size})",
                 style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp),
               )
               commonGroups.forEachIndexed { idx, group ->
                 Row(
@@ -645,8 +1037,8 @@ fun ContactInfoScreen(
                   UserAvatar(
                     name = group.name,
                     photoUrl = resolveMediaUrl(group.avatarUrl),
-                    size = 42.dp,
-                    cornerRadius = 15.dp,
+                    size = 44.dp,
+                    cornerRadius = 22.dp,
                     isGroup = true,
                   )
                   Spacer(modifier = Modifier.width(12.dp))
@@ -657,10 +1049,18 @@ fun ContactInfoScreen(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                   )
-                  Icon(Icons.Rounded.Group, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                  Icon(
+                    Icons.Rounded.Group,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                  )
                 }
                 if (idx < commonGroups.lastIndex) {
-                  HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                  HorizontalDivider(
+                    modifier = Modifier.padding(start = 72.dp, end = 16.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                  )
                 }
               }
             }
@@ -668,29 +1068,27 @@ fun ContactInfoScreen(
         }
       }
 
-      if (!isChannel) {
-        item {
-          Surface(
-            shape = RoundedCornerShape(22.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            modifier = Modifier.fillMaxWidth(),
-          ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-              OptionRow(
-                icon = if (isArchived) Icons.Rounded.Unarchive else Icons.Rounded.Archive,
-                label = stringResource(if (isArchived) R.string.action_unarchive else R.string.action_archive),
-                trailing = if (isArchived) "On" else "Off",
-                onClick = { onToggleFlag(ConversationFlag.ARCHIVED, !isArchived) },
-              )
-              HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-              OptionRow(
-                icon = Icons.Rounded.Star,
-                label = stringResource(R.string.settings_starred_messages),
-                trailing = starredCount.toString(),
-                onClick = onBack,
-              )
-            }
-          }
+      item {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+          horizontalArrangement = Arrangement.Center,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Lock,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(14.dp),
+          )
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(
+            text = stringResource(R.string.contact_info_encryption_note),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+          )
         }
       }
     }
@@ -698,7 +1096,7 @@ fun ContactInfoScreen(
 }
 
 @Composable
-private fun QuickActionPill(
+private fun ExpressiveHeroAction(
   icon: ImageVector,
   label: String,
   onClick: () -> Unit,
@@ -706,39 +1104,103 @@ private fun QuickActionPill(
   modifier: Modifier = Modifier,
 ) {
   Surface(
-    shape = RoundedCornerShape(18.dp),
-    color = if (highlighted) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-    contentColor = if (highlighted) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+    shape = RoundedCornerShape(20.dp),
+    color = if (highlighted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
+    contentColor = if (highlighted) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
     onClick = onClick,
-    modifier = modifier.height(66.dp),
+    modifier = modifier.height(70.dp),
   ) {
     Column(
       horizontalAlignment = Alignment.CenterHorizontally,
       verticalArrangement = Arrangement.Center,
-      modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
+      modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
     ) {
-      Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp))
-      Spacer(modifier = Modifier.height(4.dp))
-      Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+      Icon(icon, contentDescription = null, modifier = Modifier.size(21.dp))
+      Spacer(modifier = Modifier.height(5.dp))
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelSmall,
+        fontWeight = FontWeight.Medium,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
     }
   }
 }
 
 @Composable
-private fun BusinessDetailRow(
+private fun SwitchControlRow(
+  icon: ImageVector,
+  label: String,
+  checked: Boolean,
+  onCheckedChange: (Boolean) -> Unit,
+) {
+  Row(
+    modifier = Modifier
+      .fillMaxWidth()
+      .clickable { onCheckedChange(!checked) }
+      .padding(horizontal = 16.dp, vertical = 12.dp),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Surface(
+      shape = RoundedCornerShape(13.dp),
+      color = if (checked) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHighest,
+      modifier = Modifier.size(38.dp),
+    ) {
+      Box(contentAlignment = Alignment.Center) {
+        Icon(
+          imageVector = icon,
+          contentDescription = null,
+          tint = if (checked) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+          modifier = Modifier.size(20.dp),
+        )
+      }
+    }
+    Spacer(modifier = Modifier.width(14.dp))
+    Text(
+      text = label,
+      style = MaterialTheme.typography.bodyLarge,
+      modifier = Modifier.weight(1f),
+    )
+    Switch(checked = checked, onCheckedChange = onCheckedChange)
+  }
+}
+
+@Composable
+private fun BusinessInfoRow(
   icon: ImageVector,
   label: String,
   value: String,
+  onClick: () -> Unit,
 ) {
   Row(
     verticalAlignment = Alignment.Top,
     horizontalArrangement = Arrangement.spacedBy(10.dp),
-    modifier = Modifier.fillMaxWidth(),
+    modifier = Modifier
+      .fillMaxWidth()
+      .clip(RoundedCornerShape(12.dp))
+      .clickable(onClick = onClick)
+      .padding(vertical = 4.dp),
   ) {
-    Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+    Icon(
+      icon,
+      contentDescription = null,
+      tint = MaterialTheme.colorScheme.primary,
+      modifier = Modifier
+        .padding(top = 2.dp)
+        .size(18.dp),
+    )
     Column(modifier = Modifier.weight(1f)) {
-      Text(text = label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-      Text(text = value, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+      Text(
+        text = value,
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurface,
+      )
     }
   }
 }
@@ -750,11 +1212,11 @@ private fun SharedMediaThumb(
   onClick: (() -> Unit)? = null,
 ) {
   Surface(
-    shape = RoundedCornerShape(14.dp),
+    shape = RoundedCornerShape(16.dp),
     color = MaterialTheme.colorScheme.surfaceContainerHighest,
     modifier = Modifier
-      .size(84.dp)
-      .clip(RoundedCornerShape(14.dp))
+      .size(92.dp)
+      .clip(RoundedCornerShape(16.dp))
       .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
   ) {
     when (item.mediaType) {
@@ -775,36 +1237,22 @@ private fun SharedMediaThumb(
             .background(Color.Black.copy(alpha = 0.72f)),
           contentAlignment = Alignment.Center,
         ) {
-          Icon(Icons.Rounded.PlayCircle, contentDescription = "Video", tint = Color.White, modifier = Modifier.size(30.dp))
-        }
-      }
-      else -> {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-          Icon(Icons.Rounded.Description, contentDescription = item.text, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(28.dp))
+          Icon(Icons.Rounded.PlayCircle, contentDescription = "Video", tint = Color.White, modifier = Modifier.size(32.dp))
         }
       }
     }
   }
 }
 
-@Composable
-private fun OptionRow(
-  icon: ImageVector,
-  label: String,
-  trailing: String,
-  onClick: () -> Unit,
-) {
-  Row(
-    modifier = Modifier
-      .fillMaxWidth()
-      .clickable(onClick = onClick)
-      .padding(horizontal = 16.dp, vertical = 14.dp),
-    verticalAlignment = Alignment.CenterVertically,
-  ) {
-    Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
-    Spacer(modifier = Modifier.width(14.dp))
-    Text(label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
-    Text(trailing, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+private fun openSafeExternalUrl(context: Context, rawUrl: String) {
+  val normalized = if (rawUrl.startsWith("http://", true) || rawUrl.startsWith("https://", true)) {
+    rawUrl
+  } else {
+    "https://$rawUrl"
+  }
+  runCatching {
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(normalized))
+    context.startActivity(intent)
   }
 }
 

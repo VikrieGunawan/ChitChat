@@ -223,6 +223,7 @@ fun UpdatesScreen(
             viewedCount = group.items.count { it.viewed || it.id in viewedStatusIds },
             avatarUrl = resolveMediaUrl(group.avatarUrl),
             onClick = { onOpenStatusViewer(group.senderJid) },
+            modifier = Modifier.animateItem(),
           )
         }
       }
@@ -242,6 +243,7 @@ fun UpdatesScreen(
             viewedCount = group.items.size,
             avatarUrl = resolveMediaUrl(group.avatarUrl),
             onClick = { onOpenStatusViewer(group.senderJid) },
+            modifier = Modifier.animateItem(),
           )
         }
       }
@@ -261,6 +263,7 @@ fun UpdatesScreen(
             viewedCount = group.items.size,
             avatarUrl = resolveMediaUrl(group.avatarUrl),
             onClick = { onOpenStatusViewer(group.senderJid) },
+            modifier = Modifier.animateItem(),
           )
         }
       }
@@ -370,12 +373,13 @@ private fun StatusGroupRow(
   viewedCount: Int,
   avatarUrl: String?,
   onClick: () -> Unit,
+  modifier: Modifier = Modifier,
 ) {
   val latest = group.items.lastOrNull()
   Surface(
     shape = RoundedCornerShape(20.dp),
     color = MaterialTheme.colorScheme.surfaceContainerLow,
-    modifier = Modifier
+    modifier = modifier
       .fillMaxWidth()
       .clip(RoundedCornerShape(20.dp))
       .clickable(onClick = onClick)

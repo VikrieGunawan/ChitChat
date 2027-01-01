@@ -351,7 +351,8 @@ class ChatViewModel(
         }
         val prefs = chatPreferences.value
         val chat = _waChats.value.firstOrNull { it.jid == msg.jid }
-        val isMuted = chat?.muted == true
+        val isUrgentMention = msg.mentionsMe || msg.mentionsAll
+        val isEffectivelyMuted = chat?.muted == true || chat?.archived == true
         val isViewing = _activeChatJid.value == msg.jid
         if (!msg.fromMe) {
           updateChatTyping(msg.jid, false)
@@ -365,19 +366,25 @@ class ChatViewModel(
             viewModelScope.launch { bridgeClient.markChatRead(cfg, msg.jid) }
           }
         }
-        if (!msg.fromMe && !isViewing && !isMuted && prefs.notificationsEnabled &&
+        val shouldNotify = !msg.fromMe && !isViewing && prefs.notificationsEnabled &&
+          (!isEffectivelyMuted || isUrgentMention) &&
           ActiveChatTracker.shouldNotifyMessage(msg.jid, msg.id)
-        ) {
+        if (shouldNotify) {
           val isGroup = msg.jid.endsWith("@g.us")
           val isChannel = msg.jid.endsWith("@newsletter")
           val matchedChannel = if (isChannel) _waChannels.value.firstOrNull { it.jid == msg.jid } else null
+          val previewText = when {
+            isUrgentMention && msg.text.isNotBlank() -> "@ ${msg.text}"
+            msg.isEncryptedNotice || msg.isViewOnce -> msg.text.ifBlank { "Open WhatsApp to view this message" }
+            else -> msg.text
+          }
           ChatNotificationManager.showMessageNotification(
             context = appContext,
             conversationId = msg.jid,
             peerUid = msg.jid,
             peerName = chat?.name ?: matchedChannel?.name ?: msg.senderName,
             senderName = msg.senderName,
-            messageText = if (msg.isViewOnce) "Photo" else msg.text,
+            messageText = previewText,
             showPreview = prefs.showNotificationPreview,
             enableDirectReply = prefs.directReplyEnabled && !isChannel,
             vibrate = prefs.vibrateOnMessage,
@@ -385,7 +392,7 @@ class ChatViewModel(
             avatarUrl = resolveMediaUrl(chat?.avatarUrl ?: matchedChannel?.avatarUrl),
             isGroup = isGroup,
             isChannel = isChannel,
-            isMuted = isMuted,
+            isMuted = if (isUrgentMention) false else isEffectivelyMuted,
             unreadCount = chat?.unreadCount ?: 1,
           )
         } else if (!msg.fromMe) {
@@ -1056,33 +1063,19 @@ class ChatViewModel(
     }
   }
 
-  fun syncStickersFromWhatsApp() {
+  fun refreshAvatars() {
     val cfg = bridgeConfig.value
     if (!cfg.isConfigured) return
     viewModelScope.launch {
       _isBusy.value = true
-      bridgeClient.syncStickers(cfg)
-        .onSuccess { result ->
-          val list = result.stickers
-          _waStickers.value = list
-          _actionNotice.value = when {
-            result.downloaded > 0 ->
-              "Synced ${result.downloaded} starred stickers (${list.size} saved)"
-            result.starredFound > 0 && result.rawAvailable == 0 && result.cachedStickersOnDisk == 0 ->
-              if (result.refetchRequested > 0) {
-                "${result.starredFound} starred found, ${list.size} saved — old metadata missing, refetch requested"
-              } else {
-                "${result.starredFound} starred found, ${list.size} saved — old metadata unavailable"
-              }
-            result.starredFound > 0 && result.downloadErrors > 0 ->
-              "${result.starredFound} starred found, ${list.size} saved (${result.downloadErrors} failed)"
-            result.starredFound > 0 ->
-              "${result.starredFound} starred found (${list.size} saved)"
-            else ->
-              "No starred stickers found (${result.totalStickersInHistory} in chats). Star a sticker message or long-press and tap Save sticker."
-          }
+      bridgeClient.refreshAvatars(cfg)
+        .onSuccess {
+          refreshBridgeAll(cfg, silent = true)
+          _actionNotice.value = "Profile photos refreshed"
         }
-        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to sync stickers." }
+        .onFailure {
+          _actionError.value = it.localizedMessage ?: "Failed to refresh profile photos."
+        }
       _isBusy.value = false
     }
   }
@@ -1103,6 +1096,7 @@ class ChatViewModel(
               chat.copy(
                 online = info.online,
                 lastSeen = if (info.lastSeen > 0L) info.lastSeen else chat.lastSeen,
+                avatarUrl = info.avatarUrl ?: chat.avatarUrl,
               )
             } else {
               chat
@@ -1243,41 +1237,6 @@ class ChatViewModel(
           onResult(preview)
         }
         .onFailure { onResult(null) }
-    }
-  }
-
-  fun openViewOncePhoto(
-    jid: String,
-    messageId: String,
-    onResult: (ByteArray?, String?, String?) -> Unit,
-  ) {
-    val cfg = bridgeConfig.value
-    if (!cfg.isConfigured) {
-      onResult(null, null, "Bridge server not configured.")
-      return
-    }
-    viewModelScope.launch {
-      bridgeClient.openViewOncePhoto(cfg, jid, messageId)
-        .onSuccess { res ->
-          val bytes = runCatching { android.util.Base64.decode(res.dataBase64, android.util.Base64.DEFAULT) }.getOrNull()
-          val map = _messagesByJid.value.toMutableMap()
-          map[jid] = map[jid].orEmpty().map {
-            if (it.id == messageId) {
-              res.message ?: it.copy(viewOnceOpened = true, mediaUrl = null, mediaDownloaded = false)
-            } else {
-              it
-            }
-          }
-          _messagesByJid.value = map
-          if (bytes != null && bytes.isNotEmpty()) {
-            onResult(bytes, res.mimeType, null)
-          } else {
-            onResult(null, null, "Unable to decode photo.")
-          }
-        }
-        .onFailure { err ->
-          onResult(null, null, err.localizedMessage ?: "Unable to open view once photo.")
-        }
     }
   }
 

@@ -133,10 +133,6 @@ import com.example.ui.components.formatFollowerCount
 import com.example.ui.components.formatMillisRelativeTime
 import kotlinx.coroutines.delay
 
-private val CustomAudiencePurple = Color(0xFF9C4DF4)
-private const val CUSTOM_AUDIENCE_FAQ_URL =
-  "https://faq.whatsapp.com/2086758242102995/?cms_platform=android&locale=en_US"
-
 internal fun statusTextFontSize(length: Int): TextUnit = when {
   length > 200 -> 17.sp
   length > 80 -> 20.sp
@@ -201,17 +197,23 @@ fun StatusViewerScreen(
     return
   }
 
-  val items = group.items
-  var currentIndex by remember(group.groupKey) {
-    val startIdx = if (group.fromMe) {
-      0
+  val items = remember(group.groupKey, group.items.map { it.id }) {
+    group.items.sortedBy { it.timestamp }
+  }
+  val initialStatusId = remember(group.groupKey) {
+    if (group.fromMe) {
+      items.firstOrNull()?.id
     } else {
-      items.indexOfFirst { !it.viewed && it.id !in viewedStatusIds }.takeIf { it >= 0 } ?: 0
+      items.firstOrNull { !it.viewed && it.id !in viewedStatusIds }?.id
+        ?: items.firstOrNull()?.id
     }
+  }
+  var currentIndex by remember(group.groupKey) {
+    val startIdx = items.indexOfFirst { it.id == initialStatusId }.coerceAtLeast(0)
     mutableIntStateOf(startIdx)
   }
   val safeIndex = currentIndex.coerceIn(0, items.lastIndex)
-  val status = items[safeIndex]
+  val status = group.items.firstOrNull { it.id == items[safeIndex].id } ?: items[safeIndex]
   val mediaUrl = resolveMediaUrl(status.mediaUrl)
   val isMediaType = status.mediaType in listOf("image", "video", "voice", "audio")
   val hasEmbeddedMusic = !status.musicTitle.isNullOrBlank() || !status.musicArtist.isNullOrBlank()
@@ -240,11 +242,8 @@ fun StatusViewerScreen(
   var showDeleteDialog by remember { mutableStateOf(false) }
   var showHideDialog by remember { mutableStateOf(false) }
   var showOverflowMenu by remember { mutableStateOf(false) }
-  var showAudienceSheet by remember { mutableStateOf(false) }
   var showAudioSheet by remember { mutableStateOf(false) }
 
-  val audienceName = status.audienceName?.takeIf { it.isNotBlank() } ?: "Friend"
-  val audienceEmoji = status.audienceEmoji?.takeIf { it.isNotBlank() } ?: "💚"
   val senderPhoneDigits = remember(group.senderJid) { extractPhoneDigits(group.senderJid) }
 
   LaunchedEffect(status.id, detectedLink?.url) {
@@ -321,7 +320,6 @@ fun StatusViewerScreen(
 
   val holdForModalOrInput = showDeleteDialog ||
     showHideDialog ||
-    showAudienceSheet ||
     showAudioSheet ||
     showOverflowMenu ||
     isKeyboardOpen ||
@@ -395,94 +393,6 @@ fun StatusViewerScreen(
         }
       },
     )
-  }
-
-  if (showAudienceSheet) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(
-      onDismissRequest = { showAudienceSheet = false },
-      sheetState = sheetState,
-      containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-    ) {
-      Column(
-        modifier = Modifier
-          .fillMaxWidth()
-          .padding(horizontal = 24.dp, vertical = 12.dp)
-          .padding(bottom = 28.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-      ) {
-        Box(contentAlignment = Alignment.BottomCenter) {
-          Box(
-            modifier = Modifier
-              .size(98.dp)
-              .clip(CircleShape)
-              .border(BorderStroke(3.dp, CustomAudiencePurple), CircleShape)
-              .padding(4.dp),
-            contentAlignment = Alignment.Center,
-          ) {
-            UserAvatar(
-              name = group.senderName,
-              photoUrl = resolveMediaUrl(group.avatarUrl),
-              size = 86.dp,
-              cornerRadius = 43.dp,
-            )
-          }
-          Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = Color(0xFF1F2428),
-            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
-            modifier = Modifier.offset(y = 14.dp),
-          ) {
-            Text(
-              text = "$audienceEmoji $audienceName",
-              style = MaterialTheme.typography.labelLarge,
-              color = Color.White,
-              fontWeight = FontWeight.Medium,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-              modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-            )
-          }
-        }
-        Spacer(modifier = Modifier.height(30.dp))
-        Text(
-          text = stringResource(R.string.status_audience_title, group.senderName),
-          style = MaterialTheme.typography.headlineSmall,
-          fontWeight = FontWeight.SemiBold,
-          textAlign = TextAlign.Center,
-          color = MaterialTheme.colorScheme.onSurface,
-        )
-        Spacer(modifier = Modifier.height(10.dp))
-        val bodyText = buildAnnotatedString {
-          append(stringResource(R.string.status_audience_body, group.senderName, audienceName))
-          withStyle(
-            SpanStyle(
-              color = MaterialTheme.colorScheme.primary,
-              fontWeight = FontWeight.Medium,
-              textDecoration = TextDecoration.None,
-            ),
-          ) {
-            append(stringResource(R.string.status_audience_learn_more))
-          }
-        }
-        Text(
-          text = bodyText,
-          style = MaterialTheme.typography.bodyMedium,
-          textAlign = TextAlign.Center,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-          modifier = Modifier
-            .minimumInteractiveComponentSize()
-            .clip(RoundedCornerShape(8.dp))
-            .clickable {
-              runCatching {
-                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(CUSTOM_AUDIENCE_FAQ_URL)))
-              }
-            }
-            .padding(horizontal = 8.dp, vertical = 6.dp)
-            .testTag("status_audience_learn_more"),
-        )
-      }
-    }
   }
 
   if (showAudioSheet && hasEmbeddedMusic) {
@@ -984,34 +894,6 @@ fun StatusViewerScreen(
               overflow = TextOverflow.Ellipsis,
               modifier = Modifier.weight(1f, fill = false),
             )
-            if (status.isCustomAudience && !group.fromMe) {
-              Box(
-                modifier = Modifier
-                  .minimumInteractiveComponentSize()
-                  .clip(RoundedCornerShape(16.dp))
-                  .clickable { showAudienceSheet = true }
-                  .testTag("status_audience_pill"),
-                contentAlignment = Alignment.Center,
-              ) {
-                Surface(
-                  shape = RoundedCornerShape(14.dp),
-                  color = Color.White.copy(alpha = 0.24f),
-                ) {
-                  Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                  ) {
-                    Text(text = audienceEmoji, fontSize = 12.sp)
-                    Icon(
-                      imageVector = Icons.Rounded.KeyboardArrowDown,
-                      contentDescription = audienceName,
-                      tint = Color.White,
-                      modifier = Modifier.size(16.dp),
-                    )
-                  }
-                }
-              }
-            }
           }
           Text(
             text = "${formatMillisRelativeTime(status.timestamp)} · ${safeIndex + 1}/${items.size}",

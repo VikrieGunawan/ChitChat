@@ -23,6 +23,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -61,11 +62,10 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.LooksOne
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Mood
-import androidx.compose.material.icons.rounded.MotionPhotosOff
 import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PhotoLibrary
@@ -75,16 +75,16 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarOutline
 import androidx.compose.material.icons.rounded.StickyNote2
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -95,6 +95,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -114,12 +115,15 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -144,7 +148,6 @@ import com.example.ui.components.EmptyStateView
 import com.example.ui.components.ExpressiveLoadingBox
 import com.example.ui.components.FullscreenImageViewerDialog
 import com.example.ui.components.UserAvatar
-import com.example.ui.components.ViewOncePhotoDialog
 import com.example.ui.components.WaMediaContent
 import com.example.ui.components.extractLinkHost
 import com.example.ui.components.extractSupportedLink
@@ -180,7 +183,6 @@ fun ConversationScreen(
   onSendMessage: (String, WaMessage?) -> Unit,
   onSendMedia: (mediaType: String, base64: String?, stickerId: String?, mimeType: String?, caption: String?, fileName: String?, ptt: Boolean, replyTo: WaMessage?, durationSeconds: Int) -> Unit,
   onUploadAndSendSticker: (base64: String, replyTo: WaMessage?) -> Unit,
-  onSyncStickers: (() -> Unit)? = null,
   onDeleteSticker: ((WaSticker) -> Unit)? = null,
   onDeleteMessage: (String) -> Unit,
   onReact: (WaMessage, String) -> Unit,
@@ -195,7 +197,6 @@ fun ConversationScreen(
   onFetchChannelPreview: (String, (WaChannelPreview?) -> Unit) -> Unit = { _, _ -> },
   onOpenChannel: (String) -> Unit = {},
   onOpenContactByPhone: (String) -> Unit = {},
-  onOpenViewOnce: (WaMessage, (ByteArray?, String?, String?) -> Unit) -> Unit = { _, cb -> cb(null, null, null) },
   onSaveSticker: (WaMessage) -> Unit = {},
 ) {
   val context = LocalContext.current
@@ -215,10 +216,7 @@ fun ConversationScreen(
   var isRecording by remember { mutableStateOf(false) }
   var recordingSeconds by remember { mutableIntStateOf(0) }
   var openHeaderAvatar by remember { mutableStateOf(false) }
-  var viewOnceVisible by remember { mutableStateOf(false) }
-  var viewOnceLoading by remember { mutableStateOf(false) }
-  var viewOnceBytes by remember { mutableStateOf<ByteArray?>(null) }
-  var viewOnceError by remember { mutableStateOf<String?>(null) }
+  var highlightedMessageId by remember(chatJid) { mutableStateOf<String?>(null) }
 
   val audioPlayer = remember { InlineAudioPlayer() }
   val recorder = remember(context) { VoiceNoteRecorder(context) }
@@ -404,112 +402,223 @@ fun ConversationScreen(
   if (activeMessage != null) {
     val starKey = "$chatJid:${activeMessage.id}"
     val isStarred = starKey in preferences.starredMessageIds || activeMessage.starred
-    AlertDialog(
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
       onDismissRequest = { selectedMessage = null },
-      title = {
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-          reactionOptions.forEach { emoji ->
-            val picked = activeMessage.reactions[myLinkedId] == emoji
-            Surface(
-              shape = CircleShape,
-              color = if (picked) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
-              modifier = Modifier
-                .minimumInteractiveComponentSize()
-                .size(40.dp)
-                .clip(CircleShape)
-                .clickable {
-                  onReact(activeMessage, emoji)
-                  selectedMessage = null
-                },
-            ) {
-              Box(contentAlignment = Alignment.Center) {
-                Text(text = emoji, fontSize = 20.sp)
+      sheetState = sheetState,
+      shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+      containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 18.dp)
+          .padding(bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Surface(
+          shape = RoundedCornerShape(24.dp),
+          color = MaterialTheme.colorScheme.surfaceContainerHigh,
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 8.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+          ) {
+            reactionOptions.forEach { emoji ->
+              val picked = activeMessage.reactions[myLinkedId] == emoji
+              Surface(
+                shape = CircleShape,
+                color = if (picked) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+                modifier = Modifier
+                  .minimumInteractiveComponentSize()
+                  .size(44.dp)
+                  .clip(CircleShape)
+                  .clickable {
+                    onReact(activeMessage, emoji)
+                    selectedMessage = null
+                  },
+              ) {
+                Box(contentAlignment = Alignment.Center) {
+                  Text(text = emoji, fontSize = 22.sp)
+                }
               }
             }
           }
         }
-      },
-      text = {
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-          if (canCompose) {
-            WaMessageActionItem(
-              icon = Icons.AutoMirrored.Rounded.Reply,
-              label = stringResource(R.string.action_reply),
-              onClick = {
-                replyTarget = activeMessage
-                selectedMessage = null
-              },
-            )
-          }
-          WaMessageActionItem(
-            icon = Icons.Rounded.ContentCopy,
-            label = stringResource(R.string.action_copy),
+        if (activeMessage.mediaType == "sticker") {
+          Surface(
             onClick = {
-              val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-              cm.setPrimaryClip(ClipData.newPlainText("ChitChat", activeMessage.text))
+              onSaveSticker(activeMessage)
               selectedMessage = null
             },
-          )
-          WaMessageActionItem(
-            icon = if (isStarred) Icons.Rounded.Star else Icons.Rounded.StarOutline,
-            label = stringResource(if (isStarred) R.string.action_unstar else R.string.action_star),
-            onClick = {
-              onToggleStar(activeMessage.id)
-              selectedMessage = null
-            },
-          )
-          if (activeMessage.mediaType == "sticker") {
-            WaMessageActionItem(
-              icon = Icons.Rounded.StickyNote2,
-              label = stringResource(R.string.action_save_sticker),
-              onClick = {
-                onSaveSticker(activeMessage)
-                selectedMessage = null
-              },
-            )
-          }
-          if (activeMessage.status == "failed" && activeMessage.fromMe) {
-            WaMessageActionItem(
-              icon = Icons.Rounded.ErrorOutline,
-              label = stringResource(R.string.action_retry),
-              onClick = {
-                onRetryPending(activeMessage)
-                selectedMessage = null
-              },
-            )
-          }
-          if (activeMessage.fromMe && canCompose && !activeMessage.id.startsWith("pending_")) {
-            WaMessageActionItem(
-              icon = Icons.Rounded.Delete,
-              label = stringResource(R.string.action_delete),
-              tint = MaterialTheme.colorScheme.error,
-              onClick = {
-                pendingDeleteId = activeMessage.id
-                selectedMessage = null
-              },
-            )
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.primaryContainer,
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("message_action_save_sticker"),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.StickyNote2,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+              )
+              Column {
+                Text(
+                  text = stringResource(R.string.action_save_sticker),
+                  style = MaterialTheme.typography.bodyLarge,
+                  fontWeight = FontWeight.SemiBold,
+                  color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+                Text(
+                  text = "Supports static & animated .webp stickers",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f),
+                )
+              }
+            }
           }
         }
-      },
-      confirmButton = {
-        TextButton(onClick = { selectedMessage = null }) {
-          Text(stringResource(R.string.action_close))
+        Surface(
+          shape = RoundedCornerShape(22.dp),
+          color = MaterialTheme.colorScheme.surfaceContainerHigh,
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(modifier = Modifier.padding(vertical = 4.dp)) {
+            if (canCompose) {
+              WaMessageActionItem(
+                icon = Icons.AutoMirrored.Rounded.Reply,
+                label = stringResource(R.string.action_reply),
+                onClick = {
+                  replyTarget = activeMessage
+                  selectedMessage = null
+                },
+              )
+            }
+            if (!activeMessage.isEncryptedNotice && !activeMessage.isViewOnce && activeMessage.text.isNotBlank()) {
+              WaMessageActionItem(
+                icon = Icons.Rounded.ContentCopy,
+                label = stringResource(R.string.action_copy),
+                onClick = {
+                  val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                  cm.setPrimaryClip(ClipData.newPlainText("ChitChat", activeMessage.text))
+                  selectedMessage = null
+                },
+              )
+            }
+            WaMessageActionItem(
+              icon = if (isStarred) Icons.Rounded.Star else Icons.Rounded.StarOutline,
+              label = stringResource(if (isStarred) R.string.action_unstar else R.string.action_star),
+              onClick = {
+                onToggleStar(activeMessage.id)
+                selectedMessage = null
+              },
+            )
+            if (activeMessage.status == "failed" && activeMessage.fromMe) {
+              WaMessageActionItem(
+                icon = Icons.Rounded.ErrorOutline,
+                label = stringResource(R.string.action_retry),
+                onClick = {
+                  onRetryPending(activeMessage)
+                  selectedMessage = null
+                },
+              )
+            }
+            if (activeMessage.fromMe && canCompose && !activeMessage.id.startsWith("pending_")) {
+              WaMessageActionItem(
+                icon = Icons.Rounded.Delete,
+                label = stringResource(R.string.action_delete),
+                tint = MaterialTheme.colorScheme.error,
+                onClick = {
+                  pendingDeleteId = activeMessage.id
+                  selectedMessage = null
+                },
+              )
+            }
+          }
         }
-      },
-    )
+      }
+    }
   }
 
-  if (viewOnceVisible) {
-    ViewOncePhotoDialog(
-      isLoading = viewOnceLoading,
-      imageBytes = viewOnceBytes,
-      errorText = viewOnceError,
-      onDismiss = {
-        viewOnceVisible = false
-        viewOnceBytes = null
-        viewOnceError = null
-      },
-    )
+  if (showAttachMenu) {
+    val attachSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+      onDismissRequest = { showAttachMenu = false },
+      sheetState = attachSheetState,
+      shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+      containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 20.dp)
+          .padding(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+      ) {
+        Text(
+          text = "Share attachment",
+          style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.SemiBold,
+        )
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceEvenly,
+        ) {
+          AttachSheetTile(
+            icon = Icons.Rounded.PhotoLibrary,
+            label = "Gallery",
+            containerColor = Color(0xFFE3F2FD),
+            iconColor = Color(0xFF1565C0),
+            testTag = "attach_gallery_tile",
+            onClick = {
+              showAttachMenu = false
+              visualMediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+            },
+          )
+          AttachSheetTile(
+            icon = Icons.Rounded.Description,
+            label = "Document",
+            containerColor = Color(0xFFEDE7F6),
+            iconColor = Color(0xFF5E35B1),
+            testTag = "attach_document_tile",
+            onClick = {
+              showAttachMenu = false
+              filePicker.launch(arrayOf("*/*"))
+            },
+          )
+          AttachSheetTile(
+            icon = Icons.Rounded.AudioFile,
+            label = "Audio",
+            containerColor = Color(0xFFFFF3E0),
+            iconColor = Color(0xFFE65100),
+            testTag = "attach_audio_tile",
+            onClick = {
+              showAttachMenu = false
+              filePicker.launch(arrayOf("audio/*"))
+            },
+          )
+          AttachSheetTile(
+            icon = Icons.Rounded.StickyNote2,
+            label = "Sticker",
+            containerColor = Color(0xFFE0F2F1),
+            iconColor = Color(0xFF00796B),
+            testTag = "attach_sticker_tile",
+            onClick = {
+              showAttachMenu = false
+              stickerPicker.launch(arrayOf("image/webp", "image/*"))
+            },
+          )
+        }
+      }
+    }
   }
 
   Scaffold(
@@ -666,7 +775,6 @@ fun ConversationScreen(
               onAddStickerClick = {
                 stickerPicker.launch(arrayOf("image/webp", "image/*"))
               },
-              onSyncStickers = onSyncStickers,
               onDeleteSticker = onDeleteSticker,
             )
           }
@@ -718,21 +826,7 @@ fun ConversationScreen(
             enterToSend = preferences.enterToSend,
             isRecording = isRecording,
             recordingSeconds = recordingSeconds,
-            showAttachMenu = showAttachMenu,
-            onAttachMenuDismiss = { showAttachMenu = false },
-            onToggleAttach = { showAttachMenu = !showAttachMenu },
-            onPickPhotoVideo = {
-              showAttachMenu = false
-              visualMediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
-            },
-            onPickSticker = {
-              showAttachMenu = false
-              stickerPicker.launch(arrayOf("image/webp"))
-            },
-            onPickAudioOrDoc = {
-              showAttachMenu = false
-              filePicker.launch(arrayOf("audio/*", "application/*", "image/*"))
-            },
+            onToggleAttach = { showAttachMenu = true },
             onToggleEmoji = { showEmojiPanel = !showEmojiPanel },
             onStartVoiceRecord = {
               val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -910,18 +1004,19 @@ fun ConversationScreen(
                     playingUrl = playingAudioUrl,
                     onPlayingUrlChange = { playingAudioUrl = it },
                     resolveMediaUrl = resolveMediaUrl,
+                    isHighlighted = highlightedMessageId == message.id,
                     onDownloadClick = { onDownloadMedia(message) },
                     onDownloadHdClick = { onDownloadHdMedia(message) },
-                    onOpenViewOnceClick = {
-                      if (message.isViewOnce && !message.viewOnceOpened) {
-                        viewOnceBytes = null
-                        viewOnceError = null
-                        viewOnceLoading = true
-                        viewOnceVisible = true
-                        onOpenViewOnce(message) { bytes, _, err ->
-                          viewOnceLoading = false
-                          viewOnceBytes = bytes
-                          viewOnceError = err
+                    onReplyBoxClick = { targetId ->
+                      val targetIdx = reversedMessages.indexOfFirst { it.id == targetId }
+                      if (targetIdx >= 0) {
+                        scope.launch {
+                          listState.animateScrollToItem(targetIdx)
+                          highlightedMessageId = targetId
+                          delay(1300L)
+                          if (highlightedMessageId == targetId) {
+                            highlightedMessageId = null
+                          }
                         }
                       }
                     },
@@ -977,7 +1072,8 @@ private fun WaMessageBubble(
   resolveMediaUrl: (String?) -> String? = { it },
   onDownloadClick: () -> Unit,
   onDownloadHdClick: () -> Unit,
-  onOpenViewOnceClick: () -> Unit = {},
+  isHighlighted: Boolean = false,
+  onReplyBoxClick: (String) -> Unit = {},
   onFetchLinkPreview: (String, (WaLinkPreview?) -> Unit) -> Unit = { _, _ -> },
   onFetchChannelPreview: (String, (WaChannelPreview?) -> Unit) -> Unit = { _, _ -> },
   onOpenChannel: (String) -> Unit = {},
@@ -987,9 +1083,10 @@ private fun WaMessageBubble(
 ) {
   val context = LocalContext.current
   val isStickerOnly = message.mediaType == "sticker"
-  val isViewOncePhoto = message.isViewOnce
-  val isVisualMedia = !isViewOncePhoto && (message.mediaType == "image" || message.mediaType == "video")
-  val hasCaption = !isViewOncePhoto && message.text.isNotBlank() && (message.mediaType == "unknown" || !isMediaPlaceholderText(message))
+  val isWhatsappOnlyNotice = message.isEncryptedNotice || message.isViewOnce || message.mediaType == "encrypted_notice"
+  val isVisualMedia = !isWhatsappOnlyNotice && (message.mediaType == "image" || message.mediaType == "video")
+  val hasCaption = !isWhatsappOnlyNotice && message.text.isNotBlank() && (message.mediaType == "unknown" || !isMediaPlaceholderText(message))
+  val isCompletelyBlank = !isStickerOnly && !isWhatsappOnlyNotice && message.mediaType == "text" && message.text.isBlank()
   val fullBleedNoFooter = isVisualMedia && !hasCaption
   val detectedLink = remember(message.id, message.text, allowLinkPreview, message.mediaType) {
     if (allowLinkPreview && message.mediaType == "text") extractSupportedLink(message.text) else null
@@ -1008,6 +1105,10 @@ private fun WaMessageBubble(
       DetectedLinkKind.CONTACT -> Unit
     }
   }
+  val highlightAlpha by animateFloatAsState(
+    targetValue = if (isHighlighted) 0.24f else 0f,
+    label = "reply_highlight",
+  )
   val bubbleColor = when {
     isStickerOnly -> Color.Transparent
     message.fromMe -> MaterialTheme.colorScheme.primaryContainer
@@ -1018,22 +1119,26 @@ private fun WaMessageBubble(
     message.fromMe -> MaterialTheme.colorScheme.onPrimaryContainer
     else -> MaterialTheme.colorScheme.onSurface
   }
+  val mentionColor = MaterialTheme.colorScheme.primary
   val bubbleReadTint = MaterialTheme.colorScheme.primary
   val shape = if (message.fromMe) {
     RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 6.dp)
   } else {
     RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 6.dp, bottomEnd = 20.dp)
   }
+  val hasReplyBox = !message.replyToText.isNullOrBlank() && !isStickerOnly
 
   Column(
-    modifier = Modifier.fillMaxWidth(),
+    modifier = Modifier
+      .fillMaxWidth()
+      .background(MaterialTheme.colorScheme.primary.copy(alpha = highlightAlpha), RoundedCornerShape(16.dp)),
     horizontalAlignment = if (message.fromMe) Alignment.End else Alignment.Start,
   ) {
     Surface(
       shape = shape,
       color = bubbleColor,
       modifier = Modifier
-        .widthIn(max = if (isVisualMedia) 268.dp else 304.dp)
+        .widthIn(min = if (hasReplyBox) 196.dp else 0.dp, max = if (isVisualMedia) 268.dp else 304.dp)
         .clip(shape)
         .combinedClickable(
           onClick = { if (message.status == "failed" && message.fromMe) onRetryClick() },
@@ -1044,7 +1149,9 @@ private fun WaMessageBubble(
         modifier = when {
           isVisualMedia -> Modifier.width(268.dp)
           isStickerOnly -> Modifier
-          else -> Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+          else -> Modifier
+            .width(IntrinsicSize.Max)
+            .padding(horizontal = 12.dp, vertical = 8.dp)
         },
       ) {
         if (showSenderLabel && !isStickerOnly && message.senderName.isNotBlank()) {
@@ -1060,70 +1167,90 @@ private fun WaMessageBubble(
             },
           )
         }
-        if (!message.replyToText.isNullOrBlank() && !isStickerOnly) {
+        if (hasReplyBox) {
+          val replyTargetId = message.replyToId
           Surface(
-            shape = RoundedCornerShape(10.dp),
-            color = textColor.copy(alpha = 0.12f),
-            modifier = if (isVisualMedia) {
-              Modifier.padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 4.dp)
+            shape = RoundedCornerShape(12.dp),
+            color = textColor.copy(alpha = 0.11f),
+            modifier = (if (isVisualMedia) {
+              Modifier
+                .fillMaxWidth()
+                .padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 4.dp)
             } else {
-              Modifier.padding(bottom = 6.dp)
-            },
-          ) {
-            Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
-              Text(
-                text = message.replyToSender.orEmpty().ifBlank { "Quoted" },
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.Bold,
-                color = textColor,
-              )
-              Text(
-                text = message.replyToText,
-                style = MaterialTheme.typography.bodySmall,
-                color = textColor.copy(alpha = 0.85f),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-              )
-            }
-          }
-        }
-        if (isViewOncePhoto) {
-          Row(
-            modifier = Modifier
-              .widthIn(min = 124.dp)
+              Modifier
+                .fillMaxWidth()
+                .padding(bottom = 6.dp)
+            })
               .clip(RoundedCornerShape(12.dp))
-              .clickable(enabled = !message.viewOnceOpened) { onOpenViewOnceClick() }
-              .padding(vertical = 4.dp, horizontal = 2.dp)
-              .testTag("view_once_message_row"),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+              .clickable(enabled = !replyTargetId.isNullOrBlank()) {
+                if (!replyTargetId.isNullOrBlank()) onReplyBoxClick(replyTargetId)
+              }
+              .testTag("quoted_reply_box"),
           ) {
-            Surface(
-              shape = CircleShape,
-              color = if (message.viewOnceOpened) {
-                textColor.copy(alpha = 0.1f)
-              } else {
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
-              },
-              modifier = Modifier.size(30.dp),
-            ) {
-              Box(contentAlignment = Alignment.Center) {
-                Icon(
-                  imageVector = if (message.viewOnceOpened) Icons.Rounded.MotionPhotosOff else Icons.Rounded.LooksOne,
-                  contentDescription = null,
-                  tint = if (message.viewOnceOpened) textColor.copy(alpha = 0.6f) else MaterialTheme.colorScheme.primary,
-                  modifier = Modifier.size(18.dp),
+            Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+              Box(
+                modifier = Modifier
+                  .width(3.5.dp)
+                  .fillMaxSize()
+                  .background(mentionColor),
+              )
+              Column(
+                modifier = Modifier
+                  .weight(1f)
+                  .padding(horizontal = 8.dp, vertical = 5.dp),
+              ) {
+                Text(
+                  text = message.replyToSender.orEmpty().ifBlank { "Quoted" },
+                  style = MaterialTheme.typography.labelSmall,
+                  fontWeight = FontWeight.Bold,
+                  color = mentionColor,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                  text = message.replyToText.orEmpty(),
+                  style = MaterialTheme.typography.bodySmall,
+                  color = textColor.copy(alpha = 0.85f),
+                  maxLines = 2,
+                  overflow = TextOverflow.Ellipsis,
                 )
               }
             }
+          }
+        }
+        if (isWhatsappOnlyNotice || isCompletelyBlank) {
+          val noticeIcon = when (message.noticeKind) {
+            "view_once_voice" -> Icons.Rounded.Mic
+            "view_once_photo", "view_once_video", "view_once_media" -> Icons.Rounded.VisibilityOff
+            else -> Icons.Rounded.Lock
+          }
+          val noticeLabel = when {
+            message.text.isNotBlank() -> message.text
+            message.noticeKind == "view_once_voice" -> "View once voice message — open WhatsApp to listen"
+            message.noticeKind == "view_once_photo" -> "View once photo — open WhatsApp to view"
+            else -> "This message can only be viewed in WhatsApp"
+          }
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(12.dp))
+              .background(textColor.copy(alpha = 0.08f))
+              .padding(horizontal = 10.dp, vertical = 8.dp)
+              .testTag("whatsapp_only_notice_row"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(
+              imageVector = noticeIcon,
+              contentDescription = null,
+              tint = textColor.copy(alpha = 0.78f),
+              modifier = Modifier.size(18.dp),
+            )
             Text(
-              text = stringResource(if (message.viewOnceOpened) R.string.view_once_opened else R.string.view_once_photo),
-              style = MaterialTheme.typography.bodyLarge.copy(
-                fontSize = textSize,
-                fontStyle = if (message.viewOnceOpened) FontStyle.Italic else FontStyle.Normal,
-                fontWeight = if (message.viewOnceOpened) FontWeight.Normal else FontWeight.Medium,
-              ),
-              color = if (message.viewOnceOpened) textColor.copy(alpha = 0.65f) else textColor,
+              text = noticeLabel,
+              style = MaterialTheme.typography.bodySmall.copy(fontStyle = FontStyle.Italic),
+              color = textColor.copy(alpha = 0.84f),
+              modifier = Modifier.weight(1f),
             )
           }
         } else if (message.mediaType != "text" && message.mediaType != "location" && message.mediaType != "contact") {
@@ -1152,7 +1279,7 @@ private fun WaMessageBubble(
             } else null,
           )
         }
-        if (detectedLink != null && !isStickerOnly && !isViewOncePhoto) {
+        if (detectedLink != null && !isStickerOnly && !isWhatsappOnlyNotice) {
           ChatLinkPreviewCard(
             link = detectedLink,
             preview = linkPreview,
@@ -1185,19 +1312,43 @@ private fun WaMessageBubble(
                 .fillMaxWidth()
                 .padding(horizontal = 10.dp, vertical = 6.dp)
             } else {
-              Modifier
+              Modifier.fillMaxWidth()
             },
           ) {
             if (hasCaption) {
+              val styledText = remember(message.text, mentionColor) {
+                buildAnnotatedString {
+                  val regex = Regex("@[A-Za-z0-9_.-]+")
+                  var cursor = 0
+                  for (match in regex.findAll(message.text)) {
+                    if (match.range.first > cursor) {
+                      append(message.text.substring(cursor, match.range.first))
+                    }
+                    withStyle(
+                      SpanStyle(
+                        color = mentionColor,
+                        fontWeight = FontWeight.SemiBold,
+                      ),
+                    ) {
+                      append(match.value)
+                    }
+                    cursor = match.range.last + 1
+                  }
+                  if (cursor < message.text.length) {
+                    append(message.text.substring(cursor))
+                  }
+                }
+              }
               Text(
-                text = message.text,
+                text = styledText,
                 style = MaterialTheme.typography.bodyLarge.copy(fontSize = textSize),
                 color = textColor,
+                modifier = Modifier.fillMaxWidth(),
               )
             }
             Box(
               modifier = Modifier
-                .align(Alignment.End)
+                .fillMaxWidth()
                 .padding(top = 3.dp),
               contentAlignment = Alignment.CenterEnd,
             ) {
@@ -1442,6 +1593,46 @@ private fun isMediaPlaceholderText(message: WaMessage): Boolean {
 }
 
 @Composable
+private fun AttachSheetTile(
+  icon: androidx.compose.ui.graphics.vector.ImageVector,
+  label: String,
+  containerColor: Color,
+  iconColor: Color,
+  testTag: String,
+  onClick: () -> Unit,
+) {
+  Column(
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.spacedBy(8.dp),
+    modifier = Modifier
+      .clip(RoundedCornerShape(18.dp))
+      .clickable(onClick = onClick)
+      .padding(8.dp)
+      .testTag(testTag),
+  ) {
+    Surface(
+      shape = RoundedCornerShape(20.dp),
+      color = containerColor,
+      modifier = Modifier.size(60.dp),
+    ) {
+      Box(contentAlignment = Alignment.Center) {
+        Icon(
+          imageVector = icon,
+          contentDescription = label,
+          tint = iconColor,
+          modifier = Modifier.size(28.dp),
+        )
+      }
+    }
+    Text(
+      text = label,
+      style = MaterialTheme.typography.labelMedium,
+      color = MaterialTheme.colorScheme.onSurface,
+    )
+  }
+}
+
+@Composable
 private fun WaComposerBar(
   value: String,
   onValueChange: (String) -> Unit,
@@ -1449,12 +1640,7 @@ private fun WaComposerBar(
   enterToSend: Boolean,
   isRecording: Boolean,
   recordingSeconds: Int,
-  showAttachMenu: Boolean,
-  onAttachMenuDismiss: () -> Unit,
   onToggleAttach: () -> Unit,
-  onPickPhotoVideo: () -> Unit,
-  onPickSticker: () -> Unit,
-  onPickAudioOrDoc: () -> Unit,
   onToggleEmoji: () -> Unit,
   onStartVoiceRecord: () -> Unit,
   onCancelVoiceRecord: () -> Unit,
@@ -1531,27 +1717,8 @@ private fun WaComposerBar(
           placeholder = { Text(stringResource(R.string.message_placeholder)) },
           maxLines = 5,
           trailingIcon = {
-            Box {
-              IconButton(onClick = onToggleAttach, enabled = enabled, modifier = Modifier.testTag("attach_media_button")) {
-                Icon(Icons.Rounded.AttachFile, contentDescription = stringResource(R.string.action_attach_media), modifier = Modifier.size(20.dp))
-              }
-              DropdownMenu(expanded = showAttachMenu, onDismissRequest = onAttachMenuDismiss) {
-                DropdownMenuItem(
-                  text = { Text("Photo / Video") },
-                  leadingIcon = { Icon(Icons.Rounded.PhotoLibrary, contentDescription = null) },
-                  onClick = onPickPhotoVideo,
-                )
-                DropdownMenuItem(
-                  text = { Text("Sticker (.webp)") },
-                  leadingIcon = { Icon(Icons.Rounded.StickyNote2, contentDescription = null) },
-                  onClick = onPickSticker,
-                )
-                DropdownMenuItem(
-                  text = { Text("Audio / File") },
-                  leadingIcon = { Icon(Icons.Rounded.AudioFile, contentDescription = null) },
-                  onClick = onPickAudioOrDoc,
-                )
-              }
+            IconButton(onClick = onToggleAttach, enabled = enabled, modifier = Modifier.testTag("attach_media_button")) {
+              Icon(Icons.Rounded.AttachFile, contentDescription = stringResource(R.string.action_attach_media), modifier = Modifier.size(20.dp))
             }
           },
           keyboardOptions = KeyboardOptions(

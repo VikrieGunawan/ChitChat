@@ -3,9 +3,12 @@ package com.example.ui.components
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -297,27 +300,43 @@ fun StatusRingAvatar(
   val viewedColor = MaterialTheme.colorScheme.outlineVariant
   val safeTotal = totalSegments.coerceAtLeast(0)
   val safeViewed = viewedSegments.coerceIn(0, safeTotal)
+  val ringAlpha by animateFloatAsState(
+    targetValue = if (safeTotal > 0) 1f else 0f,
+    animationSpec = tween(durationMillis = 360),
+    label = "status_ring_alpha",
+  )
+  val innerSize by animateDpAsState(
+    targetValue = if (safeTotal > 0) size - ringWidth * 2 - 5.dp else size,
+    animationSpec = spring(),
+    label = "status_ring_inner_size",
+  )
+  val arcReveal by animateFloatAsState(
+    targetValue = if (safeTotal > 0) 1f else 0f,
+    animationSpec = tween(durationMillis = 420),
+    label = "status_ring_sweep",
+  )
 
   Box(
     modifier = modifier.size(size),
     contentAlignment = Alignment.Center,
   ) {
-    if (safeTotal > 0) {
+    if (ringAlpha > 0.01f && safeTotal > 0) {
       Canvas(modifier = Modifier.fillMaxSize()) {
         val strokePx = ringWidth.toPx()
         val inset = strokePx / 2f
         val arcSize = Size(this.size.width - strokePx, this.size.height - strokePx)
         val gap = if (safeTotal <= 1) 0f else 8f
-        val sweep = (360f - gap * safeTotal) / safeTotal
+        val fullSweep = (360f - gap * safeTotal) / safeTotal
+        val animatedSweep = fullSweep * arcReveal
         val activeBrush = Brush.sweepGradient(listOf(primary, tertiary, primary))
         for (i in 0 until safeTotal) {
-          val startAngle = -90f + i * (sweep + gap)
+          val startAngle = -90f + i * (fullSweep + gap)
           val isViewed = i < safeViewed
           if (isViewed) {
             drawArc(
-              color = viewedColor,
+              color = viewedColor.copy(alpha = viewedColor.alpha * ringAlpha),
               startAngle = startAngle,
-              sweepAngle = sweep,
+              sweepAngle = animatedSweep,
               useCenter = false,
               topLeft = Offset(inset, inset),
               size = arcSize,
@@ -326,8 +345,9 @@ fun StatusRingAvatar(
           } else {
             drawArc(
               brush = activeBrush,
+              alpha = ringAlpha,
               startAngle = startAngle,
-              sweepAngle = sweep,
+              sweepAngle = animatedSweep,
               useCenter = false,
               topLeft = Offset(inset, inset),
               size = arcSize,
@@ -337,7 +357,6 @@ fun StatusRingAvatar(
         }
       }
     }
-    val innerSize = if (safeTotal > 0) size - ringWidth * 2 - 5.dp else size
     UserAvatar(
       name = name,
       photoUrl = photoUrl,

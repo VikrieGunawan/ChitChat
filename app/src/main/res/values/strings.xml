@@ -219,7 +219,7 @@
     <string name="status_viewed_header">Viewed updates</string>
     <string name="status_updates_count_format">%1$d updates</string>
     <string name="sticker_load_error">Sticker unavailable</string>
-    <string name="empty_stickers_hint">Star a sticker message in WhatsApp or ChitChat and tap Sync, long-press any sticker in chat and tap Save sticker, or tap + for .webp files.</string>
+    <string name="empty_stickers_hint">Long-press any sticker in chat and tap Save sticker, or tap + to import .webp files (static or animated).</string>
     <string name="status_delete_title">Delete status</string>
     <string name="status_delete_confirm">Delete this status from WhatsApp and ChitChat?</string>
     <string name="status_downloading_media">Downloading from WhatsApp...</string>
@@ -270,4 +270,19 @@
     <string name="view_once_opening">Opening photo...</string>
     <string name="view_once_error">Unable to open view once photo</string>
     <string name="view_once_hint">This photo disappears after you close it.</string>
+    <string name="settings_account_section">Account &amp; Device</string>
+    <string name="settings_refresh_avatars">Refresh profile photos</string>
+    <string name="settings_refresh_avatars_desc">Re-sync updated WhatsApp profile pictures</string>
+    <string name="settings_mentions_note">Mentions (@all / @you) always alert even in muted or archived chats.</string>
+    <string name="settings_sign_out_confirm_title">Sign out of ChitChat?</string>
+    <string name="settings_sign_out_confirm_body">You can sign back in with Google anytime to reconnect your linked device.</string>
+    <string name="settings_connected_badge">Connected</string>
+    <string name="settings_disconnected_badge">Not linked</string>
+    <string name="contact_info_tab_media">Media</string>
+    <string name="contact_info_tab_docs">Docs</string>
+    <string name="contact_info_tab_links">Links</string>
+    <string name="contact_info_no_docs">No shared documents yet</string>
+    <string name="contact_info_no_links">No shared links yet</string>
+    <string name="contact_info_chat_settings">Chat controls</string>
+    <string name="contact_info_encryption_note">Messages and calls are end-to-end encrypted by WhatsApp.</string>
 </resources>

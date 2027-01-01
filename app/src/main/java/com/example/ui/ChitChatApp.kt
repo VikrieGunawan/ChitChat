@@ -471,7 +471,7 @@ private fun AuthenticatedApp(
                   preferences = chatPreferences,
                   isBusy = isBusy,
                   onOpenLinkedDevice = { navController.navigate(ROUTE_LINKED_DEVICE) { launchSingleTop = true } },
-                  onSaveProfile = vm::saveProfile,
+                  onRefreshAvatars = vm::refreshAvatars,
                   onDynamicColorChange = vm::setDynamicColor,
                   onThemeModeChange = vm::setThemeMode,
                   onChatWallpaperChange = vm::setChatWallpaper,
@@ -553,7 +553,6 @@ private fun AuthenticatedApp(
         onUploadAndSendSticker = { base64, replyTo ->
           if (chatJid.isNotBlank()) vm.uploadAndSendSticker(chatJid, base64, replyTo)
         },
-        onSyncStickers = vm::syncStickersFromWhatsApp,
         onSaveSticker = { msg ->
           if (chatJid.isNotBlank()) vm.saveStickerFromMessage(chatJid, msg.id)
         },
@@ -589,9 +588,6 @@ private fun AuthenticatedApp(
           vm.startChatWithPhone(phone) { targetJid ->
             navController.navigate("contact_info/${Uri.encode(targetJid)}") { launchSingleTop = true }
           }
-        },
-        onOpenViewOnce = { msg, onResult ->
-          vm.openViewOncePhoto(chatJid, msg.id, onResult)
         },
       )
     }

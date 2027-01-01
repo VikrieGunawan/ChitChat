@@ -133,12 +133,18 @@ class BridgeForegroundService : Service() {
                 val latestPrefs = cachedPrefs ?: return@collect
                 if (!latestPrefs.notificationsEnabled) return@collect
                 val chat = synchronized(chatsCache) { chatsCache[msg.jid] }
-                if (chat?.muted == true) return@collect
+                val isUrgentMention = msg.mentionsMe || msg.mentionsAll
+                val isEffectivelyMuted = chat?.muted == true || chat?.archived == true
+                if (isEffectivelyMuted && !isUrgentMention) return@collect
                 if (!ActiveChatTracker.shouldNotifyMessage(msg.jid, msg.id)) return@collect
                 val isGroup = msg.jid.endsWith("@g.us")
                 val isChannel = msg.jid.endsWith("@newsletter")
                 val avatarPath = chat?.avatarUrl
-                val previewText = if (msg.isViewOnce) "Photo" else msg.text
+                val previewText = when {
+                  isUrgentMention && msg.text.isNotBlank() -> "@ ${msg.text}"
+                  msg.isEncryptedNotice || msg.isViewOnce -> msg.text.ifBlank { "Open WhatsApp to view this message" }
+                  else -> msg.text
+                }
                 ChatNotificationManager.showMessageNotification(
                   context = applicationContext,
                   conversationId = msg.jid,
@@ -153,7 +159,7 @@ class BridgeForegroundService : Service() {
                   avatarUrl = cfg.resolveMediaUrl(avatarPath),
                   isGroup = isGroup,
                   isChannel = isChannel,
-                  isMuted = chat?.muted == true,
+                  isMuted = if (isUrgentMention) false else isEffectivelyMuted,
                   unreadCount = chat?.unreadCount ?: 1,
                 )
               }
