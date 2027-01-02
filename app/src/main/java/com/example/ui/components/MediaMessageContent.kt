@@ -1,8 +1,13 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,12 +36,16 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.StickyNote2
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.VolumeOff
+import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -45,6 +54,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -70,6 +80,7 @@ import com.example.R
 import com.example.bridge.InlineAudioPlayer
 import com.example.bridge.WaMessage
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun WaMediaContent(
   message: WaMessage,
@@ -84,12 +95,18 @@ fun WaMediaContent(
   fullHdMediaUrl: String? = null,
   isDownloadingHd: Boolean = false,
   onDownloadHdClick: () -> Unit = {},
+  onLongPress: () -> Unit = {},
 ) {
   var openImageViewer by remember { mutableStateOf(false) }
   var openVideoViewer by remember { mutableStateOf(false) }
   val needsDownload = !message.mediaDownloaded && !message.fromMe
   val isPendingUpload = message.fromMe && message.status == "pending"
   val activeImageUrl = if (message.hasHd && message.hdMediaDownloaded && !fullHdMediaUrl.isNullOrBlank()) {
+    fullHdMediaUrl
+  } else {
+    fullMediaUrl
+  }
+  val activeVideoUrl = if (message.hasHd && message.hdMediaDownloaded && !fullHdMediaUrl.isNullOrBlank()) {
     fullHdMediaUrl
   } else {
     fullMediaUrl
@@ -103,20 +120,38 @@ fun WaMediaContent(
     )
   }
 
-  if (openVideoViewer && !fullMediaUrl.isNullOrBlank()) {
+  if (openVideoViewer && !activeVideoUrl.isNullOrBlank()) {
     Dialog(
       onDismissRequest = { openVideoViewer = false },
       properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-      var videoBuffering by remember(fullMediaUrl) { mutableStateOf(true) }
-      var videoProgress by remember(fullMediaUrl) { mutableFloatStateOf(0f) }
-      var videoError by remember(fullMediaUrl) { mutableStateOf(false) }
-      var videoErrorDetail by remember(fullMediaUrl) { mutableStateOf("") }
-      var videoRetryNonce by remember(fullMediaUrl) { mutableIntStateOf(0) }
+      var videoBuffering by remember(activeVideoUrl) { mutableStateOf(true) }
+      var videoProgress by remember(activeVideoUrl) { mutableFloatStateOf(0f) }
+      var videoError by remember(activeVideoUrl) { mutableStateOf(false) }
+      var videoErrorDetail by remember(activeVideoUrl) { mutableStateOf("") }
+      var videoRetryNonce by remember(activeVideoUrl) { mutableIntStateOf(0) }
+      var isPaused by remember(activeVideoUrl) { mutableStateOf(false) }
+      var isMuted by remember(activeVideoUrl) { mutableStateOf(false) }
+      var showControls by remember(activeVideoUrl) { mutableStateOf(true) }
+      var durationMs by remember(activeVideoUrl) { mutableLongStateOf((message.durationSeconds * 1000L).coerceAtLeast(0L)) }
+      var positionMs by remember(activeVideoUrl) { mutableLongStateOf(0L) }
+      var isSeeking by remember(activeVideoUrl) { mutableStateOf(false) }
+      var sliderMs by remember(activeVideoUrl) { mutableFloatStateOf(0f) }
+      var seekNonce by remember(activeVideoUrl) { mutableIntStateOf(0) }
+      var seekTargetMs by remember(activeVideoUrl) { mutableLongStateOf(0L) }
+
+      LaunchedEffect(showControls, isPaused, isSeeking, videoBuffering) {
+        if (showControls && !isPaused && !isSeeking && !videoBuffering) {
+          kotlinx.coroutines.delay(3500L)
+          showControls = false
+        }
+      }
+
       Box(
         modifier = Modifier
           .fillMaxSize()
-          .background(Color.Black),
+          .background(Color.Black)
+          .clickable { showControls = !showControls },
         contentAlignment = Alignment.Center,
       ) {
         if (videoError) {
@@ -141,6 +176,7 @@ fun WaMediaContent(
                 videoError = false
                 videoErrorDetail = ""
                 videoBuffering = true
+                isPaused = false
                 videoRetryNonce += 1
               },
               shape = RoundedCornerShape(18.dp),
@@ -152,17 +188,34 @@ fun WaMediaContent(
           }
         } else {
           val playUrl = if (videoRetryNonce > 0) {
-            val sep = if (fullMediaUrl.contains("?")) "&" else "?"
-            "${fullMediaUrl}${sep}r=$videoRetryNonce"
+            val sep = if (activeVideoUrl.contains("?")) "&" else "?"
+            "${activeVideoUrl}${sep}r=$videoRetryNonce"
           } else {
-            fullMediaUrl
+            activeVideoUrl
           }
           CachedVideoTexturePlayer(
             url = playUrl,
-            paused = false,
-            looping = true,
+            paused = isPaused,
+            looping = false,
+            muted = isMuted,
+            seekRequest = if (seekNonce > 0) seekNonce to seekTargetMs else null,
+            onPositionChanged = { pos ->
+              if (!isSeeking) {
+                positionMs = pos
+                sliderMs = pos.toFloat()
+              }
+            },
+            onPrepared = { dur ->
+              if (dur > 0L) durationMs = dur
+            },
             onDownloadProgress = { videoProgress = it },
             onBufferingChanged = { videoBuffering = it },
+            onCompleted = {
+              isPaused = true
+              positionMs = durationMs
+              sliderMs = durationMs.toFloat()
+              showControls = true
+            },
             onError = { reason ->
               videoBuffering = false
               videoErrorDetail = reason
@@ -196,13 +249,163 @@ fun WaMediaContent(
             }
           }
         }
-        IconButton(
-          onClick = { openVideoViewer = false },
-          modifier = Modifier
-            .align(Alignment.TopEnd)
-            .padding(top = 16.dp, end = 12.dp),
+
+        AnimatedVisibility(
+          visible = showControls || videoError,
+          enter = fadeIn(),
+          exit = fadeOut(),
+          modifier = Modifier.fillMaxSize(),
         ) {
-          Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.action_close), tint = Color.White)
+          Box(modifier = Modifier.fillMaxSize()) {
+            Box(
+              modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.65f), Color.Transparent)))
+                .padding(horizontal = 12.dp, vertical = 18.dp),
+            ) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                IconButton(onClick = { isMuted = !isMuted }) {
+                  Icon(
+                    imageVector = if (isMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                    contentDescription = if (isMuted) "Unmute" else "Mute",
+                    tint = Color.White,
+                  )
+                }
+                if (message.hasHd && !fullHdMediaUrl.isNullOrBlank()) {
+                  Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color.White.copy(alpha = if (message.hdMediaDownloaded) 0.24f else 0.16f),
+                    modifier = Modifier
+                      .minimumInteractiveComponentSize()
+                      .clip(RoundedCornerShape(12.dp))
+                      .clickable(enabled = !message.hdMediaDownloaded && !isDownloadingHd, onClick = onDownloadHdClick),
+                  ) {
+                    Row(
+                      modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                      when {
+                        isDownloadingHd -> CircularProgressIndicator(
+                          color = Color.White,
+                          trackColor = Color.Transparent,
+                          strokeWidth = 1.8.dp,
+                          modifier = Modifier.size(12.dp),
+                        )
+                        !message.hdMediaDownloaded -> Icon(
+                          imageVector = Icons.Rounded.Download,
+                          contentDescription = stringResource(R.string.media_hd_download),
+                          tint = Color.White,
+                          modifier = Modifier.size(13.dp),
+                        )
+                      }
+                      Text(
+                        text = if (!message.hdMediaDownloaded && message.hdMediaSize > 0L) {
+                          "${stringResource(R.string.media_hd_badge)} · ${formatMediaSize(message.hdMediaSize, "")}"
+                        } else {
+                          stringResource(R.string.media_hd_badge)
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                      )
+                    }
+                  }
+                }
+                IconButton(onClick = { openVideoViewer = false }) {
+                  Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = stringResource(R.string.action_close),
+                    tint = Color.White,
+                  )
+                }
+              }
+            }
+
+            if (!videoError && !videoBuffering) {
+              Surface(
+                shape = CircleShape,
+                color = Color.Black.copy(alpha = 0.56f),
+                onClick = {
+                  if (durationMs > 0L && positionMs >= durationMs - 250L && isPaused) {
+                    seekTargetMs = 0L
+                    positionMs = 0L
+                    sliderMs = 0f
+                    seekNonce += 1
+                    isPaused = false
+                  } else {
+                    isPaused = !isPaused
+                  }
+                },
+                modifier = Modifier
+                  .align(Alignment.Center)
+                  .size(64.dp),
+              ) {
+                Box(contentAlignment = Alignment.Center) {
+                  Icon(
+                    imageVector = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                    contentDescription = if (isPaused) "Play" else "Pause",
+                    tint = Color.White,
+                    modifier = Modifier.size(38.dp),
+                  )
+                }
+              }
+            }
+
+            if (!videoError && durationMs > 0L) {
+              Column(
+                modifier = Modifier
+                  .align(Alignment.BottomCenter)
+                  .fillMaxWidth()
+                  .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f))))
+                  .padding(horizontal = 16.dp, vertical = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+              ) {
+                val maxDur = durationMs.toFloat().coerceAtLeast(1f)
+                Slider(
+                  value = sliderMs.coerceIn(0f, maxDur),
+                  onValueChange = { value ->
+                    isSeeking = true
+                    sliderMs = value
+                  },
+                  onValueChangeFinished = {
+                    val target = sliderMs.toLong().coerceIn(0L, durationMs)
+                    seekTargetMs = target
+                    positionMs = target
+                    seekNonce += 1
+                    isSeeking = false
+                  },
+                  valueRange = 0f..maxDur,
+                  colors = SliderDefaults.colors(
+                    thumbColor = Color.White,
+                    activeTrackColor = MaterialTheme.colorScheme.primary,
+                    inactiveTrackColor = Color.White.copy(alpha = 0.3f),
+                  ),
+                )
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text(
+                    text = formatDuration((if (isSeeking) sliderMs.toLong() else positionMs).toInt() / 1000),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White,
+                  )
+                  Text(
+                    text = formatDuration((durationMs / 1000L).toInt()),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White.copy(alpha = 0.8f),
+                  )
+                }
+              }
+            }
+          }
         }
       }
     }
@@ -210,7 +413,7 @@ fun WaMediaContent(
 
   val aspectRatio = remember(message.width, message.height) {
     if (message.width > 0 && message.height > 0) {
-      (message.width.toFloat() / message.height.toFloat()).coerceIn(0.65f, 1.8f)
+      (message.width.toFloat() / message.height.toFloat()).coerceIn(0.45f, 2.2f)
     } else {
       4f / 3f
     }
@@ -226,7 +429,11 @@ fun WaMediaContent(
           modifier = Modifier
             .size(144.dp)
             .clip(RoundedCornerShape(18.dp))
-            .clickable(enabled = !isDownloading, onClick = onDownloadClick),
+            .combinedClickable(
+              enabled = true,
+              onClick = { if (!isDownloading) onDownloadClick() },
+              onLongClick = onLongPress,
+            ),
         ) {
           Column(
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -272,7 +479,10 @@ fun WaMediaContent(
           onError = { loadFailed = true },
           modifier = Modifier
             .size(164.dp)
-            .clickable { openImageViewer = true },
+            .combinedClickable(
+              onClick = { openImageViewer = true },
+              onLongClick = onLongPress,
+            ),
         )
       } else {
         Surface(
@@ -280,7 +490,10 @@ fun WaMediaContent(
           color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f),
           modifier = Modifier
             .size(124.dp)
-            .clickable(onClick = onDownloadClick),
+            .combinedClickable(
+              onClick = onDownloadClick,
+              onLongClick = onLongPress,
+            ),
         ) {
           Column(
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -309,13 +522,18 @@ fun WaMediaContent(
           .fillMaxWidth()
           .aspectRatio(aspectRatio)
           .background(Color.Black.copy(alpha = 0.14f))
-          .clickable(enabled = !isDownloading) {
-            if (needsDownload || fullMediaUrl.isNullOrBlank()) {
-              onDownloadClick()
-            } else {
-              openImageViewer = true
-            }
-          },
+          .combinedClickable(
+            onClick = {
+              if (!isDownloading) {
+                if (needsDownload || fullMediaUrl.isNullOrBlank()) {
+                  onDownloadClick()
+                } else {
+                  openImageViewer = true
+                }
+              }
+            },
+            onLongClick = onLongPress,
+          ),
         contentAlignment = Alignment.Center,
       ) {
         if (needsDownload || isDownloading) {
@@ -413,20 +631,46 @@ fun WaMediaContent(
       }
     }
     "video" -> {
+      val context = LocalContext.current
+      var videoThumb by remember(fullMediaUrl, message.mediaDownloaded) { mutableStateOf<android.graphics.Bitmap?>(null) }
+      LaunchedEffect(fullMediaUrl, message.mediaDownloaded) {
+        if (!needsDownload && !fullMediaUrl.isNullOrBlank()) {
+          videoThumb = getCachedVideoThumbnail(context, fullMediaUrl)
+        }
+      }
       Box(
         modifier = Modifier
           .fillMaxWidth()
           .aspectRatio(aspectRatio)
           .background(Color(0xFF14181C))
-          .clickable(enabled = !isDownloading) {
-            if (needsDownload || fullMediaUrl.isNullOrBlank()) {
-              onDownloadClick()
-            } else {
-              openVideoViewer = true
-            }
-          },
+          .combinedClickable(
+            onClick = {
+              if (!isDownloading) {
+                if (needsDownload || fullMediaUrl.isNullOrBlank()) {
+                  onDownloadClick()
+                } else {
+                  openVideoViewer = true
+                }
+              }
+            },
+            onLongClick = onLongPress,
+          ),
         contentAlignment = Alignment.Center,
       ) {
+        val thumbBmp = videoThumb
+        if (thumbBmp != null && !thumbBmp.isRecycled && !needsDownload) {
+          Image(
+            bitmap = thumbBmp.asImageBitmap(),
+            contentDescription = message.text.ifBlank { "Video" },
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+          )
+          Box(
+            modifier = Modifier
+              .fillMaxSize()
+              .background(Color.Black.copy(alpha = 0.22f)),
+          )
+        }
         if (needsDownload || isDownloading) {
           DownloadMediaOverlay(
             label = if (isDownloading) stringResource(R.string.media_downloading) else formatMediaSize(message.mediaSize, stringResource(R.string.media_tap_download)),
@@ -434,9 +678,52 @@ fun WaMediaContent(
             isVideo = true,
           )
         } else {
-          Surface(shape = CircleShape, color = Color.White.copy(alpha = 0.9f), modifier = Modifier.size(52.dp)) {
+          Surface(shape = CircleShape, color = Color.White.copy(alpha = 0.92f), modifier = Modifier.size(54.dp)) {
             Box(contentAlignment = Alignment.Center) {
-              Icon(Icons.Rounded.PlayArrow, contentDescription = "Play video", tint = Color.Black, modifier = Modifier.size(32.dp))
+              Icon(Icons.Rounded.PlayArrow, contentDescription = "Play video", tint = Color.Black, modifier = Modifier.size(34.dp))
+            }
+          }
+        }
+        if (message.hasHd && !fullHdMediaUrl.isNullOrBlank() && !needsDownload) {
+          Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = Color.Black.copy(alpha = if (message.hdMediaDownloaded) 0.55f else 0.72f),
+            modifier = Modifier
+              .align(Alignment.TopStart)
+              .padding(8.dp)
+              .minimumInteractiveComponentSize()
+              .clip(RoundedCornerShape(10.dp))
+              .clickable(enabled = !message.hdMediaDownloaded && !isDownloadingHd, onClick = onDownloadHdClick),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              when {
+                isDownloadingHd -> CircularProgressIndicator(
+                  color = Color.White,
+                  trackColor = Color.Transparent,
+                  strokeWidth = 1.8.dp,
+                  modifier = Modifier.size(12.dp),
+                )
+                !message.hdMediaDownloaded -> Icon(
+                  imageVector = Icons.Rounded.Download,
+                  contentDescription = stringResource(R.string.media_hd_download),
+                  tint = Color.White,
+                  modifier = Modifier.size(13.dp),
+                )
+              }
+              Text(
+                text = if (!message.hdMediaDownloaded && message.hdMediaSize > 0L) {
+                  "${stringResource(R.string.media_hd_badge)} · ${formatMediaSize(message.hdMediaSize, "")}"
+                } else {
+                  stringResource(R.string.media_hd_badge)
+                },
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+              )
             }
           }
         }
@@ -597,39 +884,44 @@ fun WaMediaContent(
         modifier = Modifier
           .widthIn(min = 228.dp, max = 276.dp)
           .clip(RoundedCornerShape(14.dp))
-          .clickable(enabled = !isDownloading && !isOpening) {
-            when {
-              needsDownload || fullMediaUrl.isNullOrBlank() -> onDownloadClick()
-              else -> {
-                isOpening = true
-                scope.launch {
-                  val res = DocumentHelper.ensureLocalDocument(
-                    context = context,
-                    messageId = message.id,
-                    url = fullMediaUrl,
-                    fileName = message.fileName ?: message.text,
-                  )
-                  isOpening = false
-                  res.onSuccess { file ->
-                    val opened = DocumentHelper.openFile(context, file, message.mimeType)
-                    if (!opened) {
-                      android.widget.Toast.makeText(
-                        context,
-                        "No app found to open ${style.badgeLabel} files.",
-                        android.widget.Toast.LENGTH_SHORT,
-                      ).show()
+          .combinedClickable(
+            onClick = {
+              if (!isDownloading && !isOpening) {
+                when {
+                  needsDownload || fullMediaUrl.isNullOrBlank() -> onDownloadClick()
+                  else -> {
+                    isOpening = true
+                    scope.launch {
+                      val res = DocumentHelper.ensureLocalDocument(
+                        context = context,
+                        messageId = message.id,
+                        url = fullMediaUrl,
+                        fileName = message.fileName ?: message.text,
+                      )
+                      isOpening = false
+                      res.onSuccess { file ->
+                        val opened = DocumentHelper.openFile(context, file, message.mimeType)
+                        if (!opened) {
+                          android.widget.Toast.makeText(
+                            context,
+                            "No app found to open ${style.badgeLabel} files.",
+                            android.widget.Toast.LENGTH_SHORT,
+                          ).show()
+                        }
+                      }.onFailure { err ->
+                        android.widget.Toast.makeText(
+                          context,
+                          err.localizedMessage ?: "Failed to open document.",
+                          android.widget.Toast.LENGTH_SHORT,
+                        ).show()
+                      }
                     }
-                  }.onFailure { err ->
-                    android.widget.Toast.makeText(
-                      context,
-                      err.localizedMessage ?: "Failed to open document.",
-                      android.widget.Toast.LENGTH_SHORT,
-                    ).show()
                   }
                 }
               }
-            }
-          },
+            },
+            onLongClick = onLongPress,
+          ),
       ) {
         Column(modifier = Modifier.fillMaxWidth()) {
           if (isPdf && pdfPreview != null) {

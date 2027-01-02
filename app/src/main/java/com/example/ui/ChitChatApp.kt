@@ -3,11 +3,14 @@ package com.example.ui
 import android.net.Uri
 import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -52,6 +55,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -227,6 +231,7 @@ private fun AuthenticatedApp(
 
   val navController = rememberNavController()
   var activeTab by remember { mutableStateOf(HomeTab.CHATS) }
+  var homeResumeTick by remember { mutableIntStateOf(0) }
 
   fun safePopBack(expectedPrefix: String? = null) {
     val currentRoute = navController.currentBackStackEntry?.destination?.route
@@ -240,7 +245,10 @@ private fun AuthenticatedApp(
   DisposableEffect(lifecycleOwner, vm) {
     val observer = LifecycleEventObserver { _, event ->
       when (event) {
-        Lifecycle.Event.ON_RESUME -> vm.updatePresenceOnLifecycle(true)
+        Lifecycle.Event.ON_RESUME -> {
+          vm.updatePresenceOnLifecycle(true)
+          homeResumeTick += 1
+        }
         Lifecycle.Event.ON_PAUSE -> vm.updatePresenceOnLifecycle(false)
         else -> Unit
       }
@@ -275,10 +283,30 @@ private fun AuthenticatedApp(
   NavHost(
     navController = navController,
     startDestination = ROUTE_HOME,
-    enterTransition = { fadeIn(tween(140)) },
-    exitTransition = { fadeOut(tween(110)) },
-    popEnterTransition = { fadeIn(tween(140)) },
-    popExitTransition = { fadeOut(tween(110)) },
+    enterTransition = {
+      slideInHorizontally(
+        animationSpec = tween(280, easing = FastOutSlowInEasing),
+        initialOffsetX = { (it * 0.28f).toInt() },
+      ) + fadeIn(tween(220, easing = FastOutSlowInEasing))
+    },
+    exitTransition = {
+      slideOutHorizontally(
+        animationSpec = tween(280, easing = FastOutSlowInEasing),
+        targetOffsetX = { -(it * 0.12f).toInt() },
+      ) + fadeOut(tween(180))
+    },
+    popEnterTransition = {
+      slideInHorizontally(
+        animationSpec = tween(260, easing = FastOutSlowInEasing),
+        initialOffsetX = { -(it * 0.12f).toInt() },
+      ) + fadeIn(tween(200))
+    },
+    popExitTransition = {
+      slideOutHorizontally(
+        animationSpec = tween(260, easing = FastOutSlowInEasing),
+        targetOffsetX = { (it * 0.28f).toInt() },
+      ) + fadeOut(tween(180))
+    },
   ) {
     composable(ROUTE_HOME) {
       BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -426,6 +454,11 @@ private fun AuthenticatedApp(
                   onOpenLinkedDevice = { navController.navigate(ROUTE_LINKED_DEVICE) { launchSingleTop = true } },
                   onToggleFlag = vm::toggleConversationFlag,
                   onMarkRead = vm::markChatRead,
+                  onDeleteChat = vm::deleteChat,
+                  onOpenContactInfo = { jid ->
+                    navController.navigate("contact_info/${Uri.encode(jid)}") { launchSingleTop = true }
+                  },
+                  resumeTick = homeResumeTick,
                   activeStatusByJid = activeStatusByJid,
                   viewedStatusIds = chatPreferences.viewedStatusIds,
                   onOpenStatus = { senderJid ->
@@ -444,6 +477,7 @@ private fun AuthenticatedApp(
                     navController.navigate("status_viewer/${Uri.encode(senderJid)}") { launchSingleTop = true }
                   },
                   onToggleFollowChannel = vm::toggleChannelFollow,
+                  onToggleMuteChannel = vm::toggleChannelMute,
                   onOpenChannel = { channel ->
                     vm.selectChat(channel.jid)
                     navController.navigate("conversation/${Uri.encode(channel.jid)}") { launchSingleTop = true }
@@ -545,10 +579,13 @@ private fun AuthenticatedApp(
         onSendMessage = { text, replyTo ->
           if (chatJid.isNotBlank()) vm.sendMessage(chatJid, text, replyTo)
         },
-        onSendMedia = { mediaType, base64, stickerId, mimeType, caption, fileName, ptt, replyTo, durationSec ->
+        onSendMedia = { mediaType, base64, stickerId, mimeType, caption, fileName, ptt, replyTo, durationSec, width, height, thumbnailBase64 ->
           if (chatJid.isNotBlank()) {
-            vm.sendMedia(chatJid, mediaType, base64, stickerId, mimeType, caption, fileName, ptt, replyTo, durationSec)
+            vm.sendMedia(chatJid, mediaType, base64, stickerId, mimeType, caption, fileName, ptt, replyTo, durationSec, width, height, thumbnailBase64)
           }
+        },
+        onToggleMuteChannel = {
+          activeChannel?.let { vm.toggleChannelMute(it) }
         },
         onUploadAndSendSticker = { base64, replyTo ->
           if (chatJid.isNotBlank()) vm.uploadAndSendSticker(chatJid, base64, replyTo)

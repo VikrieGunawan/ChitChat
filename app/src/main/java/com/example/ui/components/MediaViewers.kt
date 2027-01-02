@@ -1,11 +1,14 @@
 package com.example.ui.components
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.media.AudioAttributes
+import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.util.Log
+import android.util.LruCache
 import android.view.Surface as AndroidSurface
 import android.view.TextureView
 import androidx.compose.foundation.background
@@ -65,6 +68,52 @@ private val videoHttpClient: OkHttpClient by lazy {
 }
 
 private const val VIDEO_TAG = "ChitChatVideo"
+private val videoThumbCache = LruCache<String, Bitmap>(48)
+
+suspend fun getCachedVideoThumbnail(context: Context, url: String): Bitmap? = withContext(Dispatchers.IO) {
+  val cleanKey = url.substringBefore("&r=").substringBefore("?r=")
+  videoThumbCache.get(cleanKey)?.let { if (!it.isRecycled) return@withContext it }
+  val cachedFile = runCatching {
+    val dir = File(context.cacheDir, "chitchat_videos")
+    val hash = MessageDigest.getInstance("SHA-256")
+      .digest(cleanKey.toByteArray(Charsets.UTF_8))
+      .joinToString("") { "%02x".format(it) }
+      .take(24)
+    File(dir, "$hash.mp4").takeIf { it.exists() && it.length() > 1024L }
+  }.getOrNull()
+  val retriever = MediaMetadataRetriever()
+  try {
+    if (cachedFile != null) {
+      retriever.setDataSource(cachedFile.absolutePath)
+    } else {
+      retriever.setDataSource(url, hashMapOf("ngrok-skip-browser-warning" to "1"))
+    }
+    val frame = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+      ?: retriever.getFrameAtTime(500_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+    if (frame != null) {
+      val maxDim = maxOf(frame.width, frame.height).coerceAtLeast(1)
+      val scaled = if (maxDim > 720) {
+        val ratio = 720f / maxDim.toFloat()
+        Bitmap.createScaledBitmap(
+          frame,
+          (frame.width * ratio).toInt().coerceAtLeast(1),
+          (frame.height * ratio).toInt().coerceAtLeast(1),
+          true,
+        ).also { if (it != frame) frame.recycle() }
+      } else {
+        frame
+      }
+      videoThumbCache.put(cleanKey, scaled)
+      scaled
+    } else {
+      null
+    }
+  } catch (_: Exception) {
+    null
+  } finally {
+    runCatching { retriever.release() }
+  }
+}
 
 @Composable
 fun FullscreenImageViewerDialog(
@@ -232,6 +281,9 @@ fun CachedVideoTexturePlayer(
   url: String,
   paused: Boolean,
   looping: Boolean = false,
+  muted: Boolean = false,
+  seekRequest: Pair<Int, Long>? = null,
+  onPositionChanged: (Long) -> Unit = {},
   onDownloadProgress: (Float) -> Unit = {},
   onBufferingChanged: (Boolean) -> Unit = {},
   onPrepared: (Long) -> Unit = {},
@@ -241,6 +293,7 @@ fun CachedVideoTexturePlayer(
 ) {
   val context = LocalContext.current
   val currentPaused by rememberUpdatedState(paused)
+  val currentMuted by rememberUpdatedState(muted)
   var localFile by remember(url) { mutableStateOf<File?>(null) }
   var player by remember(url) { mutableStateOf<MediaPlayer?>(null) }
   var isPrepared by remember(url) { mutableStateOf(false) }
@@ -271,6 +324,30 @@ fun CachedVideoTexturePlayer(
       else if (!paused && !mp.isPlaying) mp.start()
     }.onFailure { err ->
       Log.w(VIDEO_TAG, "Playback toggle skipped: ${err.message}")
+    }
+  }
+
+  LaunchedEffect(muted, isPrepared, player) {
+    val mp = player ?: return@LaunchedEffect
+    if (!isPrepared || released) return@LaunchedEffect
+    val vol = if (muted) 0f else 1f
+    runCatching { mp.setVolume(vol, vol) }
+  }
+
+  LaunchedEffect(seekRequest?.first, isPrepared, player) {
+    val req = seekRequest ?: return@LaunchedEffect
+    val mp = player ?: return@LaunchedEffect
+    if (!isPrepared || released) return@LaunchedEffect
+    runCatching { mp.seekTo(req.second.toInt().coerceAtLeast(0)) }
+  }
+
+  LaunchedEffect(isPrepared, player, paused) {
+    val mp = player ?: return@LaunchedEffect
+    if (!isPrepared || released) return@LaunchedEffect
+    while (isPrepared && !released) {
+      val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(-1L)
+      if (pos >= 0L) onPositionChanged(pos)
+      kotlinx.coroutines.delay(if (paused) 400L else 180L)
     }
   }
 
@@ -317,6 +394,8 @@ fun CachedVideoTexturePlayer(
             tv.post { if (!released) applyVideoCenterFit(tv, vw, vh) }
           }
         }
+        val initialVol = if (currentMuted) 0f else 1f
+        runCatching { ready.setVolume(initialVol, initialVol) }
         if (!currentPaused) {
           runCatching { ready.start() }.onFailure { err ->
             Log.e(VIDEO_TAG, "start() failed after prepare: ${err.message}", err)

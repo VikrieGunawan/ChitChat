@@ -58,7 +58,9 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Done
 import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Hd
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Link
@@ -66,16 +68,20 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Mood
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.StarOutline
 import androidx.compose.material.icons.rounded.StickyNote2
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -115,13 +121,16 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -148,6 +157,9 @@ import com.example.ui.components.EmptyStateView
 import com.example.ui.components.ExpressiveLoadingBox
 import com.example.ui.components.FullscreenImageViewerDialog
 import com.example.ui.components.UserAvatar
+import com.example.ui.components.extractYouTubeVideoId
+import com.example.ui.components.findAllLinkMatches
+import com.example.ui.components.isVideoPlatformUrl
 import com.example.ui.components.WaMediaContent
 import com.example.ui.components.extractLinkHost
 import com.example.ui.components.extractSupportedLink
@@ -181,7 +193,7 @@ fun ConversationScreen(
   onDraftChanged: (String) -> Unit,
   onBack: () -> Unit,
   onSendMessage: (String, WaMessage?) -> Unit,
-  onSendMedia: (mediaType: String, base64: String?, stickerId: String?, mimeType: String?, caption: String?, fileName: String?, ptt: Boolean, replyTo: WaMessage?, durationSeconds: Int) -> Unit,
+  onSendMedia: (mediaType: String, base64: String?, stickerId: String?, mimeType: String?, caption: String?, fileName: String?, ptt: Boolean, replyTo: WaMessage?, durationSeconds: Int, width: Int, height: Int, thumbnailBase64: String?) -> Unit,
   onUploadAndSendSticker: (base64: String, replyTo: WaMessage?) -> Unit,
   onDeleteSticker: ((WaSticker) -> Unit)? = null,
   onDeleteMessage: (String) -> Unit,
@@ -198,6 +210,7 @@ fun ConversationScreen(
   onOpenChannel: (String) -> Unit = {},
   onOpenContactByPhone: (String) -> Unit = {},
   onSaveSticker: (WaMessage) -> Unit = {},
+  onToggleMuteChannel: () -> Unit = {},
 ) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
@@ -207,6 +220,7 @@ fun ConversationScreen(
   var draft by remember(chatJid) { mutableStateOf(initialDraft) }
   var replyTarget by remember { mutableStateOf<WaMessage?>(null) }
   var selectedMessage by remember { mutableStateOf<WaMessage?>(null) }
+  var infoMessage by remember { mutableStateOf<WaMessage?>(null) }
   var pendingDeleteId by remember { mutableStateOf<String?>(null) }
   var showSearch by remember { mutableStateOf(false) }
   var searchQuery by remember { mutableStateOf("") }
@@ -251,7 +265,20 @@ fun ConversationScreen(
     if (uri != null) {
       scope.launch {
         MediaIoHelper.readUriPayload(context, uri, "image").onSuccess { payload ->
-          onSendMedia(payload.mediaType, payload.base64, null, payload.mimeType, draft.trim().ifBlank { null }, payload.fileName, false, replyTarget, 0)
+          onSendMedia(
+            payload.mediaType,
+            payload.base64,
+            null,
+            payload.mimeType,
+            draft.trim().ifBlank { null },
+            payload.fileName,
+            false,
+            replyTarget,
+            payload.durationSeconds,
+            payload.width,
+            payload.height,
+            payload.thumbnailBase64,
+          )
           clearUnreadDivider()
           if (draft.isNotBlank()) draft = ""
           replyTarget = null
@@ -281,7 +308,20 @@ fun ConversationScreen(
     if (uri != null) {
       scope.launch {
         MediaIoHelper.readUriPayload(context, uri, "document").onSuccess { payload ->
-          onSendMedia(payload.mediaType, payload.base64, null, payload.mimeType, draft.trim().ifBlank { null }, payload.fileName, false, replyTarget, 0)
+          onSendMedia(
+            payload.mediaType,
+            payload.base64,
+            null,
+            payload.mimeType,
+            draft.trim().ifBlank { null },
+            payload.fileName,
+            false,
+            replyTarget,
+            payload.durationSeconds,
+            payload.width,
+            payload.height,
+            payload.thumbnailBase64,
+          )
           clearUnreadDivider()
           if (draft.isNotBlank()) draft = ""
           replyTarget = null
@@ -366,11 +406,15 @@ fun ConversationScreen(
     )
   }
   val prevCount = remember(chatJid) { mutableIntStateOf(messages.size) }
-  LaunchedEffect(messages.size) {
-    if (didInitialScroll && messages.size > prevCount.intValue && listState.firstVisibleItemIndex <= 1 && searchQuery.isBlank()) {
+  val prevLatestId = remember(chatJid) { mutableStateOf(messages.lastOrNull()?.id) }
+  LaunchedEffect(messages.size, messages.lastOrNull()?.id) {
+    val latestId = messages.lastOrNull()?.id
+    val hasNewMessage = messages.size > prevCount.intValue || (latestId != null && latestId != prevLatestId.value)
+    if (didInitialScroll && hasNewMessage && listState.firstVisibleItemIndex <= 2 && searchQuery.isBlank()) {
       listState.animateScrollToItem(0)
     }
     prevCount.intValue = messages.size
+    prevLatestId.value = latestId
   }
 
   if (pendingDeleteId != null) {
@@ -398,10 +442,93 @@ fun ConversationScreen(
     )
   }
 
+  val detailMessage = infoMessage
+  if (detailMessage != null) {
+    val fullDate = remember(detailMessage.timestamp) {
+      if (detailMessage.timestamp > 0L) {
+        SimpleDateFormat("EEE, MMM d, yyyy · HH:mm:ss", Locale.getDefault()).format(Date(detailMessage.timestamp))
+      } else {
+        "-"
+      }
+    }
+    AlertDialog(
+      onDismissRequest = { infoMessage = null },
+      icon = { Icon(Icons.Rounded.Info, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+      title = { Text(stringResource(R.string.message_info_title)) },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Column(
+              modifier = Modifier.padding(12.dp),
+              verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              MessageInfoLine("Sender", if (detailMessage.fromMe) "You" else detailMessage.senderName.ifBlank { chatTitle })
+              MessageInfoLine("Time", fullDate)
+              MessageInfoLine("Type", detailMessage.mediaType.replaceFirstChar { it.uppercase() })
+              if (detailMessage.fromMe) {
+                MessageInfoLine("Status", detailMessage.status.replaceFirstChar { it.uppercase() })
+              }
+              if (detailMessage.width > 0 && detailMessage.height > 0) {
+                MessageInfoLine("Resolution", "${detailMessage.width} × ${detailMessage.height}")
+              }
+              if (detailMessage.durationSeconds > 0) {
+                MessageInfoLine("Duration", formatDuration(detailMessage.durationSeconds))
+              }
+              if (detailMessage.mediaSize > 0L) {
+                val kb = detailMessage.mediaSize / 1024.0
+                val sizeLabel = if (kb >= 1024.0) "%.2f MB".format(kb / 1024.0) else "%.0f KB".format(kb)
+                MessageInfoLine("Size", sizeLabel)
+              }
+              if (!detailMessage.fileName.isNullOrBlank()) {
+                MessageInfoLine("File", detailMessage.fileName)
+              }
+              if (!detailMessage.mimeType.isNullOrBlank()) {
+                MessageInfoLine("MIME", detailMessage.mimeType)
+              }
+              if (detailMessage.reactions.isNotEmpty()) {
+                MessageInfoLine("Reactions", detailMessage.reactions.values.distinct().joinToString(" "))
+              }
+              MessageInfoLine("ID", detailMessage.id.take(24))
+            }
+          }
+        }
+      },
+      confirmButton = {
+        TextButton(onClick = { infoMessage = null }) {
+          Text(stringResource(R.string.action_close))
+        }
+      },
+    )
+  }
+
   val activeMessage = selectedMessage
   if (activeMessage != null) {
     val starKey = "$chatJid:${activeMessage.id}"
     val isStarred = starKey in preferences.starredMessageIds || activeMessage.starred
+    val detectedLink = remember(activeMessage.id, activeMessage.text) {
+      extractSupportedLink(activeMessage.text)
+    }
+    val hasCopyableText = !activeMessage.isEncryptedNotice && !activeMessage.isViewOnce &&
+      activeMessage.text.isNotBlank() && !isMediaPlaceholderText(activeMessage)
+    val needsMediaDownload = activeMessage.mediaType != "text" &&
+      !activeMessage.mediaDownloaded && !activeMessage.fromMe
+    val needsHdDownload = activeMessage.hasHd && !activeMessage.hdMediaDownloaded &&
+      !activeMessage.hdMediaId.isNullOrBlank()
+    val snippetText = when {
+      activeMessage.isEncryptedNotice || activeMessage.isViewOnce -> activeMessage.text.ifBlank { "Open in WhatsApp" }
+      hasCopyableText -> activeMessage.text
+      activeMessage.mediaType == "sticker" -> "Sticker"
+      activeMessage.mediaType == "image" -> "Photo"
+      activeMessage.mediaType == "video" -> "Video"
+      activeMessage.mediaType == "voice" -> "Voice note"
+      activeMessage.mediaType == "audio" -> "Audio"
+      activeMessage.mediaType == "document" -> activeMessage.fileName ?: "Document"
+      else -> activeMessage.mediaType.replaceFirstChar { it.uppercase() }
+    }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
       onDismissRequest = { selectedMessage = null },
@@ -413,12 +540,63 @@ fun ConversationScreen(
         modifier = Modifier
           .fillMaxWidth()
           .padding(horizontal = 18.dp)
-          .padding(bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+          .padding(bottom = 26.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
       ) {
         Surface(
-          shape = RoundedCornerShape(24.dp),
+          shape = RoundedCornerShape(20.dp),
           color = MaterialTheme.colorScheme.surfaceContainerHigh,
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Box(
+              modifier = Modifier
+                .width(3.5.dp)
+                .height(34.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .background(MaterialTheme.colorScheme.primary),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text(
+                  text = if (activeMessage.fromMe) "You" else activeMessage.senderName.ifBlank { chatTitle },
+                  style = MaterialTheme.typography.labelMedium,
+                  fontWeight = FontWeight.Bold,
+                  color = MaterialTheme.colorScheme.primary,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                  text = formatMillisMessageTime(activeMessage.timestamp),
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              Text(
+                text = snippetText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+          }
+        }
+
+        Surface(
+          shape = RoundedCornerShape(26.dp),
+          color = MaterialTheme.colorScheme.surfaceContainerHigh,
+          tonalElevation = 2.dp,
           modifier = Modifier.fillMaxWidth(),
         ) {
           Row(
@@ -442,19 +620,20 @@ fun ConversationScreen(
                   },
               ) {
                 Box(contentAlignment = Alignment.Center) {
-                  Text(text = emoji, fontSize = 22.sp)
+                  Text(text = emoji, fontSize = 23.sp)
                 }
               }
             }
           }
         }
+
         if (activeMessage.mediaType == "sticker") {
           Surface(
             onClick = {
               onSaveSticker(activeMessage)
               selectedMessage = null
             },
-            shape = RoundedCornerShape(20.dp),
+            shape = RoundedCornerShape(22.dp),
             color = MaterialTheme.colorScheme.primaryContainer,
             modifier = Modifier
               .fillMaxWidth()
@@ -465,59 +644,145 @@ fun ConversationScreen(
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-              Icon(
-                imageVector = Icons.Rounded.StickyNote2,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-              )
-              Column {
+              Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                modifier = Modifier.size(42.dp),
+              ) {
+                Box(contentAlignment = Alignment.Center) {
+                  Icon(
+                    imageVector = Icons.Rounded.StickyNote2,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                  )
+                }
+              }
+              Column(modifier = Modifier.weight(1f)) {
                 Text(
                   text = stringResource(R.string.action_save_sticker),
-                  style = MaterialTheme.typography.bodyLarge,
-                  fontWeight = FontWeight.SemiBold,
+                  style = MaterialTheme.typography.titleSmall,
+                  fontWeight = FontWeight.Bold,
                   color = MaterialTheme.colorScheme.onPrimaryContainer,
                 )
                 Text(
-                  text = "Supports static & animated .webp stickers",
+                  text = "Save static or animated .webp sticker to ChitChat",
                   style = MaterialTheme.typography.labelSmall,
-                  color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f),
+                  color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
                 )
               }
             }
           }
         }
+
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          if (canCompose) {
+            MessageQuickPill(
+              icon = Icons.AutoMirrored.Rounded.Reply,
+              label = stringResource(R.string.action_reply),
+              active = false,
+              modifier = Modifier.weight(1f),
+              onClick = {
+                replyTarget = activeMessage
+                selectedMessage = null
+              },
+            )
+          }
+          if (hasCopyableText) {
+            MessageQuickPill(
+              icon = Icons.Rounded.ContentCopy,
+              label = stringResource(R.string.action_copy),
+              active = false,
+              modifier = Modifier.weight(1f),
+              onClick = {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("ChitChat", activeMessage.text))
+                android.widget.Toast.makeText(context, "Copied", android.widget.Toast.LENGTH_SHORT).show()
+                selectedMessage = null
+              },
+            )
+          }
+          MessageQuickPill(
+            icon = if (isStarred) Icons.Rounded.Star else Icons.Rounded.StarOutline,
+            label = stringResource(if (isStarred) R.string.action_unstar else R.string.action_star),
+            active = isStarred,
+            modifier = Modifier.weight(1f),
+            onClick = {
+              onToggleStar(activeMessage.id)
+              selectedMessage = null
+            },
+          )
+          MessageQuickPill(
+            icon = Icons.Rounded.Info,
+            label = "Info",
+            active = false,
+            modifier = Modifier.weight(1f),
+            onClick = {
+              infoMessage = activeMessage
+              selectedMessage = null
+            },
+          )
+        }
+
         Surface(
           shape = RoundedCornerShape(22.dp),
           color = MaterialTheme.colorScheme.surfaceContainerHigh,
           modifier = Modifier.fillMaxWidth(),
         ) {
           Column(modifier = Modifier.padding(vertical = 4.dp)) {
-            if (canCompose) {
+            if (hasCopyableText) {
               WaMessageActionItem(
-                icon = Icons.AutoMirrored.Rounded.Reply,
-                label = stringResource(R.string.action_reply),
+                icon = Icons.Rounded.Share,
+                label = stringResource(R.string.message_action_share),
                 onClick = {
-                  replyTarget = activeMessage
+                  val share = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, activeMessage.text)
+                  }
+                  runCatching { context.startActivity(Intent.createChooser(share, "Share message")) }
                   selectedMessage = null
                 },
               )
             }
-            if (!activeMessage.isEncryptedNotice && !activeMessage.isViewOnce && activeMessage.text.isNotBlank()) {
+            if (detectedLink != null) {
               WaMessageActionItem(
-                icon = Icons.Rounded.ContentCopy,
-                label = stringResource(R.string.action_copy),
+                icon = Icons.Rounded.Link,
+                label = stringResource(R.string.message_action_copy_link),
                 onClick = {
                   val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                  cm.setPrimaryClip(ClipData.newPlainText("ChitChat", activeMessage.text))
+                  cm.setPrimaryClip(ClipData.newPlainText("ChitChat", detectedLink.url))
+                  android.widget.Toast.makeText(context, "Link copied", android.widget.Toast.LENGTH_SHORT).show()
+                  selectedMessage = null
+                },
+              )
+            }
+            if (needsMediaDownload) {
+              WaMessageActionItem(
+                icon = Icons.Rounded.Download,
+                label = stringResource(R.string.message_action_download),
+                onClick = {
+                  onDownloadMedia(activeMessage)
+                  selectedMessage = null
+                },
+              )
+            }
+            if (needsHdDownload) {
+              WaMessageActionItem(
+                icon = Icons.Rounded.Hd,
+                label = stringResource(R.string.message_action_download_hd),
+                onClick = {
+                  onDownloadHdMedia(activeMessage)
                   selectedMessage = null
                 },
               )
             }
             WaMessageActionItem(
-              icon = if (isStarred) Icons.Rounded.Star else Icons.Rounded.StarOutline,
-              label = stringResource(if (isStarred) R.string.action_unstar else R.string.action_star),
+              icon = Icons.Rounded.Info,
+              label = stringResource(R.string.message_action_info),
               onClick = {
-                onToggleStar(activeMessage.id)
+                infoMessage = activeMessage
                 selectedMessage = null
               },
             )
@@ -532,9 +797,13 @@ fun ConversationScreen(
               )
             }
             if (activeMessage.fromMe && canCompose && !activeMessage.id.startsWith("pending_")) {
+              HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+              )
               WaMessageActionItem(
                 icon = Icons.Rounded.Delete,
-                label = stringResource(R.string.action_delete),
+                label = "Delete for everyone",
                 tint = MaterialTheme.colorScheme.error,
                 onClick = {
                   pendingDeleteId = activeMessage.id
@@ -714,6 +983,18 @@ fun ConversationScreen(
           }
         },
         actions = {
+          if (isChannel && channel != null) {
+            IconButton(
+              onClick = onToggleMuteChannel,
+              modifier = Modifier.testTag("channel_mute_button"),
+            ) {
+              Icon(
+                imageVector = if (channel.muted) Icons.Rounded.NotificationsOff else Icons.Rounded.NotificationsActive,
+                contentDescription = stringResource(if (channel.muted) R.string.channel_unmute_action else R.string.channel_mute_action),
+                tint = if (channel.muted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
           IconButton(
             onClick = { showSearch = !showSearch; if (!showSearch) searchQuery = "" },
             modifier = Modifier.testTag("conversation_search_button"),
@@ -768,7 +1049,7 @@ fun ConversationScreen(
                 }
               },
               onStickerPicked = { sticker ->
-                onSendMedia("sticker", null, sticker.id, sticker.mimeType, null, null, false, replyTarget, 0)
+                onSendMedia("sticker", null, sticker.id, sticker.mimeType, null, null, false, replyTarget, 0, 0, 0, null)
                 clearUnreadDivider()
                 replyTarget = null
               },
@@ -858,6 +1139,9 @@ fun ConversationScreen(
                   isOpusOgg,
                   replyTarget,
                   durationSec,
+                  0,
+                  0,
+                  null,
                 )
                 clearUnreadDivider()
                 replyTarget = null
@@ -994,7 +1278,7 @@ fun ConversationScreen(
                     fullMediaUrl = resolveMediaUrl(message.mediaUrl),
                     fullHdMediaUrl = resolveMediaUrl(message.hdMediaUrl),
                     showSenderLabel = (chat?.isGroup == true || isChannel) && !message.fromMe,
-                    allowLinkPreview = chat?.isGroup != true && !isChannel,
+                    allowLinkPreview = true,
                     isStarred = isStarred,
                     isDownloading = message.id in downloadingMediaIds,
                     isDownloadingHd = !message.hdMediaId.isNullOrBlank() && message.hdMediaId in downloadingMediaIds,
@@ -1088,8 +1372,8 @@ private fun WaMessageBubble(
   val hasCaption = !isWhatsappOnlyNotice && message.text.isNotBlank() && (message.mediaType == "unknown" || !isMediaPlaceholderText(message))
   val isCompletelyBlank = !isStickerOnly && !isWhatsappOnlyNotice && message.mediaType == "text" && message.text.isBlank()
   val fullBleedNoFooter = isVisualMedia && !hasCaption
-  val detectedLink = remember(message.id, message.text, allowLinkPreview, message.mediaType) {
-    if (allowLinkPreview && message.mediaType == "text") extractSupportedLink(message.text) else null
+  val detectedLink = remember(message.id, message.text, allowLinkPreview, hasCaption) {
+    if (allowLinkPreview && hasCaption) extractSupportedLink(message.text) else null
   }
   var linkPreview by remember(message.id, detectedLink?.url) { mutableStateOf<WaLinkPreview?>(null) }
   var channelPreview by remember(message.id, detectedLink?.channelCode) { mutableStateOf<WaChannelPreview?>(null) }
@@ -1266,6 +1550,7 @@ private fun WaMessageBubble(
             audioPlayer = audioPlayer,
             playingUrl = playingUrl,
             onPlayingUrlChange = onPlayingUrlChange,
+            onLongPress = onLongPress,
             fullBleedOverlay = if (fullBleedNoFooter) {
               {
                 WaMessageStatusRow(
@@ -1316,23 +1601,82 @@ private fun WaMessageBubble(
             },
           ) {
             if (hasCaption) {
-              val styledText = remember(message.text, mentionColor) {
+              val isDarkBubble = bubbleColor.luminance() < 0.5f
+              val linkBlueColor = if (isDarkBubble) Color(0xFF64B5F6) else Color(0xFF1A73E8)
+              val styledText = remember(message.text, mentionColor, linkBlueColor) {
+                val linkMatches = findAllLinkMatches(message.text)
+                val mentionRegex = Regex("@[A-Za-z0-9_.-]+")
                 buildAnnotatedString {
-                  val regex = Regex("@[A-Za-z0-9_.-]+")
+                  data class StyledToken(
+                    val range: IntRange,
+                    val isLink: Boolean,
+                    val linkMatch: com.example.ui.components.DetectedLinkMatch? = null,
+                  )
+                  val tokens = mutableListOf<StyledToken>()
+                  for (lm in linkMatches) {
+                    tokens.add(StyledToken(range = lm.range, isLink = true, linkMatch = lm))
+                  }
+                  for (mm in mentionRegex.findAll(message.text)) {
+                    val overlapsLink = linkMatches.any { lm ->
+                      mm.range.first <= lm.range.last && mm.range.last >= lm.range.first
+                    }
+                    if (!overlapsLink) {
+                      tokens.add(StyledToken(range = mm.range, isLink = false))
+                    }
+                  }
+                  tokens.sortBy { it.range.first }
                   var cursor = 0
-                  for (match in regex.findAll(message.text)) {
-                    if (match.range.first > cursor) {
-                      append(message.text.substring(cursor, match.range.first))
+                  for (token in tokens) {
+                    if (token.range.first < cursor) continue
+                    if (token.range.first > cursor) {
+                      append(message.text.substring(cursor, token.range.first))
                     }
-                    withStyle(
-                      SpanStyle(
-                        color = mentionColor,
-                        fontWeight = FontWeight.SemiBold,
-                      ),
-                    ) {
-                      append(match.value)
+                    val snippet = message.text.substring(token.range.first, token.range.last + 1)
+                    if (token.isLink && token.linkMatch != null) {
+                      val target = token.linkMatch.link
+                      val startIdx = length
+                      append(snippet)
+                      addLink(
+                        clickable = LinkAnnotation.Clickable(
+                          tag = "chat_link",
+                          styles = TextLinkStyles(
+                            style = SpanStyle(
+                              color = linkBlueColor,
+                              textDecoration = TextDecoration.Underline,
+                              fontWeight = FontWeight.Medium,
+                            ),
+                          ),
+                          linkInteractionListener = {
+                            when (target.kind) {
+                              DetectedLinkKind.CONTACT -> target.contactPhone?.let { onOpenContactByPhone(it) }
+                              DetectedLinkKind.CHANNEL -> {
+                                val jid = channelPreview?.jid
+                                if (!jid.isNullOrBlank() && detectedLink?.channelCode == target.channelCode) {
+                                  onOpenChannel(jid)
+                                } else {
+                                  runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target.url))) }
+                                }
+                              }
+                              DetectedLinkKind.WEB -> {
+                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target.url))) }
+                              }
+                            }
+                          },
+                        ),
+                        start = startIdx,
+                        end = length,
+                      )
+                    } else {
+                      withStyle(
+                        SpanStyle(
+                          color = mentionColor,
+                          fontWeight = FontWeight.SemiBold,
+                        ),
+                      ) {
+                        append(snippet)
+                      }
                     }
-                    cursor = match.range.last + 1
+                    cursor = token.range.last + 1
                   }
                   if (cursor < message.text.length) {
                     append(message.text.substring(cursor))
@@ -1405,9 +1749,12 @@ private fun ChatLinkPreviewCard(
   resolveMediaUrl: (String?) -> String?,
   onClick: () -> Unit,
 ) {
+  val ytId = remember(link.url) { extractYouTubeVideoId(link.url) }
+  val isVideoSite = remember(link.url) { isVideoPlatformUrl(link.url) }
+  val fallbackThumb = ytId?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" }
   val thumbUrl = when (link.kind) {
     DetectedLinkKind.CHANNEL -> resolveMediaUrl(channelPreview?.avatarUrl)
-    DetectedLinkKind.WEB -> resolveMediaUrl(preview?.imageUrl)
+    DetectedLinkKind.WEB -> resolveMediaUrl(preview?.imageUrl) ?: fallbackThumb
     DetectedLinkKind.CONTACT -> null
   }
   val title = when (link.kind) {
@@ -1428,95 +1775,164 @@ private fun ChatLinkPreviewCard(
   val siteLabel = when (link.kind) {
     DetectedLinkKind.CONTACT -> null
     DetectedLinkKind.CHANNEL -> stringResource(R.string.status_link_channel_label)
-    DetectedLinkKind.WEB -> preview?.siteName?.takeIf { it.isNotBlank() } ?: extractLinkHost(link.url)
+    DetectedLinkKind.WEB -> preview?.siteName?.takeIf { it.isNotBlank() } ?: if (ytId != null) "YouTube" else extractLinkHost(link.url)
   }
+  val useLargeBanner = link.kind == DetectedLinkKind.WEB && !thumbUrl.isNullOrBlank() && (isVideoSite || preview?.imageUrl != null)
 
   Surface(
     onClick = onClick,
-    shape = RoundedCornerShape(12.dp),
+    shape = RoundedCornerShape(14.dp),
     color = textColor.copy(alpha = 0.08f),
     modifier = Modifier
       .fillMaxWidth()
       .padding(bottom = 2.dp)
       .testTag("chat_link_preview_card"),
   ) {
-    Row(
-      modifier = Modifier
-        .fillMaxWidth()
-        .padding(8.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-      when {
-        link.kind == DetectedLinkKind.CONTACT -> {
-          Box(
-            modifier = Modifier
-              .size(40.dp)
-              .clip(RoundedCornerShape(10.dp))
-              .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)),
-            contentAlignment = Alignment.Center,
-          ) {
-            Icon(Icons.Rounded.Person, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
-          }
-        }
-        !thumbUrl.isNullOrBlank() -> {
+    if (useLargeBanner) {
+      Column(modifier = Modifier.fillMaxWidth()) {
+        Box(
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(136.dp)
+            .background(Color.Black.copy(alpha = 0.16f)),
+          contentAlignment = Alignment.Center,
+        ) {
           SubcomposeAsyncImage(
             model = thumbUrl,
             contentDescription = title,
             contentScale = ContentScale.Crop,
-            modifier = Modifier
-              .size(46.dp)
-              .clip(RoundedCornerShape(8.dp)),
+            modifier = Modifier.fillMaxSize(),
           )
-        }
-        link.kind == DetectedLinkKind.CHANNEL -> {
-          Box(
-            modifier = Modifier
-              .size(40.dp)
-              .clip(RoundedCornerShape(10.dp))
-              .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)),
-            contentAlignment = Alignment.Center,
-          ) {
-            Icon(Icons.Rounded.Campaign, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
+          if (isVideoSite) {
+            Surface(
+              shape = CircleShape,
+              color = Color.Black.copy(alpha = 0.62f),
+              modifier = Modifier.size(44.dp),
+            ) {
+              Box(contentAlignment = Alignment.Center) {
+                Icon(
+                  imageVector = Icons.Rounded.PlayArrow,
+                  contentDescription = null,
+                  tint = Color.White,
+                  modifier = Modifier.size(28.dp),
+                )
+              }
+            }
           }
         }
-        else -> {
-          Box(
-            modifier = Modifier
-              .size(40.dp)
-              .clip(RoundedCornerShape(10.dp))
-              .background(textColor.copy(alpha = 0.12f)),
-            contentAlignment = Alignment.Center,
-          ) {
-            Icon(Icons.Rounded.Link, contentDescription = null, tint = textColor, modifier = Modifier.size(20.dp))
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+          verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+          if (!siteLabel.isNullOrBlank()) {
+            Text(
+              text = siteLabel,
+              style = MaterialTheme.typography.labelSmall,
+              color = textColor.copy(alpha = 0.65f),
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+          Text(
+            text = title,
+            style = MaterialTheme.typography.labelLarge,
+            color = textColor,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+          )
+          if (subtitle.isNotBlank()) {
+            Text(
+              text = subtitle,
+              style = MaterialTheme.typography.bodySmall,
+              color = textColor.copy(alpha = 0.78f),
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
+            )
           }
         }
       }
-      Column(modifier = Modifier.weight(1f)) {
-        if (!siteLabel.isNullOrBlank()) {
+    } else {
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        when {
+          link.kind == DetectedLinkKind.CONTACT -> {
+            Box(
+              modifier = Modifier
+                .size(40.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)),
+              contentAlignment = Alignment.Center,
+            ) {
+              Icon(Icons.Rounded.Person, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
+            }
+          }
+          !thumbUrl.isNullOrBlank() -> {
+            SubcomposeAsyncImage(
+              model = thumbUrl,
+              contentDescription = title,
+              contentScale = ContentScale.Crop,
+              modifier = Modifier
+                .size(46.dp)
+                .clip(RoundedCornerShape(8.dp)),
+            )
+          }
+          link.kind == DetectedLinkKind.CHANNEL -> {
+            Box(
+              modifier = Modifier
+                .size(40.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)),
+              contentAlignment = Alignment.Center,
+            ) {
+              Icon(Icons.Rounded.Campaign, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
+            }
+          }
+          else -> {
+            Box(
+              modifier = Modifier
+                .size(40.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(textColor.copy(alpha = 0.12f)),
+              contentAlignment = Alignment.Center,
+            ) {
+              Icon(Icons.Rounded.Link, contentDescription = null, tint = textColor, modifier = Modifier.size(20.dp))
+            }
+          }
+        }
+        Column(modifier = Modifier.weight(1f)) {
+          if (!siteLabel.isNullOrBlank()) {
+            Text(
+              text = siteLabel,
+              style = MaterialTheme.typography.labelSmall,
+              color = textColor.copy(alpha = 0.65f),
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
           Text(
-            text = siteLabel,
-            style = MaterialTheme.typography.labelSmall,
-            color = textColor.copy(alpha = 0.65f),
-            maxLines = 1,
+            text = title,
+            style = MaterialTheme.typography.labelLarge,
+            color = textColor,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+          )
+          Text(
+            text = subtitle,
+            style = MaterialTheme.typography.bodySmall,
+            color = textColor.copy(alpha = 0.78f),
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
           )
         }
-        Text(
-          text = title,
-          style = MaterialTheme.typography.labelLarge,
-          color = textColor,
-          fontWeight = FontWeight.SemiBold,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-          text = subtitle,
-          style = MaterialTheme.typography.bodySmall,
-          color = textColor.copy(alpha = 0.78f),
-          maxLines = 2,
-          overflow = TextOverflow.Ellipsis,
-        )
       }
     }
   }
@@ -1765,17 +2181,81 @@ private fun WaComposerBar(
 }
 
 @Composable
+private fun MessageQuickPill(
+  icon: androidx.compose.ui.graphics.vector.ImageVector,
+  label: String,
+  active: Boolean,
+  modifier: Modifier = Modifier,
+  onClick: () -> Unit,
+) {
+  Surface(
+    shape = RoundedCornerShape(18.dp),
+    color = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+    onClick = onClick,
+    modifier = modifier,
+  ) {
+    Column(
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.spacedBy(5.dp),
+      modifier = Modifier.padding(vertical = 11.dp, horizontal = 6.dp),
+    ) {
+      Icon(
+        imageVector = icon,
+        contentDescription = label,
+        tint = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.size(20.dp),
+      )
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelSmall,
+        color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
+  }
+}
+
+@Composable
+private fun MessageInfoLine(label: String, value: String) {
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.Top,
+  ) {
+    Text(
+      text = label,
+      style = MaterialTheme.typography.labelMedium,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Spacer(modifier = Modifier.width(12.dp))
+    Text(
+      text = value,
+      style = MaterialTheme.typography.bodySmall,
+      color = MaterialTheme.colorScheme.onSurface,
+      maxLines = 2,
+      overflow = TextOverflow.Ellipsis,
+    )
+  }
+}
+
+@Composable
 private fun WaMessageActionItem(
   icon: androidx.compose.ui.graphics.vector.ImageVector,
   label: String,
   tint: Color = MaterialTheme.colorScheme.primary,
   onClick: () -> Unit,
 ) {
-  Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surface, onClick = onClick, modifier = Modifier.fillMaxWidth()) {
+  Surface(
+    shape = RoundedCornerShape(14.dp),
+    color = Color.Transparent,
+    onClick = onClick,
+    modifier = Modifier.fillMaxWidth(),
+  ) {
     Row(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(horizontal = 12.dp, vertical = 11.dp),
+        .padding(horizontal = 14.dp, vertical = 12.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
       Icon(imageVector = icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))

@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -28,26 +29,35 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Done
 import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Group
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.MarkChatRead
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Tag
 import androidx.compose.material.icons.rounded.Unarchive
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -107,6 +117,9 @@ fun ChatsScreen(
   onOpenLinkedDevice: () -> Unit,
   onToggleFlag: (String, ConversationFlag, Boolean) -> Unit,
   onMarkRead: (String) -> Unit,
+  onDeleteChat: (String, Boolean) -> Unit = { _, _ -> },
+  onOpenContactInfo: (String) -> Unit = {},
+  resumeTick: Int = 0,
   activeStatusByJid: Map<String, WaStatusGroup> = emptyMap(),
   viewedStatusIds: Set<String> = emptySet(),
   onOpenStatus: (String) -> Unit = {},
@@ -114,24 +127,102 @@ fun ChatsScreen(
   modifier: Modifier = Modifier,
 ) {
   var actionTarget by remember { mutableStateOf<WaChat?>(null) }
+  var deleteTarget by remember { mutableStateOf<WaChat?>(null) }
+  var deleteOnWhatsApp by remember { mutableStateOf(false) }
   var previewAvatar by remember { mutableStateOf<Pair<String, String>?>(null) }
   val listState = rememberLazyListState()
   var lastTopJid by remember { mutableStateOf(chats.firstOrNull()?.jid) }
   var lastTopTimestamp by remember { mutableLongStateOf(chats.firstOrNull()?.lastMessageAt ?: 0L) }
+  var lastResumeTick by remember { mutableStateOf(resumeTick) }
 
   LaunchedEffect(chatFilter, searchQuery) {
     listState.scrollToItem(0)
   }
 
   val currentTop = chats.firstOrNull()
-  LaunchedEffect(currentTop?.jid, currentTop?.lastMessageAt) {
+  LaunchedEffect(currentTop?.jid, currentTop?.lastMessageAt, resumeTick) {
     val top = currentTop ?: return@LaunchedEffect
     val changed = top.jid != lastTopJid || top.lastMessageAt > lastTopTimestamp
-    if (changed && listState.firstVisibleItemIndex <= 1) {
-      listState.scrollToItem(0)
+    val resumed = resumeTick != lastResumeTick
+    if (changed || (resumed && top.unreadCount > 0)) {
+      listState.animateScrollToItem(0)
     }
     lastTopJid = top.jid
     lastTopTimestamp = top.lastMessageAt
+    lastResumeTick = resumeTick
+  }
+
+  val toDelete = deleteTarget
+  if (toDelete != null) {
+    AlertDialog(
+      onDismissRequest = {
+        deleteTarget = null
+        deleteOnWhatsApp = false
+      },
+      icon = {
+        Icon(
+          imageVector = Icons.Rounded.DeleteOutline,
+          contentDescription = null,
+          tint = MaterialTheme.colorScheme.error,
+        )
+      },
+      title = { Text(stringResource(R.string.chat_delete_title)) },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+          Text(stringResource(R.string.chat_delete_body, toDelete.name))
+          Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            onClick = { deleteOnWhatsApp = !deleteOnWhatsApp },
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Checkbox(
+                checked = deleteOnWhatsApp,
+                onCheckedChange = { deleteOnWhatsApp = it },
+              )
+              Spacer(modifier = Modifier.width(4.dp))
+              Text(
+                text = stringResource(R.string.chat_delete_whatsapp_checkbox),
+                style = MaterialTheme.typography.bodyMedium,
+              )
+            }
+          }
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            onDeleteChat(toDelete.jid, deleteOnWhatsApp)
+            deleteTarget = null
+            deleteOnWhatsApp = false
+          },
+          colors = ButtonDefaults.buttonColors(
+            containerColor = MaterialTheme.colorScheme.error,
+            contentColor = MaterialTheme.colorScheme.onError,
+          ),
+          shape = RoundedCornerShape(14.dp),
+          modifier = Modifier.testTag("confirm_delete_chat_button"),
+        ) {
+          Text(stringResource(R.string.chat_delete_action))
+        }
+      },
+      dismissButton = {
+        TextButton(
+          onClick = {
+            deleteTarget = null
+            deleteOnWhatsApp = false
+          },
+        ) {
+          Text(stringResource(R.string.action_cancel))
+        }
+      },
+    )
   }
 
   val target = actionTarget
@@ -151,40 +242,87 @@ fun ChatsScreen(
           .padding(bottom = 26.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
       ) {
-        Row(
-          modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 4.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(12.dp),
+        Surface(
+          shape = RoundedCornerShape(24.dp),
+          color = MaterialTheme.colorScheme.surfaceContainerHigh,
+          modifier = Modifier.fillMaxWidth(),
         ) {
-          UserAvatar(
-            name = target.name,
-            photoUrl = resolveMediaUrl(target.avatarUrl),
-            size = 48.dp,
-            cornerRadius = 24.dp,
-            isGroup = target.isGroup,
-          )
-          Column(modifier = Modifier.weight(1f)) {
-            Text(
-              text = target.name,
-              style = MaterialTheme.typography.titleMedium,
-              fontWeight = FontWeight.SemiBold,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
+            UserAvatar(
+              name = target.name,
+              photoUrl = resolveMediaUrl(target.avatarUrl),
+              size = 54.dp,
+              cornerRadius = 20.dp,
+              isGroup = target.isGroup,
             )
-            if (target.phone.isNotBlank() && !target.isGroup) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
               Text(
-                text = "+${target.phone}",
+                text = target.name,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+              Text(
+                text = when {
+                  target.isGroup -> "WhatsApp group"
+                  target.phone.isNotBlank() -> "+${target.phone}"
+                  else -> target.jid.substringBefore("@")
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
               )
-            } else if (target.isGroup) {
-              Text(
-                text = "Group chat",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
+              Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (target.online && !target.isGroup) {
+                  Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.primaryContainer) {
+                    Text(
+                      text = stringResource(R.string.status_online),
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onPrimaryContainer,
+                      modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                  }
+                }
+                if (target.pinned) {
+                  Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
+                    Text(
+                      text = stringResource(R.string.filter_pinned),
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onSecondaryContainer,
+                      modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                  }
+                }
+                if (target.muted) {
+                  Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.tertiaryContainer) {
+                    Text(
+                      text = stringResource(R.string.channel_muted_badge),
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onTertiaryContainer,
+                      modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                  }
+                }
+                if (target.unreadCount > 0) {
+                  Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.primary) {
+                    Text(
+                      text = "${target.unreadCount} unread",
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onPrimary,
+                      fontWeight = FontWeight.Bold,
+                      modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                  }
+                }
+              }
             }
           }
         }
@@ -223,6 +361,16 @@ fun ChatsScreen(
               actionTarget = null
             },
           )
+          QuickChatActionPill(
+            icon = Icons.Rounded.Info,
+            label = "Info",
+            active = false,
+            modifier = Modifier.weight(1f),
+            onClick = {
+              onOpenContactInfo(target.jid)
+              actionTarget = null
+            },
+          )
         }
 
         Surface(
@@ -239,6 +387,14 @@ fun ChatsScreen(
                 actionTarget = null
               },
             )
+            SheetActionRow(
+              icon = Icons.Rounded.Info,
+              label = stringResource(R.string.action_contact_info),
+              onClick = {
+                onOpenContactInfo(target.jid)
+                actionTarget = null
+              },
+            )
             if (target.unreadCount > 0) {
               SheetActionRow(
                 icon = Icons.Rounded.MarkChatRead,
@@ -249,6 +405,10 @@ fun ChatsScreen(
                 },
               )
             }
+            HorizontalDivider(
+              modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+              color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+            )
             SheetActionRow(
               icon = Icons.Rounded.ContentCopy,
               label = "Copy name",
@@ -261,7 +421,7 @@ fun ChatsScreen(
             )
             if (target.phone.isNotBlank() && !target.isGroup) {
               SheetActionRow(
-                icon = Icons.Rounded.ContentCopy,
+                icon = Icons.Rounded.Call,
                 label = "Copy phone number",
                 onClick = {
                   val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -270,8 +430,47 @@ fun ChatsScreen(
                   actionTarget = null
                 },
               )
+              SheetActionRow(
+                icon = Icons.Rounded.Share,
+                label = stringResource(R.string.chat_share_contact),
+                onClick = {
+                  val share = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, "${target.name} (+${target.phone})")
+                  }
+                  runCatching { context.startActivity(Intent.createChooser(share, target.name)) }
+                  actionTarget = null
+                },
+              )
             }
+            SheetActionRow(
+              icon = Icons.Rounded.Tag,
+              label = stringResource(R.string.chat_copy_jid),
+              onClick = {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("ChitChat", target.jid))
+                android.widget.Toast.makeText(context, "Chat ID copied", android.widget.Toast.LENGTH_SHORT).show()
+                actionTarget = null
+              },
+            )
           }
+        }
+
+        Surface(
+          shape = RoundedCornerShape(20.dp),
+          color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          SheetActionRow(
+            icon = Icons.Rounded.DeleteOutline,
+            label = stringResource(R.string.chat_delete_action),
+            tint = MaterialTheme.colorScheme.error,
+            onClick = {
+              deleteTarget = target
+              deleteOnWhatsApp = false
+              actionTarget = null
+            },
+          )
         }
       }
     }
@@ -682,6 +881,7 @@ private fun QuickChatActionPill(
 private fun SheetActionRow(
   icon: androidx.compose.ui.graphics.vector.ImageVector,
   label: String,
+  tint: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.primary,
   onClick: () -> Unit,
 ) {
   Surface(
@@ -693,12 +893,16 @@ private fun SheetActionRow(
     Row(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(horizontal = 12.dp, vertical = 12.dp),
+        .padding(horizontal = 14.dp, vertical = 12.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
-      Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+      Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
       Spacer(modifier = Modifier.width(12.dp))
-      Text(text = label, style = MaterialTheme.typography.bodyLarge)
+      Text(
+        text = label,
+        style = MaterialTheme.typography.bodyLarge,
+        color = if (tint == MaterialTheme.colorScheme.error) tint else MaterialTheme.colorScheme.onSurface,
+      )
     }
   }
 }

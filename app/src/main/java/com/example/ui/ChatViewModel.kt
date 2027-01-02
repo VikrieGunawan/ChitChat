@@ -96,6 +96,7 @@ class ChatViewModel(
 
   private val _waStatuses = MutableStateFlow<List<WaStatus>>(emptyList())
   val waStatuses: StateFlow<List<WaStatus>> = _waStatuses.asStateFlow()
+  private val linkPreviewCache = mutableMapOf<String, WaLinkPreview>()
 
   private val _waChannels = MutableStateFlow<List<WaChannel>>(emptyList())
   val waChannels: StateFlow<List<WaChannel>> = _waChannels.asStateFlow()
@@ -129,6 +130,9 @@ class ChatViewModel(
     val ptt: Boolean = false,
     val replyToId: String? = null,
     val durationSeconds: Int = 0,
+    val width: Int = 0,
+    val height: Int = 0,
+    val thumbnailBase64: String? = null,
   )
 
   private val pendingPayloads = mutableMapOf<String, PendingSendPayload>()
@@ -288,10 +292,23 @@ class ChatViewModel(
     }
     wsJob = viewModelScope.launch {
       refreshBridgeAll(config, silent = true)
+      var isReconnect = false
       while (true) {
+        if (isReconnect) {
+          val active = _activeChatJid.value
+          if (!active.isNullOrBlank() && !active.endsWith("@newsletter")) {
+            bridgeClient.fetchMessages(config, active).onSuccess { list ->
+              val map = _messagesByJid.value.toMutableMap()
+              map[active] = list
+              _messagesByJid.value = map
+            }
+          }
+          bridgeClient.fetchChats(config).onSuccess { _waChats.value = it }
+        }
         bridgeClient.observeEvents(config).collect { event ->
           handleBridgeEvent(event)
         }
+        isReconnect = true
         delay(4000L)
       }
     }
@@ -339,6 +356,17 @@ class ChatViewModel(
         if (idx >= 0) current[idx] = updated else current.add(updated)
         _waChats.value = current
       }
+      is BridgeEvent.ChatDeleted -> {
+        _waChats.value = _waChats.value.filterNot { it.jid == event.jid }
+        val map = _messagesByJid.value.toMutableMap()
+        map.remove(event.jid)
+        _messagesByJid.value = map
+        if (_activeChatJid.value == event.jid) {
+          _activeChatJid.value = null
+          ActiveChatTracker.activeChatJid = null
+        }
+        ChatNotificationManager.cancelConversation(appContext, event.jid)
+      }
       is BridgeEvent.MessageReceived -> {
         val msg = event.message
         val map = _messagesByJid.value.toMutableMap()
@@ -352,7 +380,10 @@ class ChatViewModel(
         val prefs = chatPreferences.value
         val chat = _waChats.value.firstOrNull { it.jid == msg.jid }
         val isUrgentMention = msg.mentionsMe || msg.mentionsAll
-        val isEffectivelyMuted = chat?.muted == true || chat?.archived == true
+        val isGroup = msg.jid.endsWith("@g.us")
+        val isChannel = msg.jid.endsWith("@newsletter")
+        val matchedChannel = if (isChannel) _waChannels.value.firstOrNull { it.jid == msg.jid } else null
+        val isEffectivelyMuted = chat?.muted == true || chat?.archived == true || matchedChannel?.muted == true
         val isViewing = _activeChatJid.value == msg.jid
         if (!msg.fromMe) {
           updateChatTyping(msg.jid, false)
@@ -362,7 +393,7 @@ class ChatViewModel(
             if (it.jid == msg.jid && it.unreadCount > 0) it.copy(unreadCount = 0) else it
           }
           val cfg = bridgeConfig.value
-          if (cfg.isConfigured && !msg.jid.endsWith("@newsletter")) {
+          if (cfg.isConfigured && !isChannel) {
             viewModelScope.launch { bridgeClient.markChatRead(cfg, msg.jid) }
           }
         }
@@ -370,9 +401,12 @@ class ChatViewModel(
           (!isEffectivelyMuted || isUrgentMention) &&
           ActiveChatTracker.shouldNotifyMessage(msg.jid, msg.id)
         if (shouldNotify) {
-          val isGroup = msg.jid.endsWith("@g.us")
-          val isChannel = msg.jid.endsWith("@newsletter")
-          val matchedChannel = if (isChannel) _waChannels.value.firstOrNull { it.jid == msg.jid } else null
+          val avatarPath = when {
+            isChannel -> msg.channelAvatarUrl ?: matchedChannel?.avatarUrl ?: chat?.avatarUrl ?: "/api/avatar/${java.net.URLEncoder.encode(msg.jid, "UTF-8")}"
+            isGroup -> chat?.avatarUrl
+            else -> msg.senderAvatarUrl ?: chat?.avatarUrl
+          }
+          val senderAvatarPath = if (isGroup) msg.senderAvatarUrl else null
           val previewText = when {
             isUrgentMention && msg.text.isNotBlank() -> "@ ${msg.text}"
             msg.isEncryptedNotice || msg.isViewOnce -> msg.text.ifBlank { "Open WhatsApp to view this message" }
@@ -389,7 +423,8 @@ class ChatViewModel(
             enableDirectReply = prefs.directReplyEnabled && !isChannel,
             vibrate = prefs.vibrateOnMessage,
             timestampMillis = msg.timestamp,
-            avatarUrl = resolveMediaUrl(chat?.avatarUrl ?: matchedChannel?.avatarUrl),
+            avatarUrl = resolveMediaUrl(avatarPath),
+            senderAvatarUrl = resolveMediaUrl(senderAvatarPath),
             isGroup = isGroup,
             isChannel = isChannel,
             isMuted = if (isUrgentMention) false else isEffectivelyMuted,
@@ -408,6 +443,11 @@ class ChatViewModel(
           list[idx] = msg.copy(localKey = list[idx].localKey)
           map[msg.jid] = list
           _messagesByJid.value = map
+        } else if (_activeChatJid.value == msg.jid) {
+          list.add(msg)
+          list.sortBy { it.timestamp }
+          map[msg.jid] = list.distinctBy { it.id }
+          _messagesByJid.value = map
         }
       }
       is BridgeEvent.MessageDeleted -> {
@@ -417,9 +457,36 @@ class ChatViewModel(
         _messagesByJid.value = map
       }
       is BridgeEvent.StatusItem -> {
+        val incoming = event.item
         val current = _waStatuses.value.toMutableList()
-        val idx = current.indexOfFirst { it.id == event.item.id }
-        if (idx >= 0) current[idx] = event.item else current.add(0, event.item)
+        val exactIdx = current.indexOfFirst { it.id == incoming.id }
+        if (exactIdx >= 0) {
+          current[exactIdx] = incoming
+        } else {
+          val dupIdx = current.indexOfFirst { existing -> isSameStatusUploadClient(existing, incoming) }
+          if (dupIdx >= 0) {
+            val existing = current[dupIdx]
+            val incomingBetter = statusQualityScoreClient(incoming) > statusQualityScoreClient(existing)
+            val winner = if (incomingBetter) incoming else existing
+            val loser = if (incomingBetter) existing else incoming
+            current[dupIdx] = winner.copy(
+              text = winner.text.ifBlank { loser.text },
+              timestamp = maxOf(winner.timestamp, loser.timestamp),
+              viewed = winner.viewed || loser.viewed,
+              likedByMe = winner.likedByMe || loser.likedByMe,
+              isCustomAudience = winner.isCustomAudience || loser.isCustomAudience,
+              audienceName = winner.audienceName ?: loser.audienceName,
+              audienceEmoji = winner.audienceEmoji ?: loser.audienceEmoji,
+              musicTitle = winner.musicTitle ?: loser.musicTitle,
+              musicArtist = winner.musicArtist ?: loser.musicArtist,
+              musicArtworkUrl = winner.musicArtworkUrl ?: loser.musicArtworkUrl,
+              musicAudioUrl = winner.musicAudioUrl ?: loser.musicAudioUrl,
+              musicDurationSeconds = if (winner.musicDurationSeconds > 0) winner.musicDurationSeconds else loser.musicDurationSeconds,
+            )
+          } else {
+            current.add(0, incoming)
+          }
+        }
         _waStatuses.value = current.sortedByDescending { it.timestamp }
       }
       is BridgeEvent.StatusDeleted -> {
@@ -831,6 +898,9 @@ class ChatViewModel(
     ptt: Boolean = false,
     replyTo: WaMessage? = null,
     durationSeconds: Int = 0,
+    width: Int = 0,
+    height: Int = 0,
+    thumbnailBase64: String? = null,
   ) {
     val cfg = bridgeConfig.value
     val now = System.currentTimeMillis()
@@ -854,6 +924,8 @@ class ChatViewModel(
       mimeType = mimeType,
       fileName = fileName,
       durationSeconds = durationSeconds,
+      width = width,
+      height = height,
       mediaDownloaded = true,
       timestamp = now,
       status = "pending",
@@ -873,6 +945,9 @@ class ChatViewModel(
       ptt = ptt,
       replyToId = replyTo?.id,
       durationSeconds = durationSeconds,
+      width = width,
+      height = height,
+      thumbnailBase64 = thumbnailBase64,
     )
     insertOptimisticMessage(optimistic, label)
 
@@ -928,6 +1003,9 @@ class ChatViewModel(
           ptt = payload.ptt,
           replyToId = payload.replyToId,
           durationSeconds = payload.durationSeconds,
+          width = payload.width,
+          height = payload.height,
+          thumbnailBase64 = payload.thumbnailBase64,
         )
       }
       result
@@ -987,7 +1065,7 @@ class ChatViewModel(
           _messagesByJid.value = map
         }
         .onFailure {
-          _actionError.value = it.localizedMessage ?: "Failed to download HD image."
+          _actionError.value = it.localizedMessage ?: "Failed to download HD media."
         }
       _downloadingMediaIds.value = _downloadingMediaIds.value - hdId
     }
@@ -1203,16 +1281,71 @@ class ChatViewModel(
   }
 
   fun fetchLinkPreview(url: String, onResult: (WaLinkPreview?) -> Unit) {
+    val cached = linkPreviewCache[url]
+    if (cached != null && (!cached.imageUrl.isNullOrBlank() || cached.description.isNotBlank())) {
+      onResult(cached)
+      return
+    }
     val cfg = bridgeConfig.value
     if (!cfg.isConfigured) {
-      onResult(null)
+      onResult(cached)
       return
     }
     viewModelScope.launch {
       bridgeClient.fetchLinkPreview(cfg, url)
-        .onSuccess { onResult(it) }
-        .onFailure { onResult(null) }
+        .onSuccess { preview ->
+          if (linkPreviewCache.size > 200) linkPreviewCache.clear()
+          linkPreviewCache[url] = preview
+          onResult(preview)
+        }
+        .onFailure { onResult(cached) }
     }
+  }
+
+  private fun normalizeStatusCaptionKey(text: String, mediaType: String): String {
+    val clean = text.trim().lowercase()
+    if (clean.isEmpty()) return ""
+    if (mediaType == "image" && clean == "photo") return ""
+    if (mediaType == "video" && clean == "video") return ""
+    return clean
+  }
+
+  private fun statusQualityScoreClient(s: WaStatus): Long {
+    val area = s.width.toLong() * s.height.toLong()
+    return if (area > 0L) area * 1000L + s.mediaSize else s.mediaSize
+  }
+
+  private fun isSameStatusUploadClient(a: WaStatus, b: WaStatus): Boolean {
+    if (a.senderJid.isBlank() || a.senderJid != b.senderJid) return false
+    if (a.mediaType != b.mediaType) return false
+    val dt = kotlin.math.abs(a.timestamp - b.timestamp)
+    if (dt > 120_000L) return false
+    if (a.mediaType == "video") {
+      if (a.durationSeconds > 0 && b.durationSeconds > 0 && kotlin.math.abs(a.durationSeconds - b.durationSeconds) <= 1) {
+        if (normalizeStatusCaptionKey(a.text, "video") != normalizeStatusCaptionKey(b.text, "video")) return false
+        if (a.width > 0 && a.height > 0 && b.width > 0 && b.height > 0) {
+          val ratioA = a.width.toFloat() / a.height.toFloat()
+          val ratioB = b.width.toFloat() / b.height.toFloat()
+          return kotlin.math.abs(ratioA - ratioB) <= 0.12f
+        }
+        return dt <= 60_000L
+      }
+      return false
+    }
+    if (a.mediaType == "image") {
+      if (dt > 60_000L) return false
+      if (normalizeStatusCaptionKey(a.text, "image") != normalizeStatusCaptionKey(b.text, "image")) return false
+      if (a.width > 0 && a.height > 0 && b.width > 0 && b.height > 0) {
+        val ratioA = a.width.toFloat() / a.height.toFloat()
+        val ratioB = b.width.toFloat() / b.height.toFloat()
+        if (kotlin.math.abs(ratioA - ratioB) > 0.08f) return false
+        val areaDiff = kotlin.math.abs(a.width.toLong() * a.height.toLong() - b.width.toLong() * b.height.toLong())
+        val sizeDiff = kotlin.math.abs(a.mediaSize - b.mediaSize)
+        return areaDiff > 100_000L || sizeDiff > 20_000L
+      }
+      return false
+    }
+    return false
   }
 
   fun fetchChannelPreview(inviteCode: String, onResult: (WaChannelPreview?) -> Unit) {
@@ -1294,6 +1427,22 @@ class ChatViewModel(
     }
   }
 
+  fun deleteChat(jid: String, deleteOnWhatsApp: Boolean) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) {
+      _actionError.value = "Link a WhatsApp bridge server first."
+      return
+    }
+    viewModelScope.launch {
+      bridgeClient.deleteChat(cfg, jid, deleteOnWhatsApp)
+        .onSuccess { onWa ->
+          handleBridgeEvent(BridgeEvent.ChatDeleted(jid))
+          _actionNotice.value = if (onWa) "Chat deleted on WhatsApp and ChitChat" else "Chat removed from ChitChat"
+        }
+        .onFailure { _actionError.value = it.localizedMessage ?: "Failed to delete chat." }
+    }
+  }
+
   fun postWhatsAppStatus(
     text: String,
     backgroundColorHex: String,
@@ -1345,6 +1494,23 @@ class ChatViewModel(
           _actionNotice.value = if (!channel.following) "Following ${channel.name}" else "Unfollowed ${channel.name}"
         }
         .onFailure { _actionError.value = it.localizedMessage ?: "Failed to update channel." }
+    }
+  }
+
+  fun toggleChannelMute(channel: WaChannel) {
+    val cfg = bridgeConfig.value
+    if (!cfg.isConfigured) return
+    val nextMuted = !channel.muted
+    handleBridgeEvent(BridgeEvent.ChannelUpdated(channel.copy(muted = nextMuted)))
+    viewModelScope.launch {
+      bridgeClient.setChannelMute(cfg, channel.jid, nextMuted)
+        .onSuccess {
+          _actionNotice.value = if (nextMuted) "Muted ${channel.name}" else "Unmuted ${channel.name}"
+        }
+        .onFailure {
+          handleBridgeEvent(BridgeEvent.ChannelUpdated(channel))
+          _actionError.value = it.localizedMessage ?: "Failed to update channel mute."
+        }
     }
   }
 

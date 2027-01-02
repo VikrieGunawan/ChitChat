@@ -60,41 +60,92 @@ data class DetectedLink(
   val channelCode: String? = null,
 )
 
+data class DetectedLinkMatch(
+  val range: IntRange,
+  val link: DetectedLink,
+)
+
 private val UrlPattern = Regex(
-  pattern = """(https?://[^\s<>"]+|(?:www\.)?whatsapp\.com/channel/[A-Za-z0-9_-]+|wa\.me/\d+|api\.whatsapp\.com/send\?[^\s<>"]+|tel:\+?\d+)""",
+  pattern = """(https?://[^\s<>"]+|www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:[/?#][^\s<>"]*)?|(?:youtu\.be|youtube\.com|m\.youtube\.com|music\.youtube\.com|tiktok\.com|vm\.tiktok\.com|vt\.tiktok\.com|instagram\.com|x\.com|twitter\.com|facebook\.com|fb\.watch|threads\.net|github\.com|open\.spotify\.com|soundcloud\.com|reddit\.com|redd\.it|vimeo\.com|dailymotion\.com|dai\.ly|whatsapp\.com/channel|wa\.me|api\.whatsapp\.com/send)(?:/[^\s<>"]*)?(?:\?[^\s<>"]*)?|tel:\+?\d+)""",
   option = RegexOption.IGNORE_CASE,
 )
 private val WaChannelRegex = Regex("""whatsapp\.com/channel/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
 private val WaMeRegex = Regex("""wa\.me/(\d+)""", RegexOption.IGNORE_CASE)
 private val WaApiPhoneRegex = Regex("""api\.whatsapp\.com/send\?[^#\s]*phone=(\+?\d+)""", RegexOption.IGNORE_CASE)
 private val TelRegex = Regex("""^tel:(\+?\d+)$""", RegexOption.IGNORE_CASE)
+private val YouTubeIdRegex = Regex("""^[A-Za-z0-9_-]{11}$""")
+
+private fun buildDetectedLink(raw: String): DetectedLink {
+  val normalized = when {
+    raw.startsWith("http://", ignoreCase = true) ||
+      raw.startsWith("https://", ignoreCase = true) ||
+      raw.startsWith("tel:", ignoreCase = true) -> raw
+    else -> "https://$raw"
+  }
+  WaChannelRegex.find(normalized)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }?.let { code ->
+    return DetectedLink(url = normalized, kind = DetectedLinkKind.CHANNEL, channelCode = code)
+  }
+  WaMeRegex.find(normalized)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }?.let { digits ->
+    return DetectedLink(url = normalized, kind = DetectedLinkKind.CONTACT, contactPhone = digits)
+  }
+  WaApiPhoneRegex.find(normalized)?.groupValues?.getOrNull(1)?.filter { it.isDigit() }?.takeIf { it.isNotBlank() }?.let { digits ->
+    return DetectedLink(url = normalized, kind = DetectedLinkKind.CONTACT, contactPhone = digits)
+  }
+  TelRegex.find(normalized)?.groupValues?.getOrNull(1)?.filter { it.isDigit() }?.takeIf { it.isNotBlank() }?.let { digits ->
+    return DetectedLink(url = normalized, kind = DetectedLinkKind.CONTACT, contactPhone = digits)
+  }
+  return DetectedLink(url = normalized, kind = DetectedLinkKind.WEB)
+}
+
+fun findAllLinkMatches(text: String): List<DetectedLinkMatch> {
+  if (text.isBlank()) return emptyList()
+  val results = mutableListOf<DetectedLinkMatch>()
+  for (match in UrlPattern.findAll(text)) {
+    val start = match.range.first
+    if (start > 0 && (text[start - 1].isLetterOrDigit() || text[start - 1] == '@')) {
+      continue
+    }
+    val raw = match.value.trimEnd('.', ',', '!', '?', ';', ':', ')', '"', '\'', ']')
+    if (raw.isBlank()) continue
+    val endInclusive = start + raw.length - 1
+    if (endInclusive < start) continue
+    results.add(DetectedLinkMatch(range = start..endInclusive, link = buildDetectedLink(raw)))
+  }
+  return results
+}
 
 fun extractSupportedLink(text: String): DetectedLink? {
-  if (text.isBlank()) return null
-  for (match in UrlPattern.findAll(text)) {
-    val raw = match.value.trimEnd('.', ',', '!', '?', ';', ':', ')', '"', '\'', ']')
-    if (raw.contains("chat.whatsapp.com/", ignoreCase = true)) continue
-    val normalized = when {
-      raw.startsWith("http://", ignoreCase = true) ||
-        raw.startsWith("https://", ignoreCase = true) ||
-        raw.startsWith("tel:", ignoreCase = true) -> raw
-      else -> "https://$raw"
+  return findAllLinkMatches(text).firstOrNull {
+    !it.link.url.contains("chat.whatsapp.com/", ignoreCase = true)
+  }?.link
+}
+
+fun extractYouTubeVideoId(url: String): String? {
+  return try {
+    val uri = Uri.parse(url)
+    val host = uri.host?.lowercase()?.removePrefix("www.")?.removePrefix("m.")?.removePrefix("music.") ?: return null
+    if (host == "youtu.be") {
+      val seg = uri.pathSegments.firstOrNull().orEmpty()
+      return seg.takeIf { YouTubeIdRegex.matches(it) }
     }
-    WaChannelRegex.find(normalized)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }?.let { code ->
-      return DetectedLink(url = normalized, kind = DetectedLinkKind.CHANNEL, channelCode = code)
+    if (host == "youtube.com" || host == "youtube-nocookie.com") {
+      val v = uri.getQueryParameter("v").orEmpty()
+      if (YouTubeIdRegex.matches(v)) return v
+      val segs = uri.pathSegments
+      if (segs.size >= 2 && segs[0] in listOf("shorts", "embed", "live", "v")) {
+        return segs[1].takeIf { YouTubeIdRegex.matches(it) }
+      }
     }
-    WaMeRegex.find(normalized)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }?.let { digits ->
-      return DetectedLink(url = normalized, kind = DetectedLinkKind.CONTACT, contactPhone = digits)
-    }
-    WaApiPhoneRegex.find(normalized)?.groupValues?.getOrNull(1)?.filter { it.isDigit() }?.takeIf { it.isNotBlank() }?.let { digits ->
-      return DetectedLink(url = normalized, kind = DetectedLinkKind.CONTACT, contactPhone = digits)
-    }
-    TelRegex.find(normalized)?.groupValues?.getOrNull(1)?.filter { it.isDigit() }?.takeIf { it.isNotBlank() }?.let { digits ->
-      return DetectedLink(url = normalized, kind = DetectedLinkKind.CONTACT, contactPhone = digits)
-    }
-    return DetectedLink(url = normalized, kind = DetectedLinkKind.WEB)
+    null
+  } catch (_: Exception) {
+    null
   }
-  return null
+}
+
+fun isVideoPlatformUrl(url: String): Boolean {
+  if (extractYouTubeVideoId(url) != null) return true
+  val host = extractLinkHost(url).lowercase()
+  return host.contains("tiktok.com") || host.contains("vimeo.com") || host.contains("dailymotion.com") || host == "dai.ly"
 }
 
 fun extractLinkHost(url: String): String {

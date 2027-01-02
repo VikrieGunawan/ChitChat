@@ -128,6 +128,7 @@ import com.example.ui.components.DetectedLinkKind
 import com.example.ui.components.UserAvatar
 import com.example.ui.components.extractLinkHost
 import com.example.ui.components.extractSupportedLink
+import com.example.ui.components.extractYouTubeVideoId
 import com.example.ui.components.formatDuration
 import com.example.ui.components.formatFollowerCount
 import com.example.ui.components.formatMillisRelativeTime
@@ -1236,9 +1237,11 @@ private fun StatusLinkPreviewCard(
   resolveMediaUrl: (String?) -> String?,
   onClick: () -> Unit,
 ) {
+  val ytId = remember(link.url) { extractYouTubeVideoId(link.url) }
+  val fallbackThumb = ytId?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" }
   val thumbUrl = when (link.kind) {
     DetectedLinkKind.CHANNEL -> resolveMediaUrl(channelPreview?.avatarUrl)
-    DetectedLinkKind.WEB -> resolveMediaUrl(preview?.imageUrl)
+    DetectedLinkKind.WEB -> resolveMediaUrl(preview?.imageUrl) ?: fallbackThumb
     DetectedLinkKind.CONTACT -> null
   }
   val title = when (link.kind) {
@@ -1259,7 +1262,7 @@ private fun StatusLinkPreviewCard(
   val siteLabel = when (link.kind) {
     DetectedLinkKind.CONTACT -> null
     DetectedLinkKind.CHANNEL -> stringResource(R.string.status_link_channel_label)
-    DetectedLinkKind.WEB -> preview?.siteName?.takeIf { it.isNotBlank() } ?: extractLinkHost(link.url)
+    DetectedLinkKind.WEB -> preview?.siteName?.takeIf { it.isNotBlank() } ?: if (ytId != null) "YouTube" else extractLinkHost(link.url)
   }
 
   Surface(

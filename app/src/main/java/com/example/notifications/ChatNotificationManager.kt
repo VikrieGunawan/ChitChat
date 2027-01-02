@@ -74,6 +74,7 @@ object ChatNotificationManager {
     val senderName: String,
     val text: String,
     val timestampMillis: Long,
+    val senderAvatarUrl: String? = null,
   )
 
   private data class ActiveConversation(
@@ -153,6 +154,7 @@ object ChatNotificationManager {
     vibrate: Boolean,
     timestampMillis: Long = System.currentTimeMillis(),
     avatarUrl: String? = null,
+    senderAvatarUrl: String? = null,
     isGroup: Boolean = conversationId.endsWith("@g.us"),
     isChannel: Boolean = conversationId.endsWith("@newsletter"),
     isMuted: Boolean = false,
@@ -167,6 +169,7 @@ object ChatNotificationManager {
       isGroup && senderName.isNotBlank() -> senderName
       else -> resolvedTitle
     }
+    val lineAvatarUrl = if (isGroup) senderAvatarUrl ?: avatarUrl else avatarUrl
     val contentBody = if (showPreview && messageText.isNotBlank()) {
       messageText
     } else {
@@ -193,7 +196,7 @@ object ChatNotificationManager {
         isMuted = isMuted,
         unreadCount = maxOf(unreadCount, entry.lines.size + 1),
       )
-      updated.lines.add(CachedLine(resolvedSender, contentBody, timestampMillis))
+      updated.lines.add(CachedLine(resolvedSender, contentBody, timestampMillis, lineAvatarUrl))
       if (updated.lines.size > MAX_MESSAGES_PER_CONVERSATION) {
         while (updated.lines.size > MAX_MESSAGES_PER_CONVERSATION) {
           updated.lines.removeAt(0)
@@ -203,8 +206,13 @@ object ChatNotificationManager {
       snapshotLines = updated.lines.toList()
     }
 
-    val cachedAvatar = avatarUrl?.let { avatarCache.get(it) }
-    val displayAvatar = cachedAvatar ?: getFallbackAvatarBitmap(conversationId, isGroup)
+    val primaryAvatarUrl = if (isGroup) (senderAvatarUrl ?: avatarUrl) else avatarUrl
+    val cachedAvatar = primaryAvatarUrl?.let { avatarCache.get(it) }
+    val displayAvatar = cachedAvatar ?: getFallbackAvatarBitmap(
+      seed = if (isGroup && resolvedSender.isNotBlank()) resolvedSender else conversationId,
+      isGroup = isGroup && senderAvatarUrl.isNullOrBlank(),
+      isChannel = isChannel,
+    )
     postConversationNotification(
       context = appContext,
       conversationId = conversationId,
@@ -220,27 +228,40 @@ object ChatNotificationManager {
     )
     postSummaryNotification(appContext)
 
-    if (cachedAvatar == null && !avatarUrl.isNullOrBlank()) {
+    val urlsToFetch = buildList {
+      if (cachedAvatar == null && !primaryAvatarUrl.isNullOrBlank()) add(primaryAvatarUrl)
+      if (!avatarUrl.isNullOrBlank() && avatarUrl != primaryAvatarUrl && avatarCache.get(avatarUrl) == null) {
+        add(avatarUrl)
+      }
+    }
+    if (urlsToFetch.isNotEmpty()) {
       notifyScope.launch {
-        val loaded = loadRoundedAvatar(avatarUrl)
-        if (loaded != null) {
-          val latestLines = synchronized(historyLock) {
-            activeConversations[conversationId]?.lines?.toList()
-          } ?: return@launch
-          postConversationNotification(
-            context = appContext,
-            conversationId = conversationId,
-            peerUid = peerUid,
-            title = resolvedTitle,
-            lines = latestLines,
-            enableDirectReply = enableDirectReply && !isChannel,
-            vibrate = false,
-            avatarBitmap = loaded,
-            isGroup = isGroup,
-            isChannel = isChannel,
-            isMuted = isMuted,
-          )
+        var loadedAny: Bitmap? = null
+        for (url in urlsToFetch) {
+          val bmp = loadRoundedAvatar(url)
+          if (bmp != null && url == primaryAvatarUrl) {
+            loadedAny = bmp
+          } else if (bmp != null && loadedAny == null) {
+            loadedAny = bmp
+          }
         }
+        val latestLines = synchronized(historyLock) {
+          activeConversations[conversationId]?.lines?.toList()
+        } ?: return@launch
+        val finalAvatar = loadedAny ?: primaryAvatarUrl?.let { avatarCache.get(it) } ?: displayAvatar
+        postConversationNotification(
+          context = appContext,
+          conversationId = conversationId,
+          peerUid = peerUid,
+          title = resolvedTitle,
+          lines = latestLines,
+          enableDirectReply = enableDirectReply && !isChannel,
+          vibrate = false,
+          avatarBitmap = finalAvatar,
+          isGroup = isGroup,
+          isChannel = isChannel,
+          isMuted = isMuted,
+        )
       }
     }
   }
@@ -272,7 +293,8 @@ object ChatNotificationManager {
     )
 
     val selfPerson = Person.Builder().setName("You").setKey("self").build()
-    val avatarIcon = IconCompat.createWithBitmap(avatarBitmap ?: getFallbackAvatarBitmap(conversationId, isGroup))
+    val fallbackBmp = avatarBitmap ?: getFallbackAvatarBitmap(conversationId, isGroup && !isChannel, isChannel)
+    val avatarIcon = IconCompat.createWithBitmap(fallbackBmp)
     val conversationPerson = Person.Builder()
       .setName(title)
       .setKey(conversationId)
@@ -296,15 +318,29 @@ object ChatNotificationManager {
       ShortcutManagerCompat.pushDynamicShortcut(context, shortcut)
     }
 
+    val channelLabel = context.getString(R.string.notification_channel_label)
     val style = NotificationCompat.MessagingStyle(selfPerson)
-      .setConversationTitle(if (isGroup || isChannel) title else null)
+      .setConversationTitle(
+        when {
+          isChannel -> "$title · $channelLabel"
+          isGroup -> title
+          else -> null
+        },
+      )
       .setGroupConversation(isGroup)
 
     lines.forEach { line ->
+      val lineBmp = if (isGroup) {
+        line.senderAvatarUrl?.let { avatarCache.get(it) }
+          ?: avatarBitmap
+          ?: getFallbackAvatarBitmap(line.senderName.ifBlank { conversationId }, isGroup = false, isChannel = false)
+      } else {
+        fallbackBmp
+      }
       val personBuilder = Person.Builder()
         .setName(line.senderName.ifBlank { title })
         .setKey(if (isGroup) "${conversationId}:${line.senderName}" else conversationId)
-        .setIcon(avatarIcon)
+        .setIcon(IconCompat.createWithBitmap(lineBmp))
       style.addMessage(line.text, line.timestampMillis, personBuilder.build())
     }
 
@@ -326,6 +362,11 @@ object ChatNotificationManager {
       .setOnlyAlertOnce(false)
       .setAutoCancel(true)
       .setContentIntent(openPendingIntent)
+    if (isChannel) {
+      builder.setSubText(channelLabel)
+    } else if (isGroup) {
+      builder.setSubText(context.getString(R.string.notification_group_label))
+    }
 
     if (!vibrate) {
       builder.setSilent(true)
@@ -427,10 +468,11 @@ object ChatNotificationManager {
       val last = conv.lines.lastOrNull() ?: return@forEach
       val convCount = maxOf(conv.unreadCount, conv.lines.size)
       val header = if (convCount > 1) "${conv.peerName} ($convCount)" else conv.peerName
-      val preview = if (conv.isGroup && last.senderName.isNotBlank() && last.senderName != conv.peerName) {
-        "${last.senderName}: ${last.text}"
-      } else {
-        last.text
+      val preview = when {
+        conv.isChannel -> "${context.getString(R.string.notification_channel_label)} · ${last.text}"
+        conv.isGroup && last.senderName.isNotBlank() && last.senderName != conv.peerName ->
+          "${last.senderName}: ${last.text}"
+        else -> last.text
       }
       val formatted = SpannableStringBuilder(header).apply {
         setSpan(StyleSpan(Typeface.BOLD), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -518,8 +560,8 @@ object ChatNotificationManager {
     postSummaryNotification(context)
   }
 
-  private fun getFallbackAvatarBitmap(seed: String, isGroup: Boolean): Bitmap {
-    val key = "$seed:$isGroup"
+  private fun getFallbackAvatarBitmap(seed: String, isGroup: Boolean, isChannel: Boolean = false): Bitmap {
+    val key = "$seed:$isGroup:$isChannel"
     synchronized(fallbackAvatarCache) {
       fallbackAvatarCache[key]?.let { return it }
     }
@@ -539,14 +581,35 @@ object ChatNotificationManager {
     val rect = RectF(0f, 0f, size.toFloat(), size.toFloat())
     canvas.drawRoundRect(rect, size * 0.28f, size * 0.28f, paint)
     paint.color = fgColor
-    if (isGroup) {
-      canvas.drawCircle(size * 0.37f, size * 0.39f, size * 0.11f, paint)
-      canvas.drawCircle(size * 0.63f, size * 0.39f, size * 0.11f, paint)
-      canvas.drawArc(RectF(size * 0.17f, size * 0.54f, size * 0.57f, size * 0.86f), 180f, 180f, true, paint)
-      canvas.drawArc(RectF(size * 0.43f, size * 0.54f, size * 0.83f, size * 0.86f), 180f, 180f, true, paint)
-    } else {
-      canvas.drawCircle(size * 0.5f, size * 0.36f, size * 0.15f, paint)
-      canvas.drawArc(RectF(size * 0.22f, size * 0.56f, size * 0.78f, size * 0.94f), 180f, 180f, true, paint)
+    when {
+      isChannel -> {
+        val body = android.graphics.Path().apply {
+          moveTo(size * 0.26f, size * 0.44f)
+          lineTo(size * 0.42f, size * 0.44f)
+          lineTo(size * 0.72f, size * 0.28f)
+          lineTo(size * 0.72f, size * 0.72f)
+          lineTo(size * 0.42f, size * 0.56f)
+          lineTo(size * 0.26f, size * 0.56f)
+          close()
+        }
+        canvas.drawPath(body, paint)
+        canvas.drawRoundRect(RectF(size * 0.34f, size * 0.56f, size * 0.43f, size * 0.76f), 6f, 6f, paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = size * 0.045f
+        paint.strokeCap = Paint.Cap.ROUND
+        canvas.drawArc(RectF(size * 0.66f, size * 0.38f, size * 0.84f, size * 0.62f), -50f, 100f, false, paint)
+        paint.style = Paint.Style.FILL
+      }
+      isGroup -> {
+        canvas.drawCircle(size * 0.37f, size * 0.39f, size * 0.11f, paint)
+        canvas.drawCircle(size * 0.63f, size * 0.39f, size * 0.11f, paint)
+        canvas.drawArc(RectF(size * 0.17f, size * 0.54f, size * 0.57f, size * 0.86f), 180f, 180f, true, paint)
+        canvas.drawArc(RectF(size * 0.43f, size * 0.54f, size * 0.83f, size * 0.86f), 180f, 180f, true, paint)
+      }
+      else -> {
+        canvas.drawCircle(size * 0.5f, size * 0.36f, size * 0.15f, paint)
+        canvas.drawArc(RectF(size * 0.22f, size * 0.56f, size * 0.78f, size * 0.94f), 180f, 180f, true, paint)
+      }
     }
     synchronized(fallbackAvatarCache) {
       fallbackAvatarCache[key] = out

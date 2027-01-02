@@ -91,6 +91,7 @@ const typingClearTimers = new Map();
 const TYPING_TTL_MS = 4000;
 const avatarCache = new Map();
 const avatarVersions = new Map();
+const lastContactImgUrl = new Map();
 const channelFetchCooldown = new Map();
 const channelLastError = new Map();
 const lastServerUnreadAt = new Map();
@@ -731,6 +732,71 @@ const store = {
 const countedUnreadMessageIds = new Set();
 const linkPreviewCache = new Map();
 
+function normalizeCaptionKey(text, mediaType) {
+  const clean = String(text || "").trim().toLowerCase();
+  if (!clean) return "";
+  if (mediaType === "image" && clean === "photo") return "";
+  if (mediaType === "video" && clean === "video") return "";
+  return clean;
+}
+
+function statusQualityScore(s) {
+  const area = Number(s?.width || 0) * Number(s?.height || 0);
+  const size = Number(s?.mediaSize || 0);
+  return area > 0 ? area * 1000 + size : size;
+}
+
+function isSameStatusUpload(a, b) {
+  if (!a || !b) return false;
+  const senderA = a.senderJid ? resolveCanonicalJid(a.senderJid) : "";
+  const senderB = b.senderJid ? resolveCanonicalJid(b.senderJid) : "";
+  if (!senderA || senderA !== senderB) return false;
+  if (a.mediaType !== b.mediaType) return false;
+  const dt = Math.abs(Number(a.timestamp || 0) - Number(b.timestamp || 0));
+  if (dt > 120_000) return false;
+  if (a.sha256 && b.sha256 && a.sha256 === b.sha256) return true;
+  if (a.mediaType === "video") {
+    const durA = Number(a.durationSeconds || 0);
+    const durB = Number(b.durationSeconds || 0);
+    if (durA > 0 && durB > 0 && Math.abs(durA - durB) <= 1) {
+      const capA = normalizeCaptionKey(a.text, "video");
+      const capB = normalizeCaptionKey(b.text, "video");
+      if (capA !== capB) return false;
+      const wA = Number(a.width || 0);
+      const hA = Number(a.height || 0);
+      const wB = Number(b.width || 0);
+      const hB = Number(b.height || 0);
+      if (wA > 0 && hA > 0 && wB > 0 && hB > 0) {
+        const ratioA = wA / hA;
+        const ratioB = wB / hB;
+        return Math.abs(ratioA - ratioB) <= 0.12;
+      }
+      return dt <= 60_000;
+    }
+    return false;
+  }
+  if (a.mediaType === "image") {
+    if (dt > 60_000) return false;
+    const capA = normalizeCaptionKey(a.text, "image");
+    const capB = normalizeCaptionKey(b.text, "image");
+    if (capA !== capB) return false;
+    const wA = Number(a.width || 0);
+    const hA = Number(a.height || 0);
+    const wB = Number(b.width || 0);
+    const hB = Number(b.height || 0);
+    if (wA > 0 && hA > 0 && wB > 0 && hB > 0) {
+      const ratioA = wA / hA;
+      const ratioB = wB / hB;
+      if (Math.abs(ratioA - ratioB) > 0.08) return false;
+      const areaDiff = Math.abs(wA * hA - wB * hB);
+      const sizeDiff = Math.abs(Number(a.mediaSize || 0) - Number(b.mediaSize || 0));
+      return areaDiff > 100_000 || sizeDiff > 20_000;
+    }
+    return false;
+  }
+  return false;
+}
+
 function stripDevice(jid) {
   if (!jid) return "";
   const raw = String(jid);
@@ -802,6 +868,16 @@ function resolveCanonicalJid(jidRaw) {
     if (digits) return `${digits}@s.whatsapp.net`;
   }
   return clean;
+}
+
+function stableAvatarKey(url) {
+  if (!url) return "";
+  try {
+    const parsed = new URL(url);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return String(url).split("?")[0];
+  }
 }
 
 function avatarEndpoint(jid) {
@@ -1204,7 +1280,7 @@ function unwrapStatusMessage(message) {
   let current = typeof normalizeMessageContent === "function"
     ? (normalizeMessageContent(message) || message)
     : message;
-  for (let i = 0; i < 6 && current; i += 1) {
+  for (let i = 0; i < 8 && current; i += 1) {
     const next =
       current.deviceSentMessage?.message ||
       current.ephemeralMessage?.message ||
@@ -1213,16 +1289,66 @@ function unwrapStatusMessage(message) {
       current.viewOnceMessageV2Extension?.message ||
       current.documentWithCaptionMessage?.message ||
       current.editedMessage?.message?.protocolMessage?.editedMessage ||
+      current.editedMessage?.message ||
       current.associatedChildMessage?.message ||
       current.statusMentionMessage?.message ||
       current.groupStatusMessage?.message ||
       current.groupStatusMessageV2?.message ||
       current.groupStatusMentionMessage?.message ||
+      current.botInvokeMessage?.message ||
+      current.commentMessage?.message ||
       null;
     if (!next) break;
     current = next;
   }
   return current || message;
+}
+
+function extractRichTextFragments(node, depth = 0, out = []) {
+  if (!node || typeof node !== "object" || depth > 5 || out.length > 24) return out;
+  if (typeof node.text === "string" && node.text.trim()) out.push(node.text.trim());
+  if (typeof node.unifiedResponse?.data === "string" && node.unifiedResponse.data.trim()) {
+    try {
+      const decoded = JSON.parse(Buffer.from(node.unifiedResponse.data, "base64").toString("utf8"));
+      extractRichTextFragments(decoded, depth + 1, out);
+    } catch {
+    }
+  }
+  for (const key of ["title", "subtitle", "description", "caption", "contentText", "headerText", "footerText", "hydratedContentText", "hydratedTitleText", "hydratedFooterText", "selectedDisplayText", "displayName", "name", "markdown"]) {
+    if (typeof node[key] === "string" && node[key].trim()) out.push(node[key].trim());
+  }
+  if (node.body?.text && typeof node.body.text === "string" && node.body.text.trim()) out.push(node.body.text.trim());
+  if (node.header?.title && typeof node.header.title === "string" && node.header.title.trim()) out.push(node.header.title.trim());
+  if (node.header?.subtitle && typeof node.header.subtitle === "string" && node.header.subtitle.trim()) out.push(node.header.subtitle.trim());
+  if (node.footer?.text && typeof node.footer.text === "string" && node.footer.text.trim()) out.push(node.footer.text.trim());
+  if (Array.isArray(node.submessages)) {
+    for (const sub of node.submessages) {
+      extractRichTextFragments(sub?.messageText ? { text: sub.messageText } : sub, depth + 1, out);
+    }
+  }
+  if (Array.isArray(node.options)) {
+    for (const opt of node.options) {
+      if (opt?.optionName) out.push(`• ${opt.optionName}`);
+    }
+  }
+  if (Array.isArray(node.sections)) {
+    for (const sec of node.sections) {
+      if (sec?.title) out.push(sec.title);
+      if (Array.isArray(sec?.rows)) {
+        for (const r of sec.rows) {
+          if (r?.title) out.push(`• ${r.title}${r.description ? ` — ${r.description}` : ""}`);
+        }
+      }
+    }
+  }
+  for (const nestedKey of ["messageText", "message", "content", "richResponseMessage", "aiRichResponseMessage", "textMessage", "hydratedTemplate", "hydratedFourRowTemplate"]) {
+    if (node[nestedKey] && typeof node[nestedKey] === "object") {
+      extractRichTextFragments(node[nestedKey], depth + 1, out);
+    } else if (typeof node[nestedKey] === "string" && node[nestedKey].trim()) {
+      out.push(node[nestedKey].trim());
+    }
+  }
+  return out;
 }
 
 function extractMediaAndText(message) {
@@ -1309,6 +1435,9 @@ function extractMediaAndText(message) {
         sha256: null,
       };
     }
+    const vidW = Number(inner.videoMessage.width || 0);
+    const vidH = Number(inner.videoMessage.height || 0);
+    const vidLen = Number(inner.videoMessage.fileLength || 0);
     return {
       text: inner.videoMessage.caption || "Video",
       mediaType: "video",
@@ -1316,10 +1445,11 @@ function extractMediaAndText(message) {
       fileName: null,
       ptt: false,
       seconds: Number(inner.videoMessage.seconds || 0),
-      width: Number(inner.videoMessage.width || 0),
-      height: Number(inner.videoMessage.height || 0),
-      fileSize: Number(inner.videoMessage.fileLength || 0),
+      width: vidW,
+      height: vidH,
+      fileSize: vidLen,
       hasMedia: true,
+      isHd: vidW >= 1280 || vidH >= 1280 || vidLen >= 8_000_000,
       sha256: inner.videoMessage.fileSha256 ? Buffer.from(inner.videoMessage.fileSha256).toString("hex") : null,
     };
   }
@@ -1417,6 +1547,45 @@ function extractMediaAndText(message) {
       sha256: null,
     };
   }
+  if (inner.aiRichResponseMessage || inner.richResponseMessage || inner.botInvokeMessage) {
+    const target = inner.aiRichResponseMessage || inner.richResponseMessage || inner.botInvokeMessage;
+    const parts = Array.from(new Set(extractRichTextFragments(target)));
+    if (parts.length > 0) {
+      return { text: parts.join("\n"), mediaType: "text", mimetype: null, fileName: null, ptt: false, seconds: 0, width: 0, height: 0, fileSize: 0, hasMedia: false, sha256: null };
+    }
+  }
+  if (inner.pollCreationMessage || inner.pollCreationMessageV2 || inner.pollCreationMessageV3) {
+    const poll = inner.pollCreationMessage || inner.pollCreationMessageV2 || inner.pollCreationMessageV3;
+    const opts = Array.isArray(poll.options) ? poll.options.map((o) => `• ${o.optionName || ""}`).filter((s) => s.length > 2) : [];
+    const text = [`Poll: ${poll.name || "Untitled poll"}`, ...opts].join("\n");
+    return { text, mediaType: "text", mimetype: null, fileName: null, ptt: false, seconds: 0, width: 0, height: 0, fileSize: 0, hasMedia: false, sha256: null };
+  }
+  if (inner.eventMessage) {
+    const ev = inner.eventMessage;
+    const text = [`Event: ${ev.name || "Event"}`, ev.description || ""].filter(Boolean).join("\n");
+    return { text, mediaType: "text", mimetype: null, fileName: null, ptt: false, seconds: 0, width: 0, height: 0, fileSize: 0, hasMedia: false, sha256: null };
+  }
+  if (inner.groupInviteMessage) {
+    const inv = inner.groupInviteMessage;
+    const text = [`Group invite: ${inv.groupName || "Group"}`, inv.caption || ""].filter(Boolean).join("\n");
+    return { text, mediaType: "text", mimetype: null, fileName: null, ptt: false, seconds: 0, width: 0, height: 0, fileSize: 0, hasMedia: false, sha256: null };
+  }
+  if (inner.newsletterAdminInviteMessage) {
+    const inv = inner.newsletterAdminInviteMessage;
+    const text = [`Channel admin invite: ${inv.newsletterName || "Channel"}`, inv.caption || ""].filter(Boolean).join("\n");
+    return { text, mediaType: "text", mimetype: null, fileName: null, ptt: false, seconds: 0, width: 0, height: 0, fileSize: 0, hasMedia: false, sha256: null };
+  }
+  if (inner.listResponseMessage?.title || inner.buttonsResponseMessage?.selectedDisplayText || inner.templateButtonReplyMessage?.selectedDisplayText || inner.interactiveResponseMessage?.body?.text) {
+    const txt =
+      inner.listResponseMessage?.title ||
+      inner.buttonsResponseMessage?.selectedDisplayText ||
+      inner.templateButtonReplyMessage?.selectedDisplayText ||
+      inner.interactiveResponseMessage?.body?.text ||
+      "";
+    if (txt) {
+      return { text: txt, mediaType: "text", mimetype: null, fileName: null, ptt: false, seconds: 0, width: 0, height: 0, fileSize: 0, hasMedia: false, sha256: null };
+    }
+  }
   if (
     inner.templateMessage ||
     inner.interactiveMessage ||
@@ -1431,6 +1600,21 @@ function extractMediaAndText(message) {
     inner.productMessage ||
     inner.callLogMesssage
   ) {
+    const richNode =
+      inner.interactiveMessage ||
+      inner.buttonsMessage ||
+      inner.listMessage ||
+      inner.templateMessage ||
+      inner.hydratedFourRowTemplate ||
+      inner.orderMessage ||
+      inner.productMessage ||
+      inner.callLogMesssage;
+    if (richNode && !inner.secretEncryptedMessage) {
+      const parts = Array.from(new Set(extractRichTextFragments(richNode)));
+      if (parts.length > 0) {
+        return { text: parts.join("\n"), mediaType: "text", mimetype: null, fileName: null, ptt: false, seconds: 0, width: 0, height: 0, fileSize: 0, hasMedia: false, sha256: null };
+      }
+    }
     const isOtpLike = Boolean(
       inner.templateMessage ||
       inner.interactiveMessage ||
@@ -1454,6 +1638,12 @@ function extractMediaAndText(message) {
       isEncryptedNotice: true,
       sha256: null,
     };
+  }
+  if (typeof inner === "object" && !inner.protocolMessage && !inner.senderKeyDistributionMessage && !inner.fastRatchetKeySenderKeyDistributionMessage) {
+    const fallbackParts = Array.from(new Set(extractRichTextFragments(inner))).filter((s) => s.length > 0);
+    if (fallbackParts.length > 0) {
+      return { text: fallbackParts.join("\n"), mediaType: "text", mimetype: null, fileName: null, ptt: false, seconds: 0, width: 0, height: 0, fileSize: 0, hasMedia: false, sha256: null };
+    }
   }
   return { text: "", mediaType: "unknown", mimetype: null, fileName: null, ptt: false, seconds: 0, width: 0, height: 0, fileSize: 0, hasMedia: false, sha256: null };
 }
@@ -1586,7 +1776,7 @@ async function ensureMediaFile(mediaId, jidHint, { force = false } = {}) {
       try {
         buffer = await withTimeout(
           downloadMediaMessage(rawMsg, "buffer", {}, { logger }),
-          30_000,
+          parsed.mediaType === "sticker" ? 12_000 : 30_000,
           "downloadMediaMessage",
         );
       } catch (err) {
@@ -2014,9 +2204,9 @@ function buildDeduplicatedChats() {
       continue;
     }
     const msgs = store.messages.get(canonJid) || [];
+    const onlyTechnicalStub = msgs.length > 0 && msgs.every((m) => m.isEncryptedNotice && !m.isViewOnce && m.noticeKind === "encrypted_message");
     const hasHistory = Boolean(
-      (chat.lastMessage && String(chat.lastMessage).trim().length > 0) ||
-      msgs.length > 0 ||
+      (!onlyTechnicalStub && ((chat.lastMessage && String(chat.lastMessage).trim().length > 0) || msgs.length > 0)) ||
       chat.startedByUser === true ||
       chat.pinned === true ||
       chat.unreadCount > 0,
@@ -2232,18 +2422,47 @@ function recordMessage(msg, { isHistory = false } = {}) {
     return null;
   }
 
+  if (proto && proto.type !== 0 && proto.type !== "REVOKE") {
+    if (proto.editedMessage && proto.key?.id) {
+      const targetJid = resolveCanonicalJid(stripDevice(proto.key.remoteJid || rawRemote));
+      const editedParsed = extractMediaAndText(proto.editedMessage);
+      if (editedParsed.text && store.messages.has(targetJid)) {
+        const list = store.messages.get(targetJid);
+        const found = list.find((m) => m.id === proto.key.id);
+        if (found) {
+          found.text = editedParsed.text;
+          scheduleSave();
+          broadcast("message_update", found);
+        }
+      }
+    }
+    return null;
+  }
+
   let parsed = extractMediaAndText(msg.message);
   if (!parsed.text && parsed.mediaType === "unknown") {
     const stubType = Number(msg.messageStubType || 0);
+    if (jid === "status@broadcast") return null;
+    const msgKeys = msg.message ? Object.keys(msg.message) : [];
+    const onlySignalKeys = msgKeys.length > 0 && msgKeys.every((k) =>
+      k === "senderKeyDistributionMessage" ||
+      k === "fastRatchetKeySenderKeyDistributionMessage" ||
+      k === "protocolMessage" ||
+      k === "messageContextInfo" ||
+      k === "keepInChatMessage" ||
+      k === "encReactionMessage",
+    );
+    if (onlySignalKeys) return null;
+    if (!store.chats.has(jid) && !isGroupJid(jid) && !isChannelJid(jid) && (stubType === 2 || stubType === 1 || msg.message?.ciphertext)) {
+      return null;
+    }
     const hasEncryptedPayload = Boolean(
       msg.message?.ciphertext ||
-      msg.message?.senderKeyDistributionMessage ||
       stubType === 2 ||
       stubType === 1 ||
-      (msg.message && Object.keys(msg.message).length > 0 && !msg.message.protocolMessage && !msg.message.reactionMessage),
+      (msgKeys.length > 0 && !msg.message?.protocolMessage && !msg.message?.reactionMessage),
     );
-    if (!hasEncryptedPayload || jid === "status@broadcast") return null;
-    if (msg.message?.senderKeyDistributionMessage && Object.keys(msg.message).length === 1) return null;
+    if (!hasEncryptedPayload) return null;
     parsed = {
       text: "This message can only be viewed in WhatsApp",
       mediaType: "encrypted_notice",
@@ -2297,6 +2516,8 @@ function recordMessage(msg, { isHistory = false } = {}) {
         });
         console.log(`Sticker captured (starred${hadArchive ? ", refetched" : ""}): jid=${jid} id=${msgId} fromMe=${fromMe}`);
         void cacheStickerFromMessage(msgId, jid, msg, parsed, fromMe);
+      } else if (!isHistory) {
+        void ensureMediaFile(msgId, jid);
       }
     }
   }
@@ -2314,38 +2535,17 @@ function recordMessage(msg, { isHistory = false } = {}) {
     if (parsed.mediaType === "unknown") {
       console.log(`Status unknown payload keys id=${msgId}:`, Object.keys(msg.message || {}), Object.keys(unwrapped || {}));
     }
-    const duplicateStatus = Array.from(store.statuses.values()).find((s) => {
-      if (s.id === msgId) return false;
-      if (resolveCanonicalJid(s.senderJid) !== senderJid) return false;
-      if (s.mediaType !== parsed.mediaType) return false;
-      if (parsed.sha256 && s.sha256 && s.sha256 === parsed.sha256 && Math.abs((s.timestamp || 0) - timestamp) < 120_000) {
-        return true;
-      }
-      if (
-        parsed.mediaType === "video" &&
-        parsed.seconds > 0 &&
-        s.durationSeconds === parsed.seconds &&
-        (s.width || 0) === (parsed.width || 0) &&
-        (s.height || 0) === (parsed.height || 0) &&
-        Math.abs((s.timestamp || 0) - timestamp) < 20_000
-      ) {
-        return true;
-      }
-      return false;
-    });
-    if (duplicateStatus) {
-      return duplicateStatus;
-    }
     const bgInt = unwrapped?.extendedTextMessage?.backgroundArgb ?? msg.message?.extendedTextMessage?.backgroundArgb;
     const prevStatus = store.statuses.get(msgId);
     const isStatusPlaceholder =
       (parsed.mediaType === "image" && String(parsed.text || "").trim().toLowerCase() === "photo") ||
       (parsed.mediaType === "video" && String(parsed.text || "").trim().toLowerCase() === "video");
-    const statusItem = {
+    const cleanStatusText = isStatusPlaceholder ? "" : parsed.text;
+    const candidateStatus = {
       id: msgId,
       senderJid,
       senderName: fromMe ? (connectedUser?.name || "You") : senderName,
-      text: isStatusPlaceholder ? "" : parsed.text,
+      text: cleanStatusText,
       mediaType: parsed.mediaType,
       mediaUrl,
       avatarUrl: fromMe ? (connectedUser?.id ? avatarEndpoint(connectedUser.id) : null) : avatarEndpoint(senderJid),
@@ -2371,13 +2571,72 @@ function recordMessage(msg, { isHistory = false } = {}) {
       musicAudioUrl: statusMeta.musicAudioUrl || prevStatus?.musicAudioUrl || null,
       musicDurationSeconds: statusMeta.musicDurationSeconds || prevStatus?.musicDurationSeconds || 0,
     };
-    store.statuses.set(msgId, statusItem);
+    const duplicateStatus = Array.from(store.statuses.values()).find((s) =>
+      s.id !== msgId && isSameStatusUpload(s, candidateStatus),
+    );
+    if (duplicateStatus) {
+      const incomingBetter = statusQualityScore(candidateStatus) > statusQualityScore(duplicateStatus);
+      const mergedCaption = duplicateStatus.text || candidateStatus.text || "";
+      if (incomingBetter) {
+        const oldId = duplicateStatus.id;
+        const upgraded = {
+          ...candidateStatus,
+          text: mergedCaption,
+          timestamp: Math.max(duplicateStatus.timestamp || 0, candidateStatus.timestamp || 0),
+          viewed: Boolean(duplicateStatus.viewed || candidateStatus.viewed),
+          likedByMe: Boolean(duplicateStatus.likedByMe || candidateStatus.likedByMe),
+          isCustomAudience: Boolean(duplicateStatus.isCustomAudience || candidateStatus.isCustomAudience),
+          audienceName: candidateStatus.audienceName || duplicateStatus.audienceName || null,
+          audienceEmoji: candidateStatus.audienceEmoji || duplicateStatus.audienceEmoji || null,
+          musicTitle: candidateStatus.musicTitle || duplicateStatus.musicTitle || null,
+          musicArtist: candidateStatus.musicArtist || duplicateStatus.musicArtist || null,
+          musicArtworkUrl: candidateStatus.musicArtworkUrl || duplicateStatus.musicArtworkUrl || null,
+          musicAudioUrl: candidateStatus.musicAudioUrl || duplicateStatus.musicAudioUrl || null,
+          musicDurationSeconds: candidateStatus.musicDurationSeconds || duplicateStatus.musicDurationSeconds || 0,
+        };
+        store.statuses.delete(oldId);
+        store.statuses.set(msgId, upgraded);
+        scheduleSave();
+        broadcast("status_delete", { id: oldId });
+        broadcast("status_item", upgraded);
+        if (parsed.hasMedia && !cachedNow && !isHistory) {
+          void ensureMediaFile(msgId, "status@broadcast");
+        }
+        return upgraded;
+      }
+      let patched = false;
+      if (!duplicateStatus.text && candidateStatus.text) {
+        duplicateStatus.text = candidateStatus.text;
+        patched = true;
+      }
+      if (!duplicateStatus.musicTitle && candidateStatus.musicTitle) {
+        duplicateStatus.musicTitle = candidateStatus.musicTitle;
+        duplicateStatus.musicArtist = candidateStatus.musicArtist || duplicateStatus.musicArtist || null;
+        duplicateStatus.musicArtworkUrl = candidateStatus.musicArtworkUrl || duplicateStatus.musicArtworkUrl || null;
+        duplicateStatus.musicAudioUrl = candidateStatus.musicAudioUrl || duplicateStatus.musicAudioUrl || null;
+        duplicateStatus.musicDurationSeconds = candidateStatus.musicDurationSeconds || duplicateStatus.musicDurationSeconds || 0;
+        patched = true;
+      }
+      if (!duplicateStatus.isCustomAudience && candidateStatus.isCustomAudience) {
+        duplicateStatus.isCustomAudience = true;
+        duplicateStatus.audienceName = candidateStatus.audienceName || duplicateStatus.audienceName || null;
+        duplicateStatus.audienceEmoji = candidateStatus.audienceEmoji || duplicateStatus.audienceEmoji || null;
+        patched = true;
+      }
+      if (patched) {
+        store.statuses.set(duplicateStatus.id, duplicateStatus);
+        scheduleSave();
+        broadcast("status_item", duplicateStatus);
+      }
+      return duplicateStatus;
+    }
+    store.statuses.set(msgId, candidateStatus);
     scheduleSave();
-    broadcast("status_item", statusItem);
+    broadcast("status_item", candidateStatus);
     if (parsed.hasMedia && !cachedNow && !isHistory) {
       void ensureMediaFile(msgId, "status@broadcast");
     }
-    return statusItem;
+    return candidateStatus;
   }
 
   const reply = extractContextReply(msg.message);
@@ -2412,6 +2671,8 @@ function recordMessage(msg, { isHistory = false } = {}) {
     mentionedJids: mentions.mentionedJids,
     mentionsMe: mentions.mentionsMe,
     mentionsAll: mentions.mentionsAll,
+    senderAvatarUrl: fromMe ? (connectedUser?.id ? avatarEndpoint(connectedUser.id) : null) : avatarEndpoint(senderJid),
+    channelAvatarUrl: isChannelJid(jid) ? avatarEndpoint(jid) : null,
     reactions: {},
   };
 
@@ -2429,29 +2690,35 @@ function recordMessage(msg, { isHistory = false } = {}) {
     ),
   );
   let mergedIntoHdPair = false;
-  if (!existingById && !isMediaEcho && parsed.mediaType === "image" && !parsed.isViewOnce) {
+  if (!existingById && !isMediaEcho && (parsed.mediaType === "image" || parsed.mediaType === "video") && !parsed.isViewOnce) {
+    const isVideo = normalized.mediaType === "video";
+    const placeholder = isVideo ? "video" : "photo";
     const newRatio = normalized.width > 0 && normalized.height > 0 ? normalized.width / normalized.height : 0;
     const newCap = (normalized.text || "").trim().toLowerCase();
     const pair = list.find((m) => {
-      if (m.mediaType !== "image" || m.fromMe !== normalized.fromMe || m.senderId !== normalized.senderId) return false;
-      if (Math.abs((m.timestamp || 0) - normalized.timestamp) > 20_000) return false;
+      if (m.mediaType !== normalized.mediaType || m.fromMe !== normalized.fromMe || m.senderId !== normalized.senderId) return false;
+      if (Math.abs((m.timestamp || 0) - normalized.timestamp) > (isVideo ? 30_000 : 20_000)) return false;
       const existingCap = (m.text || "").trim().toLowerCase();
-      if (newCap !== existingCap && !(newCap === "photo" || existingCap === "photo")) return false;
+      if (newCap !== existingCap && !(newCap === placeholder || existingCap === placeholder)) return false;
       if (m.sha256 && normalized.sha256 && m.sha256 === normalized.sha256) return false;
+      if (isVideo && m.durationSeconds > 0 && normalized.durationSeconds > 0) {
+        if (Math.abs(m.durationSeconds - normalized.durationSeconds) > 1) return false;
+      }
       const oldRatio = m.width > 0 && m.height > 0 ? m.width / m.height : 0;
-      if (newRatio > 0 && oldRatio > 0 && Math.abs(newRatio - oldRatio) > 0.08) return false;
+      if (newRatio > 0 && oldRatio > 0 && Math.abs(newRatio - oldRatio) > (isVideo ? 0.12 : 0.08)) return false;
       const oldArea = (m.width || 0) * (m.height || 0);
       const newArea = (normalized.width || 0) * (normalized.height || 0);
       const oldSize = m.mediaSize || 0;
       const newSize = normalized.mediaSize || 0;
-      const sizeDiffers = (oldSize > 0 && newSize > 0 && Math.abs(oldSize - newSize) > 20_000) ||
+      const minSizeDiff = isVideo ? 80_000 : 20_000;
+      const sizeDiffers = (oldSize > 0 && newSize > 0 && Math.abs(oldSize - newSize) > minSizeDiff) ||
         (oldArea > 0 && newArea > 0 && Math.abs(oldArea - newArea) > 100_000);
       return sizeDiffers;
     });
     if (pair) {
       mergedIntoHdPair = true;
-      const oldScore = (pair.width || 0) * (pair.height || 0) || pair.mediaSize || 0;
-      const newScore = (normalized.width || 0) * (normalized.height || 0) || normalized.mediaSize || 0;
+      const oldScore = ((pair.width || 0) * (pair.height || 0)) * 1000 + (pair.mediaSize || 0);
+      const newScore = ((normalized.width || 0) * (normalized.height || 0)) * 1000 + (normalized.mediaSize || 0);
       const hdVersion = newScore >= oldScore ? normalized : pair;
       const stdVersion = newScore >= oldScore ? pair : normalized;
       const hdId = hdVersion.hdMediaId || hdVersion.id;
@@ -2474,12 +2741,13 @@ function recordMessage(msg, { isHistory = false } = {}) {
       pair.hdMediaDownloaded = hdDownloaded;
       pair.hdWidth = hdW;
       pair.hdHeight = hdH;
-      if (pair.text === "Photo" && normalized.text && normalized.text !== "Photo") {
+      const pairCapLower = (pair.text || "").trim().toLowerCase();
+      if ((pairCapLower === "photo" || pairCapLower === "video") && normalized.text && normalized.text.trim().toLowerCase() !== placeholder) {
         pair.text = normalized.text;
       }
       scheduleSave();
       broadcast("message_update", pair);
-      console.log(`Merged HD/non-HD image pair in ${jid}: std=${pair.id} (${pair.width}x${pair.height}) hd=${pair.hdMediaId} (${pair.hdWidth}x${pair.hdHeight})`);
+      console.log(`Merged HD/non-HD ${normalized.mediaType} pair in ${jid}: std=${pair.id} (${pair.width}x${pair.height}) hd=${pair.hdMediaId} (${pair.hdWidth}x${pair.hdHeight})`);
     }
   }
   const isDuplicate = Boolean(existingById || isMediaEcho || mergedIntoHdPair);
@@ -2828,7 +3096,13 @@ async function startSocket({ resetAuth = false } = {}) {
       for (const c of updates || []) {
         recordContactObject(c);
         const rawId = stripDevice(c?.id || "");
-        if (rawId) invalidateAvatar(rawId, true);
+        if (rawId && c?.imgUrl !== undefined) {
+          const nextImg = String(c.imgUrl || "");
+          if (lastContactImgUrl.get(rawId) !== nextImg) {
+            lastContactImgUrl.set(rawId, nextImg);
+            invalidateAvatar(rawId, true);
+          }
+        }
       }
       refreshAllResolvedNames();
     });
@@ -3429,23 +3703,25 @@ app.get("/api/avatar/:jid", requireAuth, async (req, res) => {
   try {
     const url = await sock.profilePictureUrl(jid, "image");
     if (url) {
-      const changed = cached?.url !== url;
-      avatarCache.set(jid, { url, expiresAt: Date.now() + 10 * 60 * 1000 });
+      const prevKey = stableAvatarKey(cached?.url);
+      const nextKey = stableAvatarKey(url);
+      const changed = Boolean(prevKey && nextKey && prevKey !== nextKey);
+      avatarCache.set(jid, { url, expiresAt: Date.now() + 6 * 60 * 60 * 1000 });
       if (changed) {
         avatarVersions.set(jid, Date.now());
         const chat = store.chats.get(jid);
         if (chat) {
           chat.avatarUrl = avatarEndpoint(jid);
           store.chats.set(jid, chat);
-          broadcast("chat_update", chat);
+          broadcast("chat_update", enrichChatSnapshot(chat));
         }
       }
-      res.set("Cache-Control", "public, max-age=300");
+      res.set("Cache-Control", "public, max-age=3600");
       return res.redirect(302, url);
     }
   } catch {
   }
-  avatarCache.set(jid, { url: null, expiresAt: Date.now() + 2 * 60 * 1000 });
+  avatarCache.set(jid, { url: null, expiresAt: Date.now() + 5 * 60 * 1000 });
   return res.status(404).end();
 });
 
@@ -3468,7 +3744,10 @@ app.get("/api/media/:id", requireAuth, async (req, res) => {
   }
   res.setHeader("Content-Type", mime);
   res.setHeader("Accept-Ranges", "bytes");
-  res.setHeader("Cache-Control", "public, max-age=86400");
+  res.setHeader(
+    "Cache-Control",
+    mime.includes("webp") ? "public, max-age=604800, immutable" : "public, max-age=86400",
+  );
 
   const range = req.headers.range;
   if (range) {
@@ -3926,7 +4205,6 @@ app.get("/api/contacts/:jid/info", requireAuth, async (req, res) => {
       timestamp: m.timestamp,
     }));
 
-  invalidateAvatar(jid, false);
   const freshAvatarUrl = avatarEndpoint(jid);
   res.json({
     jid,
@@ -4243,14 +4521,33 @@ app.post("/api/chats/:jid/media", requireAuth, async (req, res) => {
       }
     }
     const requestedDuration = Number(req.body?.durationSeconds || 0);
+    const requestedWidth = Number(req.body?.width || 0);
+    const requestedHeight = Number(req.body?.height || 0);
+    const thumbB64 = String(req.body?.thumbnailBase64 || "").trim();
+    const jpegThumbnail = thumbB64 ? Buffer.from(thumbB64, "base64") : undefined;
     let content;
     let savedMime = rawMime;
     if (mediaType === "image") {
       savedMime = rawMime || "image/jpeg";
-      content = { image: buffer, caption: caption || undefined, mimetype: savedMime };
+      content = {
+        image: buffer,
+        caption: caption || undefined,
+        mimetype: savedMime,
+        width: requestedWidth > 0 ? requestedWidth : undefined,
+        height: requestedHeight > 0 ? requestedHeight : undefined,
+        jpegThumbnail,
+      };
     } else if (mediaType === "video") {
       savedMime = rawMime || "video/mp4";
-      content = { video: buffer, caption: caption || undefined, mimetype: savedMime };
+      content = {
+        video: buffer,
+        caption: caption || undefined,
+        mimetype: savedMime,
+        width: requestedWidth > 0 ? requestedWidth : undefined,
+        height: requestedHeight > 0 ? requestedHeight : undefined,
+        seconds: requestedDuration > 0 ? requestedDuration : undefined,
+        jpegThumbnail,
+      };
     } else if (mediaType === "voice" || mediaType === "audio") {
       if (mediaType === "voice") {
         const prepared = await prepareWhatsAppVoiceBuffer(buffer, rawMime);
@@ -4286,6 +4583,8 @@ app.post("/api/chats/:jid/media", requireAuth, async (req, res) => {
       const info = await saveBufferMedia(saved.id, buffer, savedMime, mediaType);
       saved.mediaDownloaded = true;
       saved.mediaSize = info.size || buffer.length;
+      if (requestedWidth > 0 && !saved.width) saved.width = requestedWidth;
+      if (requestedHeight > 0 && !saved.height) saved.height = requestedHeight;
     }
     res.json({ ok: true, message: saved });
   } catch (err) {
@@ -4359,6 +4658,35 @@ app.patch("/api/chats/:jid", requireAuth, async (req, res) => {
   const enriched = enrichChatSnapshot(chat);
   broadcast("chat_update", enriched);
   res.json({ chat: enriched });
+});
+
+app.delete("/api/chats/:jid", requireAuth, async (req, res) => {
+  const jid = resolveCanonicalJid(decodeURIComponent(req.params.jid));
+  const deleteOnWhatsApp = req.query.deleteOnWhatsApp === "1" || req.body?.deleteOnWhatsApp === true;
+  const msgs = store.messages.get(jid) || [];
+  const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
+  if (deleteOnWhatsApp && sock && connectionState === "connected" && typeof sock.chatModify === "function") {
+    try {
+      await sock.chatModify(
+        {
+          delete: true,
+          lastMessages: lastMsg
+            ? [{ key: { remoteJid: jid, fromMe: Boolean(lastMsg.fromMe), id: lastMsg.id }, messageTimestamp: Math.floor((lastMsg.timestamp || Date.now()) / 1000) }]
+            : [],
+        },
+        jid,
+      );
+    } catch (err) {
+      console.warn("chatModify delete skipped:", err?.message || err);
+    }
+  }
+  store.chats.delete(jid);
+  store.messages.delete(jid);
+  unreadNotifyIdsByChat.delete(jid);
+  lastServerUnreadAt.delete(jid);
+  scheduleSave();
+  broadcast("chat_delete", { jid });
+  res.json({ ok: true, deletedOnWhatsApp: deleteOnWhatsApp });
 });
 
 app.post("/api/messages/:id/react", requireAuth, async (req, res) => {
@@ -4472,20 +4800,37 @@ app.get("/api/statuses", requireAuth, (_req, res) => {
     .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
   for (const s of rawList) {
     const canon = s.senderJid ? resolveCanonicalJid(s.senderJid) : s.senderJid;
-    const isDup = deduped.some((d) =>
-      d.senderJid === canon &&
-      d.mediaType === s.mediaType &&
-      ((s.sha256 && d.sha256 && d.sha256 === s.sha256 && Math.abs((d.timestamp || 0) - (s.timestamp || 0)) < 120_000) ||
-        (s.mediaType === "video" && s.durationSeconds > 0 && d.durationSeconds === s.durationSeconds && (d.width || 0) === (s.width || 0) && (d.height || 0) === (s.height || 0) && Math.abs((d.timestamp || 0) - (s.timestamp || 0)) < 20_000)),
-    );
-    if (isDup) continue;
-    deduped.push({
+    const normalizedItem = {
       ...s,
       senderJid: canon,
       senderName: s.fromMe ? (connectedUser?.name || "You") : displayNameForJid(canon, s.senderName || "", { allowFallback: true }),
       avatarUrl: canon && !isLidJid(canon) ? avatarEndpoint(canon) : null,
       muted: store.mutedStatusSenders.has(canon),
-    });
+    };
+    const dupIdx = deduped.findIndex((d) => isSameStatusUpload(d, normalizedItem));
+    if (dupIdx >= 0) {
+      const existing = deduped[dupIdx];
+      const keepNew = statusQualityScore(normalizedItem) > statusQualityScore(existing);
+      const winner = keepNew ? normalizedItem : existing;
+      const loser = keepNew ? existing : normalizedItem;
+      deduped[dupIdx] = {
+        ...winner,
+        text: winner.text || loser.text || "",
+        timestamp: Math.max(winner.timestamp || 0, loser.timestamp || 0),
+        viewed: Boolean(winner.viewed || loser.viewed),
+        likedByMe: Boolean(winner.likedByMe || loser.likedByMe),
+        isCustomAudience: Boolean(winner.isCustomAudience || loser.isCustomAudience),
+        audienceName: winner.audienceName || loser.audienceName || null,
+        audienceEmoji: winner.audienceEmoji || loser.audienceEmoji || null,
+        musicTitle: winner.musicTitle || loser.musicTitle || null,
+        musicArtist: winner.musicArtist || loser.musicArtist || null,
+        musicArtworkUrl: winner.musicArtworkUrl || loser.musicArtworkUrl || null,
+        musicAudioUrl: winner.musicAudioUrl || loser.musicAudioUrl || null,
+        musicDurationSeconds: winner.musicDurationSeconds || loser.musicDurationSeconds || 0,
+      };
+      continue;
+    }
+    deduped.push(normalizedItem);
   }
   res.json({ statuses: deduped });
 });
@@ -4515,6 +4860,255 @@ app.post("/api/statuses/mute", requireAuth, async (req, res) => {
   res.json({ ok: true, senderJid: targetJid, muted });
 });
 
+function isBlockedPreviewHost(hostname) {
+  const host = String(hostname || "").toLowerCase();
+  return (
+    !host ||
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    host.endsWith(".local") ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+    /^169\.254\./.test(host)
+  );
+}
+
+function decodeHtmlEntities(str) {
+  return String(str || "")
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;|&#39;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&nbsp;/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractYouTubeVideoId(urlObj) {
+  const host = urlObj.hostname.toLowerCase().replace(/^(www|m|music)\./, "");
+  if (host === "youtu.be") {
+    const id = urlObj.pathname.split("/").filter(Boolean)[0] || "";
+    return /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
+  }
+  if (host === "youtube.com" || host === "youtube-nocookie.com") {
+    const v = urlObj.searchParams.get("v");
+    if (v && /^[A-Za-z0-9_-]{11}$/.test(v)) return v;
+    const parts = urlObj.pathname.split("/").filter(Boolean);
+    if (parts.length >= 2 && ["shorts", "embed", "live", "v"].includes(parts[0])) {
+      return /^[A-Za-z0-9_-]{11}$/.test(parts[1]) ? parts[1] : null;
+    }
+  }
+  return null;
+}
+
+async function fetchJsonWithTimeout(url, timeoutMs = 6000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, {
+      redirect: "follow",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+        "Accept": "application/json,text/plain,*/*",
+      },
+    });
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function resolveFinalUrl(url, timeoutMs = 5000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, {
+      method: "HEAD",
+      redirect: "follow",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+      },
+    });
+    return resp.url || url;
+  } catch {
+    return url;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function stripHtmlTags(html) {
+  return decodeHtmlEntities(String(html || "").replace(/<[^>]+>/g, " "));
+}
+
+async function tryPlatformOEmbed(parsed) {
+  const rawUrl = parsed.toString();
+  const host = parsed.hostname.toLowerCase().replace(/^(www|m)\./, "");
+  const ytId = extractYouTubeVideoId(parsed);
+  if (ytId) {
+    const canonicalWatch = `https://www.youtube.com/watch?v=${ytId}`;
+    const isMusic = parsed.hostname.toLowerCase().startsWith("music.");
+    const isShort = parsed.pathname.includes("/shorts/");
+    const siteName = isMusic ? "YouTube Music" : (isShort ? "YouTube Shorts" : "YouTube");
+    const fallbackThumb = `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`;
+    const oembed = await fetchJsonWithTimeout(`https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalWatch)}&format=json`, 7000);
+    if (oembed?.title) {
+      return {
+        url: rawUrl,
+        title: String(oembed.title).trim().slice(0, 140),
+        description: oembed.author_name ? String(oembed.author_name).trim().slice(0, 200) : siteName,
+        imageUrl: oembed.thumbnail_url || fallbackThumb,
+        siteName,
+      };
+    }
+    return {
+      url: rawUrl,
+      title: "",
+      description: "",
+      imageUrl: fallbackThumb,
+      siteName,
+    };
+  }
+  if (host === "tiktok.com" || host === "vm.tiktok.com" || host === "vt.tiktok.com") {
+    const resolved = host === "tiktok.com" ? rawUrl : await resolveFinalUrl(rawUrl, 5000);
+    const oembed = await fetchJsonWithTimeout(`https://www.tiktok.com/oembed?url=${encodeURIComponent(resolved)}`, 6500);
+    if (oembed?.title || oembed?.author_name) {
+      return {
+        url: rawUrl,
+        title: String(oembed.title || `${oembed.author_name} on TikTok`).trim().slice(0, 140),
+        description: oembed.author_name ? `@${String(oembed.author_name).replace(/^@/, "")}` : "TikTok",
+        imageUrl: oembed.thumbnail_url || null,
+        siteName: "TikTok",
+      };
+    }
+  }
+  if (host === "x.com" || host === "twitter.com") {
+    const oembed = await fetchJsonWithTimeout(`https://publish.twitter.com/oembed?omit_script=1&url=${encodeURIComponent(rawUrl)}`, 6500);
+    if (oembed?.author_name) {
+      const tweetText = stripHtmlTags(oembed.html || "").slice(0, 200);
+      return {
+        url: rawUrl,
+        title: `${oembed.author_name} on X`.slice(0, 140),
+        description: tweetText,
+        imageUrl: null,
+        siteName: "X",
+      };
+    }
+  }
+  if (host === "open.spotify.com") {
+    const oembed = await fetchJsonWithTimeout(`https://open.spotify.com/oembed?url=${encodeURIComponent(rawUrl)}`, 6500);
+    if (oembed?.title) {
+      return {
+        url: rawUrl,
+        title: String(oembed.title).trim().slice(0, 140),
+        description: oembed.provider_name || "Spotify",
+        imageUrl: oembed.thumbnail_url || null,
+        siteName: "Spotify",
+      };
+    }
+  }
+  if (host === "soundcloud.com") {
+    const oembed = await fetchJsonWithTimeout(`https://soundcloud.com/oembed?format=json&url=${encodeURIComponent(rawUrl)}`, 6500);
+    if (oembed?.title) {
+      return {
+        url: rawUrl,
+        title: String(oembed.title).trim().slice(0, 140),
+        description: oembed.author_name || "SoundCloud",
+        imageUrl: oembed.thumbnail_url || null,
+        siteName: "SoundCloud",
+      };
+    }
+  }
+  if (host === "reddit.com" || host === "old.reddit.com" || host === "redd.it") {
+    const oembed = await fetchJsonWithTimeout(`https://www.reddit.com/oembed?url=${encodeURIComponent(rawUrl)}`, 6500);
+    if (oembed?.title) {
+      return {
+        url: rawUrl,
+        title: String(oembed.title).trim().slice(0, 140),
+        description: oembed.author_name ? `u/${oembed.author_name}` : "Reddit",
+        imageUrl: oembed.thumbnail_url || null,
+        siteName: "Reddit",
+      };
+    }
+  }
+  if (host === "vimeo.com") {
+    const oembed = await fetchJsonWithTimeout(`https://vimeo.com/api/oembed.json?url=${encodeURIComponent(rawUrl)}`, 6500);
+    if (oembed?.title) {
+      return {
+        url: rawUrl,
+        title: String(oembed.title).trim().slice(0, 140),
+        description: oembed.author_name || "Vimeo",
+        imageUrl: oembed.thumbnail_url || null,
+        siteName: "Vimeo",
+      };
+    }
+  }
+  if (host === "dailymotion.com" || host === "dai.ly") {
+    const oembed = await fetchJsonWithTimeout(`https://www.dailymotion.com/services/oembed?url=${encodeURIComponent(rawUrl)}`, 6500);
+    if (oembed?.title) {
+      return {
+        url: rawUrl,
+        title: String(oembed.title).trim().slice(0, 140),
+        description: oembed.author_name || "Dailymotion",
+        imageUrl: oembed.thumbnail_url || null,
+        siteName: "Dailymotion",
+      };
+    }
+  }
+  if (host === "github.com") {
+    const parts = parsed.pathname.split("/").filter(Boolean);
+    if (parts.length >= 2 && !["topics", "orgs", "features", "settings", "explore"].includes(parts[0].toLowerCase())) {
+      const owner = parts[0];
+      const repo = parts[1].replace(/\.git$/, "");
+      const gh = await fetchJsonWithTimeout(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, 6000);
+      if (gh?.full_name) {
+        return {
+          url: rawUrl,
+          title: String(gh.full_name).slice(0, 140),
+          description: String(gh.description || `${gh.stargazers_count || 0} stars`).slice(0, 200),
+          imageUrl: `https://opengraph.githubassets.com/1/${owner}/${repo}`,
+          siteName: "GitHub",
+        };
+      }
+    }
+  }
+  return null;
+}
+
+function extractMetaMap(html) {
+  const map = new Map();
+  const tagRegex = /<meta\s+([^>]*?)>/gi;
+  let m;
+  while ((m = tagRegex.exec(html)) !== null) {
+    const attrs = m[1];
+    const keyMatch = attrs.match(/(?:property|name|itemprop)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'>]+))/i);
+    const valMatch = attrs.match(/content\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i);
+    if (!keyMatch || !valMatch) continue;
+    const key = String(keyMatch[1] || keyMatch[2] || keyMatch[3] || "").toLowerCase().trim();
+    const val = decodeHtmlEntities(valMatch[1] ?? valMatch[2] ?? valMatch[3] ?? "");
+    if (key && val && !map.has(key)) {
+      map.set(key, val);
+    }
+  }
+  return map;
+}
+
 app.get("/api/link-preview", requireAuth, async (req, res) => {
   const rawUrl = String(req.query?.url || "").trim();
   if (!rawUrl) return res.status(400).json({ error: "Missing url." });
@@ -4527,62 +5121,129 @@ app.get("/api/link-preview", requireAuth, async (req, res) => {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     return res.status(400).json({ error: "Unsupported protocol." });
   }
-  const host = parsed.hostname.toLowerCase();
-  if (
-    host === "localhost" ||
-    host === "127.0.0.1" ||
-    host === "::1" ||
-    host.endsWith(".local") ||
-    /^10\./.test(host) ||
-    /^192\.168\./.test(host) ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-    /^169\.254\./.test(host)
-  ) {
+  if (isBlockedPreviewHost(parsed.hostname)) {
     return res.status(400).json({ error: "Blocked host." });
   }
   const cacheKey = parsed.toString();
+  const cleanHost = parsed.hostname.replace(/^www\./, "");
   const cached = linkPreviewCache.get(cacheKey);
-  if (cached && Date.now() - cached.at < 30 * 60_000) {
-    return res.json(cached.data);
+  if (cached) {
+    const ttl = cached.rich ? 30 * 60_000 : 2 * 60_000;
+    if (Date.now() - cached.at < ttl) {
+      return res.json(cached.data);
+    }
   }
+
+  let platformData = null;
+  try {
+    platformData = await tryPlatformOEmbed(parsed);
+    if (platformData && platformData.title && platformData.imageUrl) {
+      if (linkPreviewCache.size > 300) linkPreviewCache.clear();
+      linkPreviewCache.set(cacheKey, { at: Date.now(), rich: true, data: platformData });
+      return res.json(platformData);
+    }
+  } catch {
+  }
+
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
+    const timer = setTimeout(() => controller.abort(), 8000);
     const resp = await fetch(cacheKey, {
       redirect: "follow",
       signal: controller.signal,
-      headers: { "User-Agent": "Mozilla/5.0 (compatible; ChitChatBot/1.0)" },
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
+      },
     });
     clearTimeout(timer);
-    if (!resp.ok) return res.json({ url: cacheKey, title: parsed.hostname, description: "", imageUrl: null, siteName: parsed.hostname });
-    const ct = String(resp.headers.get("content-type") || "").toLowerCase();
-    if (!ct.includes("text/html")) {
-      return res.json({ url: cacheKey, title: parsed.hostname, description: "", imageUrl: null, siteName: parsed.hostname });
+    if (resp.url) {
+      try {
+        const finalParsed = new URL(resp.url);
+        if (isBlockedPreviewHost(finalParsed.hostname)) {
+          return res.status(400).json({ error: "Blocked host." });
+        }
+      } catch {
+      }
     }
-    const html = (await resp.text()).slice(0, 200_000);
-    const pickMeta = (pattern) => {
-      const m = html.match(pattern);
-      return m ? m[1].replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").trim() : "";
-    };
-    const ogTitle = pickMeta(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i) ||
-      pickMeta(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:title["']/i);
-    const titleTag = pickMeta(/<title[^>]*>([^<]+)<\/title>/i);
-    const ogDesc = pickMeta(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i) ||
-      pickMeta(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i);
-    const ogImg = pickMeta(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
-    const siteName = pickMeta(/<meta[^>]+property=["']og:site_name["'][^>]+content=["']([^"']+)["']/i) || parsed.hostname.replace(/^www\./, "");
+    const ct = String(resp.headers.get("content-type") || "").toLowerCase();
+    if (!resp.ok || !ct.includes("text/html")) {
+      const fallback = platformData && (platformData.title || platformData.imageUrl)
+        ? {
+            url: cacheKey,
+            title: (platformData.title || cleanHost).slice(0, 140),
+            description: (platformData.description || "").slice(0, 200),
+            imageUrl: platformData.imageUrl || null,
+            siteName: platformData.siteName || cleanHost,
+          }
+        : { url: cacheKey, title: cleanHost, description: "", imageUrl: null, siteName: cleanHost };
+      if (linkPreviewCache.size > 300) linkPreviewCache.clear();
+      linkPreviewCache.set(cacheKey, { at: Date.now(), rich: Boolean(fallback.imageUrl), data: fallback });
+      return res.json(fallback);
+    }
+    const finalUrl = resp.url || cacheKey;
+    const html = (await resp.text()).slice(0, 350_000);
+    const meta = extractMetaMap(html);
+    const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const titleTag = titleMatch ? decodeHtmlEntities(titleMatch[1]) : "";
+    const imageSrcMatch = html.match(/<link[^>]+rel\s*=\s*["']image_src["'][^>]+href\s*=\s*["']([^"']+)["']/i) ||
+      html.match(/<link[^>]+href\s*=\s*["']([^"']+)["'][^>]+rel\s*=\s*["']image_src["']/i);
+    const faviconMatch = html.match(/<link[^>]+rel\s*=\s*["'](?:apple-touch-icon|shortcut icon|icon)["'][^>]+href\s*=\s*["']([^"']+)["']/i) ||
+      html.match(/<link[^>]+href\s*=\s*["']([^"']+)["'][^>]+rel\s*=\s*["'](?:apple-touch-icon|shortcut icon|icon)["']/i);
+
+    const pickedTitle =
+      platformData?.title ||
+      meta.get("og:title") ||
+      meta.get("twitter:title") ||
+      meta.get("name") ||
+      titleTag ||
+      cleanHost;
+    const pickedDesc =
+      platformData?.description ||
+      meta.get("og:description") ||
+      meta.get("twitter:description") ||
+      meta.get("description") ||
+      "";
+    const rawImg =
+      platformData?.imageUrl ||
+      meta.get("og:image:secure_url") ||
+      meta.get("og:image") ||
+      meta.get("og:image:url") ||
+      meta.get("twitter:image") ||
+      meta.get("twitter:image:src") ||
+      meta.get("image") ||
+      (imageSrcMatch ? decodeHtmlEntities(imageSrcMatch[1]) : "") ||
+      (faviconMatch ? decodeHtmlEntities(faviconMatch[1]) : "");
+    const siteName = platformData?.siteName || meta.get("og:site_name") || cleanHost;
+    const resolvedImg = rawImg
+      ? (() => { try { return new URL(rawImg, finalUrl).toString(); } catch { return null; } })()
+      : null;
+
     const data = {
       url: cacheKey,
-      title: (ogTitle || titleTag || siteName).slice(0, 120),
-      description: ogDesc.slice(0, 200),
-      imageUrl: ogImg ? (() => { try { return new URL(ogImg, cacheKey).toString(); } catch { return null; } })() : null,
-      siteName,
+      title: String(pickedTitle || siteName).slice(0, 140),
+      description: String(pickedDesc || "").slice(0, 220),
+      imageUrl: resolvedImg,
+      siteName: String(siteName).slice(0, 60),
     };
-    if (linkPreviewCache.size > 200) linkPreviewCache.clear();
-    linkPreviewCache.set(cacheKey, { at: Date.now(), data });
+    const isRich = Boolean(data.imageUrl || (data.title && data.title !== cleanHost) || data.description);
+    if (linkPreviewCache.size > 300) linkPreviewCache.clear();
+    linkPreviewCache.set(cacheKey, { at: Date.now(), rich: isRich, data });
     res.json(data);
   } catch {
-    res.json({ url: cacheKey, title: parsed.hostname.replace(/^www\./, ""), description: "", imageUrl: null, siteName: parsed.hostname.replace(/^www\./, "") });
+    const fallback = platformData && (platformData.title || platformData.imageUrl)
+      ? {
+          url: cacheKey,
+          title: (platformData.title || cleanHost).slice(0, 140),
+          description: (platformData.description || "").slice(0, 200),
+          imageUrl: platformData.imageUrl || null,
+          siteName: platformData.siteName || cleanHost,
+        }
+      : { url: cacheKey, title: cleanHost, description: "", imageUrl: null, siteName: cleanHost };
+    if (linkPreviewCache.size > 300) linkPreviewCache.clear();
+    linkPreviewCache.set(cacheKey, { at: Date.now(), rich: Boolean(fallback.imageUrl), data: fallback });
+    res.json(fallback);
   }
 });
 
@@ -4935,6 +5596,25 @@ app.post("/api/channels/:jid/follow", requireAuth, async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err?.message || "Failed to update channel subscription." });
   }
+});
+
+app.post("/api/channels/:jid/mute", requireAuth, async (req, res) => {
+  const jid = resolveCanonicalJid(decodeURIComponent(req.params.jid));
+  const muted = Boolean(req.body?.muted);
+  const existing = store.channels.get(jid);
+  if (existing) {
+    existing.muted = muted;
+    store.channels.set(jid, existing);
+    scheduleSave();
+    broadcast("channel_update", existing);
+  }
+  if (sock && connectionState === "connected" && typeof sock.chatModify === "function") {
+    try {
+      await sock.chatModify({ mute: muted ? Date.now() + 365 * 86400 * 1000 : null }, jid);
+    } catch {
+    }
+  }
+  res.json({ ok: true, muted });
 });
 
 app.get("/api/calls", requireAuth, (_req, res) => {

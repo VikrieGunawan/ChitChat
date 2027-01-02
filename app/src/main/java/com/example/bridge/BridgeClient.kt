@@ -330,6 +330,9 @@ class BridgeClient {
     ptt: Boolean = false,
     replyToId: String? = null,
     durationSeconds: Int = 0,
+    width: Int = 0,
+    height: Int = 0,
+    thumbnailBase64: String? = null,
   ): Result<WaMessage?> = requestJson(
     config = config,
     method = "POST",
@@ -343,6 +346,9 @@ class BridgeClient {
       if (!fileName.isNullOrBlank()) put("fileName", fileName)
       put("ptt", ptt)
       if (durationSeconds > 0) put("durationSeconds", durationSeconds)
+      if (width > 0) put("width", width)
+      if (height > 0) put("height", height)
+      if (!thumbnailBase64.isNullOrBlank()) put("thumbnailBase64", thumbnailBase64)
       if (!replyToId.isNullOrBlank()) put("replyToId", replyToId)
     },
   ).mapCatching { json ->
@@ -379,6 +385,16 @@ class BridgeClient {
       if (muted != null) put("muted", muted)
     },
   ).mapCatching { json -> json.optJSONObject("chat")?.let { parseChat(it) } }
+
+  suspend fun deleteChat(
+    config: BridgeConfig,
+    jid: String,
+    deleteOnWhatsApp: Boolean,
+  ): Result<Boolean> = requestJson(
+    config = config,
+    method = "DELETE",
+    path = "/api/chats/${encodeSegment(jid)}?deleteOnWhatsApp=${if (deleteOnWhatsApp) "1" else "0"}",
+  ).mapCatching { it.optBoolean("deletedOnWhatsApp", deleteOnWhatsApp) }
 
   suspend fun reactToMessage(
     config: BridgeConfig,
@@ -556,6 +572,17 @@ class BridgeClient {
     body = JSONObject().put("follow", follow),
   ).map { Unit }
 
+  suspend fun setChannelMute(
+    config: BridgeConfig,
+    jid: String,
+    muted: Boolean,
+  ): Result<Boolean> = requestJson(
+    config = config,
+    method = "POST",
+    path = "/api/channels/${encodeSegment(jid)}/mute",
+    body = JSONObject().put("muted", muted),
+  ).mapCatching { it.optBoolean("muted", muted) }
+
   suspend fun fetchCalls(config: BridgeConfig): Result<List<WaCallLog>> = requestJson(
     config = config,
     method = "GET",
@@ -659,6 +686,7 @@ class BridgeClient {
         BridgeEvent.ChatsSynced(list)
       }
       "chat_update" -> BridgeEvent.ChatUpdated(parseChat(root.getJSONObject("data")))
+      "chat_delete" -> BridgeEvent.ChatDeleted(root.getJSONObject("data").optString("jid"))
       "message" -> BridgeEvent.MessageReceived(parseMessage(root.getJSONObject("data")))
       "message_update" -> BridgeEvent.MessageUpdated(parseMessage(root.getJSONObject("data")))
       "message_delete" -> {
@@ -803,6 +831,8 @@ class BridgeClient {
       },
       mentionsMe = json.optBoolean("mentionsMe", false),
       mentionsAll = json.optBoolean("mentionsAll", false),
+      senderAvatarUrl = json.optString("senderAvatarUrl").takeIf { it.isNotBlank() && it != "null" },
+      channelAvatarUrl = json.optString("channelAvatarUrl").takeIf { it.isNotBlank() && it != "null" },
     )
   }
 
@@ -847,6 +877,7 @@ class BridgeClient {
     avatarUrl = json.optString("avatarUrl").takeIf { it.isNotBlank() && it != "null" },
     role = json.optString("role", "SUBSCRIBER"),
     isAdmin = json.optBoolean("isAdmin", false),
+    muted = json.optBoolean("muted", false),
   )
 
   private fun parseCall(json: JSONObject): WaCallLog = WaCallLog(

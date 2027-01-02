@@ -112,6 +112,8 @@ data class WaMessage(
   val mentionedJids: List<String> = emptyList(),
   val mentionsMe: Boolean = false,
   val mentionsAll: Boolean = false,
+  val senderAvatarUrl: String? = null,
+  val channelAvatarUrl: String? = null,
 )
 
 data class WaStatus(
@@ -227,6 +229,7 @@ data class WaChannel(
   val avatarUrl: String? = null,
   val role: String = "SUBSCRIBER",
   val isAdmin: Boolean = false,
+  val muted: Boolean = false,
 )
 
 data class WaCallLog(
@@ -262,6 +265,7 @@ sealed interface BridgeEvent {
   data class StatusChanged(val status: BridgeSessionStatus) : BridgeEvent
   data class ChatsSynced(val chats: List<WaChat>) : BridgeEvent
   data class ChatUpdated(val chat: WaChat) : BridgeEvent
+  data class ChatDeleted(val jid: String) : BridgeEvent
   data class MessageReceived(val message: WaMessage) : BridgeEvent
   data class MessageUpdated(val message: WaMessage) : BridgeEvent
   data class MessageDeleted(val jid: String, val messageId: String) : BridgeEvent

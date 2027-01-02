@@ -1,6 +1,11 @@
 package com.example.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,20 +26,33 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Campaign
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.NotificationsOff
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -49,6 +67,7 @@ import com.example.ui.components.StatusRingAvatar
 import com.example.ui.components.UserAvatar
 import com.example.ui.components.formatMillisRelativeTime
 
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun UpdatesScreen(
   statusGroups: List<WaStatusGroup>,
@@ -59,17 +78,187 @@ fun UpdatesScreen(
   onOpenStatusEditor: () -> Unit,
   onOpenStatusViewer: (String) -> Unit,
   onToggleFollowChannel: (WaChannel) -> Unit,
+  onToggleMuteChannel: (WaChannel) -> Unit = {},
   onOpenChannel: (WaChannel) -> Unit,
   onOpenLinkedDevice: () -> Unit,
   resolveMediaUrl: (String?) -> String? = { it },
   modifier: Modifier = Modifier,
 ) {
+  val context = LocalContext.current
+  var channelActionTarget by remember { mutableStateOf<WaChannel?>(null) }
   val myGroup = statusGroups.firstOrNull { it.fromMe }
   val others = statusGroups.filterNot { it.fromMe }
   val mutedGroups = others.filter { group -> group.items.all { it.muted } }
   val unmutedOthers = others.filterNot { group -> group.items.all { it.muted } }
   val recentGroups = unmutedOthers.filter { group -> group.items.any { !it.viewed && it.id !in viewedStatusIds } }
   val viewedGroups = unmutedOthers.filter { group -> group.items.all { it.viewed || it.id in viewedStatusIds } }
+
+  val targetChannel = channelActionTarget
+  if (targetChannel != null) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+      onDismissRequest = { channelActionTarget = null },
+      sheetState = sheetState,
+      shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+      containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 18.dp)
+          .padding(bottom = 26.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        Surface(
+          shape = RoundedCornerShape(22.dp),
+          color = MaterialTheme.colorScheme.surfaceContainerHigh,
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
+            UserAvatar(
+              name = targetChannel.name,
+              photoUrl = resolveMediaUrl(targetChannel.avatarUrl),
+              size = 50.dp,
+              cornerRadius = 18.dp,
+              isChannel = true,
+            )
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = targetChannel.name,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+              Text(
+                text = "${targetChannel.subscribers} followers" + if (targetChannel.muted) " · Muted" else "",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+        }
+        Surface(
+          shape = RoundedCornerShape(22.dp),
+          color = MaterialTheme.colorScheme.surfaceContainerHigh,
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(modifier = Modifier.padding(vertical = 4.dp)) {
+            Surface(
+              color = Color.Transparent,
+              onClick = {
+                onToggleMuteChannel(targetChannel)
+                channelActionTarget = null
+              },
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Icon(
+                  imageVector = if (targetChannel.muted) Icons.Rounded.NotificationsActive else Icons.Rounded.NotificationsOff,
+                  contentDescription = null,
+                  tint = MaterialTheme.colorScheme.primary,
+                  modifier = Modifier.size(20.dp),
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Text(
+                  text = stringResource(if (targetChannel.muted) R.string.channel_unmute_action else R.string.channel_mute_action),
+                  style = MaterialTheme.typography.bodyLarge,
+                )
+              }
+            }
+            Surface(
+              color = Color.Transparent,
+              onClick = {
+                onOpenChannel(targetChannel)
+                channelActionTarget = null
+              },
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.OpenInNew,
+                  contentDescription = null,
+                  tint = MaterialTheme.colorScheme.primary,
+                  modifier = Modifier.size(20.dp),
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Text(text = "Open channel", style = MaterialTheme.typography.bodyLarge)
+              }
+            }
+            Surface(
+              color = Color.Transparent,
+              onClick = {
+                onToggleFollowChannel(targetChannel)
+                channelActionTarget = null
+              },
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.Campaign,
+                  contentDescription = null,
+                  tint = MaterialTheme.colorScheme.primary,
+                  modifier = Modifier.size(20.dp),
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Text(
+                  text = stringResource(if (targetChannel.following) R.string.channel_unfollow else R.string.channel_follow),
+                  style = MaterialTheme.typography.bodyLarge,
+                )
+              }
+            }
+            Surface(
+              color = Color.Transparent,
+              onClick = {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("ChitChat", targetChannel.name))
+                android.widget.Toast.makeText(context, "Channel name copied", android.widget.Toast.LENGTH_SHORT).show()
+                channelActionTarget = null
+              },
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.ContentCopy,
+                  contentDescription = null,
+                  tint = MaterialTheme.colorScheme.primary,
+                  modifier = Modifier.size(20.dp),
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Text(text = "Copy name", style = MaterialTheme.typography.bodyLarge)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
 
   LazyColumn(
     modifier = modifier.fillMaxSize(),
@@ -303,7 +492,10 @@ fun UpdatesScreen(
           modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(20.dp))
-            .clickable { onOpenChannel(channel) }
+            .combinedClickable(
+              onClick = { onOpenChannel(channel) },
+              onLongClick = { channelActionTarget = channel },
+            )
             .testTag("channel_row_${channel.jid}"),
         ) {
           Row(
@@ -323,6 +515,14 @@ fun UpdatesScreen(
                   overflow = TextOverflow.Ellipsis,
                   modifier = Modifier.weight(1f, fill = false),
                 )
+                if (channel.muted) {
+                  Icon(
+                    imageVector = Icons.Rounded.NotificationsOff,
+                    contentDescription = stringResource(R.string.channel_muted_badge),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(15.dp),
+                  )
+                }
                 if (channel.isAdmin) {
                   Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.primaryContainer) {
                     Text(
